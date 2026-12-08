@@ -55,7 +55,11 @@ Not modelled yet: nested pins, non-joinable transactions, sticky versus non-stic
 
 ### `active_record/pool`
 
-Checkout, checkin, the reaper and the group operations of `ConnectionPool`, as of rails/rails `5a40ffd1034`. One step of the model is one critical section of the pool's monitor (`synchronize`); other threads run between two steps, as they can in Ruby between two critical sections. Three client threads and the reaper thread share a pool of two connections, and one client may die holding its connection.
+Checkout, checkin, the reaper and the group operations of `ConnectionPool`, as of rails/rails `5a40ffd1034`. "Current main" below means that commit.
+
+Since then rails/rails merged fixes for seven of the findings below: [#60249](https://github.com/rails/rails/pull/60249) (both stranded waiters), [#60256](https://github.com/rails/rails/pull/60256) (`@maintaining`), [#60257](https://github.com/rails/rails/pull/60257) (`disconnect` taking a connection in use, and spinning), [#60258](https://github.com/rails/rails/pull/60258) (the connection left in the queue after `clear_reloadable_connections` and unpin) and [#60259](https://github.com/rails/rails/pull/60259) (no preference for `disconnect` under fiber isolation). [#60262](https://github.com/rails/rails/pull/60262) is open for the deadlock between `disconnect` and a pinned checkout. The model and the Ruby tests have not been moved to a commit with those fixes: the tests that "pass while the hazard exists" fail there, as they should.
+
+Checkout, checkin, the reaper and the group operations are modelled as follows. One step of the model is one critical section of the pool's monitor (`synchronize`); other threads run between two steps, as they can in Ruby between two critical sections. Three client threads and the reaper thread share a pool of two connections, and one client may die holding its connection.
 
 | Model action | Ruby |
 |---|---|
@@ -153,7 +157,7 @@ Checkout, checkin, the reaper and the group operations of `ConnectionPool`, as o
 
 `flush_strands_waiter`: a checkin signals a waiting thread, and `flush` takes that connection before the thread has the monitor again. `#remove` makes a connection for a waiting thread when it takes one away (`needs_new_connection`), `#flush` does not. It needs a connection idle for `idle_timeout` while a thread waits, which the default of 300 seconds rules out; `flush!` and `flush(0)` do not.
 
-The fix, on the branch [rails-bot/rails pool-stranded-waiters](https://github.com/rails/rails/compare/main...rails-bot:rails:pool-stranded-waiters), does both: `try_to_checkout_new_connection(checkout_timeout)` starts the wait in the critical section that finds it cannot connect, and `flush` calls `bulk_make_new_connections` for the waiting threads, up to as many as connections it took. `fix` and `fix_checkout_ends` check that design.
+The fix, merged as [rails/rails#60249](https://github.com/rails/rails/pull/60249), does both: `try_to_checkout_new_connection(checkout_timeout)` starts the wait in the critical section that finds it cannot connect, and `flush` calls `bulk_make_new_connections` for the waiting threads, up to as many as connections it took. `fix` and `fix_checkout_ends` check that design.
 
 `stranded_waiter_test.rb` reproduces both on the real pool. The first test subscribes to the start of the `checkout_wait.active_record` event, which the pool sends between the two critical sections, and lets the disconnect finish there. Neither was seen in the wild.
 
