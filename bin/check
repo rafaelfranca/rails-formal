@@ -76,13 +76,13 @@ check active_record/adapter Adapter retries_two           pass
 check active_record/adapter Adapter deadline_total        pass
 # what is still open in it
 check active_record/adapter Adapter tx_lost_on_retry      violation TxKept
-check active_record/adapter Adapter restore_begin_dropped violation Materializes
 check active_record/adapter Adapter restart_restore       violation NoInternalError
 check active_record/adapter Adapter deadline_per_budget   violation DeadlineRespected
-# with four changes that are not in rails/rails, and without the fourth
+# with three changes that are not in rails/rails, and without the third
 check active_record/adapter Adapter proposed              pass
 check active_record/adapter Adapter proposed_returns      pass
 check active_record/adapter Adapter savepoint_dirties     violation TxKept
 # fixed bugs, replayed
 check active_record/adapter Adapter before_59567          violation BoundedDepth
+check active_record/adapter Adapter before_60298          violation Materializes
 exit $status

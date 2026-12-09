@@ -1,14 +1,13 @@
 # frozen_string_literal: true
 
 # Reproduces on the real adapter the traces TLC finds for TxKept
-# (tx_lost_on_retry.cfg), Materializes (restore_begin_dropped.cfg),
-# NoInternalError (restart_restore.cfg) and DeadlineRespected
-# (deadline_per_budget.cfg). Copy into activerecord/test/cases/ of a
-# rails/rails checkout and run:
+# (tx_lost_on_retry.cfg), NoInternalError (restart_restore.cfg) and
+# DeadlineRespected (deadline_per_budget.cfg). Copy into
+# activerecord/test/cases/ of a rails/rails checkout and run:
 #
 #   cd activerecord && bin/test test/cases/restore_after_retry_test.rb
 #
-# The assertions describe what happens today (rails/rails 1afd4d07a81), so
+# The assertions describe what happens today (rails/rails 9f3d28820ffe), so
 # the tests pass while the hazards exist.
 require "cases/helper"
 
@@ -56,36 +55,6 @@ class RestoreAfterRetryTest < ActiveRecord::TestCase
     @connection.reconnect!(restore_transactions: true)
 
     assert_not_predicate @connection, :transaction_open?
-  end
-
-  # restore! clears @materialized and sends BEGIN again. When that BEGIN is
-  # dropped, the retry of reconnect! finds a transaction that is not
-  # materialized and skips it, and nothing sends its BEGIN later. Before
-  # #59567 the BEGIN reconnected by itself and was sent again.
-  test "a reconnect whose restoring BEGIN is dropped once leaves a transaction the server does not have" do
-    drop_next_begin = false
-    @connection.define_singleton_method(:begin_db_transaction) do
-      with_raw_connection(allow_retry: true, materialize_transactions: false) do
-        if drop_next_begin
-          drop_next_begin = false
-          raise ActiveRecord::ConnectionFailed, "connection dropped"
-        end
-      end
-      super()
-    end
-
-    @connection.transaction do
-      @connection.materialize_transactions
-      drop_next_begin = true
-      @connection.reconnect!(restore_transactions: true)
-
-      assert_predicate @connection, :transaction_open?
-      assert_not_predicate @connection.current_transaction, :materialized?
-      @connection.execute("INSERT INTO #{TABLE} (n) VALUES (1)")
-      raise ActiveRecord::Rollback
-    end
-
-    assert_equal 1, rows, "the insert was rolled back"
   end
 
   # A nested transaction that restarts its parent has no BEGIN of its own, but
