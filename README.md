@@ -244,7 +244,7 @@ Not modelled yet: what the forced variants do to the threads they take connectio
 
 ### `active_record/adapter`
 
-Queries, `verify!` and `reconnect!` of `ActiveRecord::ConnectionAdapters::AbstractAdapter`, with the `TransactionManager`, as of rails/rails `9f3d28820ff`. "Current main" below means that commit. It has the fix for one finding of this model, [#60298](https://github.com/rails/rails/pull/60298). That fix and the one of [#59567](https://github.com/rails/rails/pull/59567) are constants of the model: `TRUE` is the code as it is, and `FALSE` in a `before_*` configuration replays the bug. This one has no concurrency: one thread runs one call at a time, and what TLC explores is which round trip to the server fails. One step of the model is one round trip (a query, a ping, a connect) with the Ruby around it.
+Queries, `verify!` and `reconnect!` of `ActiveRecord::ConnectionAdapters::AbstractAdapter`, with the `TransactionManager`, as of rails/rails `0eafe73d86f`. "Current main" below means that commit. It has the fixes for two findings of this model, [#60298](https://github.com/rails/rails/pull/60298) and [#60301](https://github.com/rails/rails/pull/60301). Those fixes and the one of [#59567](https://github.com/rails/rails/pull/59567) are constants of the model: `TRUE` is the code as it is, and `FALSE` in a `before_*` configuration replays the bug. This one has no concurrency: one thread runs one call at a time, and what TLC explores is which round trip to the server fails. One step of the model is one round trip (a query, a ping, a connect) with the Ruby around it.
 
 The call stack is explicit, and nothing in the model says which method sends which query. The application's query, the one `configure_connection` sends and the `BEGIN` of a transaction are the same frame and go the same way: `ensure_connection_ready`, the retry budget and, when the query fails, `verify!` and `reconnect!`. That a query of `configure_connection` reconnects inside the `reconnect!` that is configuring ([#59567](https://github.com/rails/rails/pull/59567)), and that the `BEGIN` of a restore is a query that can be dropped too, follow from that.
 
@@ -280,31 +280,20 @@ The server may drop up to six round trips of one call, `connection_retries` is 1
 
 | Configuration | Meaning | Result |
 |---|---|---|
-| `main` | current main, the first four invariants and `Materializes` | holds, 30,401 states |
+| `main` | current main, the first four invariants, `TxKept`, `Materializes` and `TxAgreement` | holds, 26,515 states |
 | `returns` | the same under `FairSpec`, `Returns` only | holds |
-| `retries_two` | `connection_retries: 2`, up to nine dropped round trips | holds, 69,227 states |
-| `deadline_total` | `retry_deadline` of one tick, where a failed round trip and a backoff may each take one, and up to twelve dropped round trips: no query is sent again later than three ticks after it was first sent | holds, 295,540 states |
-| `tx_lost_on_retry` | current main, `TxKept` only | violated in 18 states, see below |
+| `retries_two` | `connection_retries: 2`, up to nine dropped round trips | holds, 55,342 states |
+| `deadline_total` | `retry_deadline` of one tick, where a failed round trip and a backoff may each take one, and up to twelve dropped round trips: no query is sent again later than three ticks after it was first sent | holds, 245,895 states |
 | `restart_restore` | current main, `NoInternalError` only | violated in 43 states, see below |
 | `deadline_per_budget` | `deadline_total` with a limit of one tick, the deadline itself | violated in 30 states, see below |
-| `proposed` | with three changes that are not in rails/rails and three nested transactions, all eight invariants | holds, 94,131 states |
+| `proposed` | with two changes that are not in rails/rails and three nested transactions, all eight invariants | holds, 94,131 states |
 | `proposed_returns` | the same under `FairSpec`, `Returns` only | holds |
-| `savepoint_dirties` | `proposed` without the third change, `TxKept` only | violated in 61 states, see below |
+| `savepoint_dirties` | `proposed` without the second change, `TxKept` only | violated in 61 states, see below |
 | `before_59567` | the code before [#59567](https://github.com/rails/rails/pull/59567), `BoundedDepth` only | violated in 19 states, see below |
 | `before_60298` | the code before [#60298](https://github.com/rails/rails/pull/60298), `Materializes` only | violated in 47 states, see below |
+| `before_60301` | the code before [#60301](https://github.com/rails/rails/pull/60301), `TxKept` only | violated in 18 states, see below |
 
-`restore_after_retry_test.rb` reproduces the three open findings on the real adapter. `nested_reconnect_test.rb` replays #59567: it fails on `a2aca560779`, the parent of the fix, with `SystemStackError`. `restore_begin_test.rb` replays #60298: it fails on `5257831119c`, the parent of the fix. They were run on SQLite only, against `9f3d28820ff` and those two parents, with a stand-in for `cases/helper`, not through `bin/test`.
-
-#### Open: a reconnect that is retried forgets the open transactions
-
-`tx_lost_on_retry`:
-
-1. The application is in a transaction that is still clean. `verify!` finds the connection dead and calls `reconnect!(restore_transactions: true)`.
-2. `reset_transaction(restore: true)` sets the `TransactionManager` aside, installs an empty one and yields to `configure_connection`, which raises a connection error.
-3. `reset_transaction` has no `ensure`, so the empty manager stays. The `rescue` of `reconnect!` retries, and this time `reset_transaction` sets the empty manager aside and restores that.
-4. `reconnect!` returns. `transaction_open?` is false inside the application's `transaction do` block.
-
-What the application writes next is committed at once, and the block ends without a word, whether it commits or rolls back: the test inserts a row, raises `ActiveRecord::Rollback`, and finds the row. A `configure_connection` that raises by itself did this before #59567 too. Since #59567 a dropped query of `configure_connection` does too: before, that query reconnected by itself and never reached the retry of `reconnect!`.
+`restore_after_retry_test.rb` reproduces the two open findings on the real adapter. `nested_reconnect_test.rb` replays #59567: it fails on `a2aca560779`, the parent of the fix, with `SystemStackError`. `restore_begin_test.rb` replays #60298: it fails on `5257831119c`, the parent of the fix. `configure_retry_test.rb` replays #60301: it fails on `0da8c48938a`, the parent of the fix. They were run on SQLite only, against `0eafe73d86f` and those three parents, with a stand-in for `cases/helper`, not through `bin/test`.
 
 #### Open: a reconnect inside a nested transaction raises an instrumentation error
 
@@ -314,15 +303,14 @@ What the application writes next is committed at once, and the block ends withou
 
 `deadline_per_budget`: the deadline is checked when a query fails, against the budget of that query. The reconnect that follows has a budget and a deadline of its own, and nobody looks at the query's deadline again before the query is sent the second time. A query that fails within the deadline, and a connect that fails once and backs off, add up to more than the deadline. The guide says a query is not retried once `retry_deadline` has passed since it was first tried. It may be a limit worth a sentence there and not a bug: `deadline_total` shows the overrun is bounded.
 
-#### Three changes, checked as designs
+#### Two changes, checked as designs
 
-`proposed` turns on three constants that stand for changes nobody has written yet. With all three, the eight invariants hold with three nested transactions, and with two also with `connection_retries: 2`. Taking either of the first two out brings its finding back. A fourth, `RestoreResumes`, was checked here as a design too, and is now [#60298](https://github.com/rails/rails/pull/60298).
+`proposed` turns on two constants that stand for changes nobody has written yet. With both, the eight invariants hold with three nested transactions, and with two also with `connection_retries: 2`. Taking the first out brings its finding back. Two more, `RestoreResumes` and `KeepTxOnRetry`, were checked here as designs too, and are now [#60298](https://github.com/rails/rails/pull/60298) and [#60301](https://github.com/rails/rails/pull/60301).
 
-- `KeepTxOnRetry`: `reset_transaction` puts the transactions it set aside back when its block raises.
 - `RestartSkipsRestore`: `restore!` does nothing for a `RestartParentTransaction`.
 - `SavepointKeepsClean`: `create_savepoint` passes `materialize_transactions: false`, as `begin_db_transaction` does.
 
-The third is one the model found in the design of the other two and of #60298, `savepoint_dirties`. `SAVEPOINT` is sent with the defaults of `query_command`, so it marks the current transaction dirty. During a restore that is the savepoint's own transaction. When the server then drops that `SAVEPOINT`, the retry of `reconnect!` finds a dirty transaction, restores nothing, and returns with no transaction open. It takes three levels: a savepoint that is materialized and clean exists only once a transaction nested in it was rolled back. No Ruby test here confirms the trace with the first two changes, since nobody has written them; on current main `reconnect!` returns with no transaction open in that state as well.
+The second is one the model found in the design of the first and of the two fixes since merged, `savepoint_dirties`. `SAVEPOINT` is sent with the defaults of `query_command`, so it marks the current transaction dirty. During a restore that is the savepoint's own transaction. When the server then drops that `SAVEPOINT`, the retry of `reconnect!` finds a dirty transaction, restores nothing, and returns with no transaction open. It takes three levels: a savepoint that is materialized and clean exists only once a transaction nested in it was rolled back. No Ruby test here confirms the trace with the first change, since nobody has written it; on current main `reconnect!` returns with no transaction open in that state as well, and `main` with three nested transactions violates `TxKept` in 61 states.
 
 #### Replayed: a restore whose `BEGIN` is dropped leaves a transaction the server does not have
 
@@ -335,6 +323,17 @@ The third is one the model found in the design of the other two and of #60298, `
 5. `reconnect!` returns, and the query is sent again, outside any transaction.
 
 Every write of the block was committed at once, and a rollback at the end of the block sent nothing. It was a regression of #59567: before it, the dropped `BEGIN` reconnected by itself and was sent again. [#60298](https://github.com/rails/rails/pull/60298) has `restore!` remember, in `@restoring`, that the transaction still needs its `BEGIN`, so the restore of the retry sends it again (`RestoreResumes`). With it `main` and `retries_two` also check `Materializes`.
+
+#### Replayed: a reconnect that is retried forgets the open transactions
+
+`before_60301`:
+
+1. The application is in a transaction that is still clean. `verify!` finds the connection dead and calls `reconnect!(restore_transactions: true)`.
+2. `reset_transaction(restore: true)` sets the `TransactionManager` aside, installs an empty one and yields to `configure_connection`, which raises a connection error.
+3. `reset_transaction` had no `ensure`, so the empty manager stayed. The `rescue` of `reconnect!` retried, and this time `reset_transaction` set the empty manager aside and restored that.
+4. `reconnect!` returned. `transaction_open?` was false inside the application's `transaction do` block.
+
+What the application wrote next was committed at once, and the block ended without a word, whether it committed or rolled back. A `configure_connection` that raised by itself did this before #59567 too. Since #59567 a dropped query of `configure_connection` did too: before, that query reconnected by itself and never reached the retry of `reconnect!`. [#60301](https://github.com/rails/rails/pull/60301) has `reset_transaction` put the transactions it set aside back when its block raises, so the retry sets them aside again and restores them (`KeepTxOnRetry`). With it `main` and `retries_two` also check `TxKept` and `TxAgreement`.
 
 #### Replayed: a query of `configure_connection` reconnects inside `reconnect!`
 

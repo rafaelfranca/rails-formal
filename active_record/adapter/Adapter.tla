@@ -1,7 +1,7 @@
 ------------------------------ MODULE Adapter ------------------------------
 (* Queries, verify! and reconnect! of
    ActiveRecord::ConnectionAdapters::AbstractAdapter with its
-   TransactionManager, as of rails/rails 9f3d28820ffe. One thread, so there
+   TransactionManager, as of rails/rails 0eafe73d86fe. One thread, so there
    are no interleavings: what is explored is which round trip to the server
    fails. One step of the model is one round trip (a query, a ping, a
    connect) with the Ruby around it. README.md maps actions to methods.
@@ -12,19 +12,19 @@
    ensure_connection_ready, the retry budget and, when it fails, verify! and
    reconnect!. What nests in what follows from that.
 
-   These two are TRUE for the code as it is, and FALSE replays the code
+   These three are TRUE for the code as it is, and FALSE replays the code
    before the fix:
    Fix59567            #59567: reconnect_can_restore_state? is false while
                        attempt_configure_connection runs
    RestoreResumes      #60298: a transaction whose restore! failed after it
                        cleared @materialized is restored by the next
                        restore! (@restoring)
+   KeepTxOnRetry       #60301: reset_transaction puts the transactions it set
+                       aside back when its block raises, so the retry of
+                       reconnect! sets them aside again
 
-   These three are FALSE for the code as it is. Each is a change the model
+   These two are FALSE for the code as it is. Each is a change the model
    checks as a design; none is in rails/rails:
-   KeepTxOnRetry       reset_transaction puts the transactions it set aside
-                       back when its block raises, so the retry of reconnect!
-                       sets them aside again
    RestartSkipsRestore restore! does nothing for a RestartParentTransaction
    SavepointKeepsClean create_savepoint passes materialize_transactions:
                        false, as begin_db_transaction does, so a SAVEPOINT
@@ -38,8 +38,8 @@
    DeadlineBound are the limits the properties below check. *)
 EXTENDS Naturals, Sequences
 
-CONSTANTS Retries, MaxFaults, MaxTx, Fix59567, RestoreResumes,
-          KeepTxOnRetry, RestartSkipsRestore, SavepointKeepsClean,
+CONSTANTS Retries, MaxFaults, MaxTx, Fix59567, RestoreResumes, KeepTxOnRetry,
+          RestartSkipsRestore, SavepointKeepsClean,
           Timed, Deadline, MaxClock, DepthBound, ConnectBound, DeadlineBound
 
 VARIABLES stack,    \* the call stack, the running method last
@@ -317,7 +317,11 @@ RFinish ==
   /\ UNCHANGED <<tms, cur, srvTx, appTx, env, hist>>
 
 \* the rescue of reconnect!: backoff and retry, or attempt_configure_connection
-\* calls disconnect! and raises
+\* calls disconnect! and raises. #60301 puts old_state back in a rescue of
+\* reset_transaction. The model does it here, on the retry: when reconnect!
+\* gives up, disconnect! resets the transactions anyway, and a restore! that
+\* raises runs after the swap at the end of reset_transaction, when cur is
+\* Top.old already.
 RRescue ==
   /\ Raised({"reconnect"})
   /\ IF exc = "conn" /\ Top.left > 0 /\ ~Expired(Top.dl, clock)
