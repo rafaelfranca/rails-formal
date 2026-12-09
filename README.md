@@ -258,7 +258,7 @@ The call stack is explicit, and nothing in the model says which method sends whi
 | `RConfigure` | `#configure_connection`: no query, or one |
 | `RRestore`, `RLoop`, `RDone` | the end of `#reset_transaction`, `TransactionManager#restore_transactions` and `Transaction#restore!` |
 | `RFinish`, `RRescue` | the end of `#reconnect!`, and its `rescue`: `backoff` and `retry`, or `disconnect!` and raise |
-| `AppQuery`, `AppVerify`, `AppBegin`, `AppClose` | what the application calls: a query with or without `allow_retry`, `verify!`, `begin_transaction` (a real transaction, one that restarts its parent, or a savepoint), and the end of a transaction block |
+| `AppQuery`, `AppVerify`, `AppBegin`, `AppClose` | what the application calls: a query with or without `allow_retry`, `verify!`, `begin_transaction` (a real transaction, one that restarts its parent, or a savepoint), and `commit_transaction` or `rollback_transaction` at the end of a block, of which only the commit dirties the parent |
 | `Rest` | between two calls: time passes, a checkout clears `@verified`, the server may close the connection, and an exception ends the application's transaction blocks |
 | `ad` | `@raw_connection` (nil, live, or an object whose server is gone), `@verified`, `@needs_reconnect`, `@last_activity` within `verify_timeout`, `@configuring_connection` |
 | `tms`, `cur` | every `TransactionManager` made so far, and which one is `@transaction_manager` |
@@ -280,16 +280,17 @@ The server may drop up to six round trips of one call, `connection_retries` is 1
 
 | Configuration | Meaning | Result |
 |---|---|---|
-| `main` | current main, the first four invariants | holds, 24,655 states |
+| `main` | current main, the first four invariants | holds, 35,085 states |
 | `returns` | the same under `FairSpec`, `Returns` only | holds |
-| `retries_two` | `connection_retries: 2`, up to nine dropped round trips | holds, 55,748 states |
-| `deadline_total` | `retry_deadline` of one tick, where a failed round trip and a backoff may each take one: no query is sent again later than three ticks after it was first sent | holds, 258,655 states |
+| `retries_two` | `connection_retries: 2`, up to nine dropped round trips | holds, 73,787 states |
+| `deadline_total` | `retry_deadline` of one tick, where a failed round trip and a backoff may each take one, and up to twelve dropped round trips: no query is sent again later than three ticks after it was first sent | holds, 308,486 states |
 | `tx_lost_on_retry` | current main, `TxKept` only | violated in 18 states, see below |
 | `restore_begin_dropped` | current main, `Materializes` only | violated in 47 states, see below |
 | `restart_restore` | current main, `NoInternalError` only | violated in 43 states, see below |
 | `deadline_per_budget` | `deadline_total` with a limit of one tick, the deadline itself | violated in 30 states, see below |
-| `proposed` | with three changes that are not in rails/rails, all eight invariants | holds, 19,748 states |
+| `proposed` | with four changes that are not in rails/rails and three nested transactions, all eight invariants | holds, 93,811 states |
 | `proposed_returns` | the same under `FairSpec`, `Returns` only | holds |
+| `savepoint_dirties` | `proposed` without the fourth change, `TxKept` only | violated in 61 states, see below |
 | `before_59567` | the code before [#59567](https://github.com/rails/rails/pull/59567), `BoundedDepth` only | violated in 19 states |
 
 `restore_after_retry_test.rb` reproduces the four open findings on the real adapter, and `nested_reconnect_test.rb` replays #59567: it fails on `a2aca560779`, the parent of the fix, with `SystemStackError`. Both were run on SQLite only, against `1afd4d07a81` and `a2aca560779`, with a stand-in for `cases/helper`, not through `bin/test`.
@@ -325,16 +326,19 @@ Every write of the block is committed at once, and a rollback at the end of the 
 
 `deadline_per_budget`: the deadline is checked when a query fails, against the budget of that query. The reconnect that follows has a budget and a deadline of its own, and nobody looks at the query's deadline again before the query is sent the second time. A query that fails within the deadline, and a connect that fails once and backs off, add up to more than the deadline. The guide says a query is not retried once `retry_deadline` has passed since it was first tried. It may be a limit worth a sentence there and not a bug: `deadline_total` shows the overrun is bounded.
 
-#### Three changes, checked as designs
+#### Four changes, checked as designs
 
-`proposed` turns on three constants that stand for changes nobody has written yet. With all three, the eight invariants hold, also with `connection_retries: 2` and with three nested transactions. Taking any one of them out brings its finding back.
+`proposed` turns on four constants that stand for changes nobody has written yet. With all four, the eight invariants hold with three nested transactions, and with two also with `connection_retries: 2`. Taking any one of the first three out brings its finding back.
 
 - `KeepTxOnRetry`: `reset_transaction` puts the transactions it set aside back when its block raises.
 - `RestoreResumes`: a transaction whose `restore!` failed after it cleared `@materialized` is restored by the next `restore!`.
 - `RestartSkipsRestore`: `restore!` does nothing for a `RestartParentTransaction`.
+- `SavepointKeepsClean`: `create_savepoint` passes `materialize_transactions: false`, as `begin_db_transaction` does.
+
+The fourth is one the model found in the design of the first three, `savepoint_dirties`. `SAVEPOINT` is sent with the defaults of `query_command`, so it marks the current transaction dirty. During a restore that is the savepoint's own transaction. When the server then drops that `SAVEPOINT`, the retry of `reconnect!` finds a dirty transaction, restores nothing, and returns with no transaction open. It takes three levels: a savepoint that is materialized and clean exists only once a transaction nested in it was rolled back. No Ruby test here confirms the trace with the first three changes, since nobody has written them; on current main `reconnect!` returns with no transaction open in that state as well.
 
 #### Replayed: a query of `configure_connection` reconnects inside `reconnect!`
 
 `before_59567`: the server accepts every connect and drops the first query on the new connection, as a pooler can. That query is sent by `configure_connection`, inside `reconnect!`. It found `reconnect_can_restore_state?` true, so it called `verify!` and `reconnect!` itself, with a retry budget of its own, and the query of that `configure_connection` did the same. No budget ran out, and the call ended in `SystemStackError`. [#59567](https://github.com/rails/rails/pull/59567) makes `reconnect_can_restore_state?` false while `attempt_configure_connection` runs.
 
-Not modelled yet: other threads on the connection's lock and the pool, `@unconfigured_connection`, `raw_connection` handed out (`@raw_connection_dirty`), `reset!`, `COMMIT` and `ROLLBACK` as queries that can fail, the errors a query can be retried for without reconnecting (deadlocks, lock timeouts), exceptions that are not `StandardError` such as a timeout, the statement cache, and what the concrete adapters do differently (`reconnect` on PostgreSQL resets the connection in place). Time is ticks: a failed round trip and a backoff take none or one, and a round trip that succeeds takes none.
+Not modelled yet: other threads on the connection's lock and the pool, `@unconfigured_connection`, `raw_connection` handed out (`@raw_connection_dirty`), `reset!`, `COMMIT` and `ROLLBACK` as queries that can fail, the savepoint a `ROLLBACK TO SAVEPOINT` leaves on the server and the restart of the parent when a nested transaction rolls back, the errors a query can be retried for without reconnecting (deadlocks, lock timeouts), exceptions that are not `StandardError` such as a timeout, the statement cache, and what the concrete adapters do differently (`reconnect` on PostgreSQL resets the connection in place). Time is ticks: a failed round trip and a backoff take none or one, and a round trip that succeeds takes none.

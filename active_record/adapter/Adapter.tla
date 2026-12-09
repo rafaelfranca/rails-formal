@@ -16,7 +16,7 @@
    #59567: reconnect_can_restore_state? is false while
    attempt_configure_connection runs.
 
-   These three are FALSE for the code as it is. Each is a change the model
+   These four are FALSE for the code as it is. Each is a change the model
    checks as a design; none is in rails/rails:
    KeepTxOnRetry       reset_transaction puts the transactions it set aside
                        back when its block raises, so the retry of reconnect!
@@ -24,6 +24,9 @@
    RestoreResumes      a transaction whose restore! failed after it cleared
                        @materialized is restored by the next restore!
    RestartSkipsRestore restore! does nothing for a RestartParentTransaction
+   SavepointKeepsClean create_savepoint passes materialize_transactions:
+                       false, as begin_db_transaction does, so a SAVEPOINT
+                       does not dirty the transaction
 
    The others choose the environment. Retries is connection_retries.
    MaxFaults is how many round trips of one call the server may drop, MaxTx
@@ -34,7 +37,7 @@
 EXTENDS Naturals, Sequences
 
 CONSTANTS Retries, MaxFaults, MaxTx, Fix59567,
-          KeepTxOnRetry, RestoreResumes, RestartSkipsRestore,
+          KeepTxOnRetry, RestoreResumes, RestartSkipsRestore, SavepointKeepsClean,
           Timed, Deadline, MaxClock, DepthBound, ConnectBound, DeadlineBound
 
 VARIABLES stack,    \* the call stack, the running method last
@@ -50,10 +53,10 @@ VARIABLES stack,    \* the call stack, the running method last
           srvTx,    \* how many transactions and savepoints the server has open
           appTx,    \* how many `transaction do` blocks the application is in
           clock, faults,                  \* of the running call
-          sent, connects, resentAfter, clean \* history of the running call
+          sent, connects, resentAfter, allowed \* history of the last call
 
 env == <<clock, faults>>
-hist == <<sent, connects, resentAfter, clean>>
+hist == <<sent, connects, resentAfter, allowed>>
 vars == <<stack, exc, result, ad, tms, cur, srvTx, appTx, env, hist>>
 
 EmptyTm == [txs |-> <<>>, unmat |-> FALSE, busy |-> FALSE]
@@ -68,7 +71,7 @@ Reconnect(restore) == [Blank EXCEPT !.m = "reconnect", !.restore = restore]
 \* begin_db_transaction: query_command("BEGIN", allow_retry: true,
 \* materialize_transactions: false); create_savepoint: the defaults
 BeginQuery(kind) == IF kind = "real" THEN Query("begin", TRUE, FALSE)
-                                     ELSE Query("savepoint", FALSE, TRUE)
+                                     ELSE Query("savepoint", FALSE, ~SavepointKeepsClean)
 
 Top == stack[Len(stack)]
 At(m, pc) == stack # <<>> /\ exc = "none" /\ Top.m = m /\ Top.pc = pc
@@ -103,7 +106,7 @@ Init == /\ stack = <<>> /\ exc = "none" /\ result = "none"
                  recent |-> FALSE, configuring |-> FALSE]
         /\ tms = <<EmptyTm>> /\ cur = 1 /\ srvTx = 0 /\ appTx = 0
         /\ clock = 0 /\ faults = 0
-        /\ sent = 0 /\ connects = 0 /\ resentAfter = 0 /\ clean = TRUE
+        /\ sent = 0 /\ connects = 0 /\ resentAfter = 0 /\ allowed = 0
 
 \* --- a query: QueryIntent#execute! and #execute_intent ---------------------
 QStart ==
@@ -161,7 +164,7 @@ QSend ==
                 /\ Fail("conn", c)
              \/ /\ ad.raw = "lost" /\ Fail("conn", c) /\ UNCHANGED <<faults, sent>>
              \/ /\ ad.raw = "nil" /\ Fail("internal", c) /\ UNCHANGED <<faults, sent>>
-  /\ UNCHANGED <<cur, appTx, connects, clean>>
+  /\ UNCHANGED <<cur, appTx, connects, allowed>>
 
 \* --- TransactionManager#materialize_transactions ----------------------------
 MStart ==
@@ -260,7 +263,7 @@ RConnect ==
              /\ ad' = [ad EXCEPT !.raw = "nil"]
              /\ exc' = "conn"
              /\ UNCHANGED <<stack, tms, cur>>
-  /\ UNCHANGED <<result, appTx, sent, resentAfter, clean>>
+  /\ UNCHANGED <<result, appTx, sent, resentAfter, allowed>>
 
 \* configure_connection: no query, or one
 RConfigure ==
@@ -336,7 +339,10 @@ Unwind ==
 \* --- the application ---------------------------------------------------------
 Idle == stack = <<>> /\ result = "none"
 StartCall(f) == /\ stack' = <<f>> /\ clock' = 0 /\ faults' = 0
-                /\ sent' = 0 /\ connects' = 0 /\ resentAfter' = 0 /\ clean' = Restorable(cur)
+                /\ sent' = 0 /\ connects' = 0 /\ resentAfter' = 0
+                \* how often the server may get the application's query
+                /\ allowed' = IF f.kind # "app" THEN 0
+                              ELSE IF f.ar /\ Restorable(cur) THEN 2 ELSE 1
                 /\ UNCHANGED <<exc, result, ad, tms, cur, srvTx, appTx>>
 
 AppQuery == Idle /\ \E ar \in BOOLEAN : StartCall(Query("app", ar, TRUE))
@@ -357,14 +363,17 @@ AppBegin ==
   /\ appTx' = appTx + 1
   /\ UNCHANGED <<stack, exc, result, ad, cur, srvTx, env, hist>>
 
-\* commit_transaction or rollback_transaction, without their queries
+\* commit_transaction or rollback_transaction, without their queries. Only a
+\* commit dirties the parent. ROLLBACK TO SAVEPOINT leaves the savepoint on
+\* the server, where the next one of that name shadows it: counted as gone.
 AppClose ==
   /\ Idle /\ Txs(cur) # <<>> /\ appTx = Len(Txs(cur))
-  /\ LET ts == Txs(cur)  n == Len(ts)  t == ts[n]
-         rest == SubSeq(ts, 1, n - 1)
-     IN /\ tms' = [tms EXCEPT ![cur].txs = IF t.dirty /\ n > 1 THEN [rest EXCEPT ![n - 1].dirty = TRUE]
-                                                                ELSE rest]
-        /\ srvTx' = IF t.kind # "restart" /\ t.mat /\ srvTx > 0 THEN srvTx - 1 ELSE srvTx
+  /\ \E commit \in BOOLEAN :
+       LET ts == Txs(cur)  n == Len(ts)  t == ts[n]
+           rest == SubSeq(ts, 1, n - 1)
+       IN /\ tms' = [tms EXCEPT ![cur].txs = IF commit /\ t.dirty /\ n > 1
+                                                THEN [rest EXCEPT ![n - 1].dirty = TRUE] ELSE rest]
+          /\ srvTx' = IF t.kind # "restart" /\ t.mat /\ srvTx > 0 THEN srvTx - 1 ELSE srvTx
   /\ appTx' = appTx - 1
   /\ UNCHANGED <<stack, exc, result, ad, cur, env, hist>>
 
@@ -398,8 +407,7 @@ BoundedDepth == Len(stack) <= DepthBound
 AttemptsBounded == connects <= ConnectBound
 \* The application's query reaches the server once, or twice when it allowed
 \* a retry and no transaction was dirty when it started.
-SentBound == stack # <<>> /\ stack[1].kind = "app"
-               => sent <= (IF stack[1].ar /\ clean THEN 2 ELSE 1)
+SentBound == sent <= allowed
 \* A call returns, or raises a connection error: never an internal error.
 NoInternalError == exc # "internal" /\ result # "internal"
 \* After a call that returned, the adapter has the application's transactions,
