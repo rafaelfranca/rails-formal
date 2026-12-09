@@ -1,12 +1,17 @@
 # frozen_string_literal: true
 
-# Reproduces on the real pool the traces TLC finds with FiberIsolation
-# (fibers_no_bias.cfg and fibers_abandoned.cfg). Copy into
+# Replays and reproduces on the real pool the traces TLC finds with
+# FiberIsolation (before_60259.cfg and fibers_abandoned.cfg). Copy into
 # activerecord/test/cases/ of a rails/rails checkout and run:
 #
 #   cd activerecord && bin/test test/cases/fiber_isolation_test.rb
 #
-# The assertions describe the hazard, so the tests pass while it exists.
+# The bias under fiber isolation (before_60259.cfg) was fixed by
+# https://github.com/rails/rails/pull/60259: its test describes the fixed
+# behaviour, so it fails on that pull request's parent commit (5874ecc9e04,
+# the first parent of its merge 4d209c3ac58). The abandoned fiber
+# (fibers_abandoned.cfg) is still a hazard: its test describes it, so it
+# passes while the hazard exists.
 require "cases/helper"
 
 class FiberIsolationTest < ActiveRecord::TestCase
@@ -28,10 +33,12 @@ class FiberIsolationTest < ActiveRecord::TestCase
     assert_equal :disconnected, disconnect_behind_a_waiting_checkout(:thread)
   end
 
-  # BiasedConditionVariable compares Thread.current with the execution
-  # context, which is a Fiber here, so it prefers nobody.
-  test "under fiber isolation, disconnect waits behind it and times out" do
-    assert_equal ActiveRecord::ExclusiveConnectionTimeoutError, disconnect_behind_a_waiting_checkout(:fiber)
+  # Before #60259 BiasedConditionVariable compared Thread.current with the
+  # execution context, which is a Fiber here, so it preferred nobody and the
+  # disconnect waited behind the checkout and timed out. Now it compares the
+  # execution context.
+  test "under fiber isolation, disconnect goes ahead of a waiting checkout" do
+    assert_equal :disconnected, disconnect_behind_a_waiting_checkout(:fiber)
   end
 
   # reap takes back the connections of owners that are not alive?. A thread
@@ -77,8 +84,8 @@ class FiberIsolationTest < ActiveRecord::TestCase
       conn = pool.checkout
       done = Queue.new
 
-      first = Thread.new { pool.with_connection { done.pop } }
-      Thread.pass until pool.num_waiting_in_queue == 1
+      first = Thread.new { pool.with_connection { done.pop(timeout: 5) } }
+      wait_until { pool.num_waiting_in_queue == 1 }
 
       result = nil
       second = Thread.new do
@@ -89,10 +96,21 @@ class FiberIsolationTest < ActiveRecord::TestCase
       ensure
         done << true
       end
-      Thread.pass until pool.num_waiting_in_queue == 2
+      wait_until { pool.num_waiting_in_queue == 2 }
 
       pool.checkin(conn)
-      [first, second].each(&:join)
+      [first, second].each { |thread| assert thread.join(5), "a thread did not finish" }
       result
+    ensure
+      first&.kill&.join(5)
+      second&.kill&.join(5)
+    end
+
+    def wait_until
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5
+      until yield
+        raise "timed out" if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+        Thread.pass
+      end
     end
 end

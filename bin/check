@@ -28,36 +28,43 @@ check active_record/pinned_lease PinnedLease before_60182    violation
 check active_record/pinned_lease PinnedLease after_60182     pass
 check active_record/pinned_lease PinnedLease unpin_in_flight violation
 
-check active_record/pool Pool main                 pass
-check active_record/pool Pool checkout_ends        pass
-check active_record/pool Pool faults               pass
-check active_record/pool Pool atomic_wait          pass
-check active_record/pool Pool wide                 pass
-check active_record/pool Pool fix                  pass
-check active_record/pool Pool fix_checkout_ends    pass
+# the code as it is
+check active_record/pool Pool main                      pass
+check active_record/pool Pool checkout_ends             pass
+check active_record/pool Pool faults                    pass
+check active_record/pool Pool wide                      pass
+check active_record/pool Pool flush_zero                pass
+check active_record/pool Pool flush_zero_checkout_ends  pass
 check active_record/pool Pool maintenance               pass
 check active_record/pool Pool maintenance_sync          pass
-check active_record/pool Pool maintenance_fix           pass
+check active_record/pool Pool maintenance_flush_zero    pass
 check active_record/pool Pool maintenance_checkout_ends pass
+check active_record/pool Pool forced_maintenance        pass
 check active_record/pool Pool pinned                    pass
+check active_record/pool Pool pinned_group              pass
 check active_record/pool Pool fibers                    pass
-check active_record/pool Pool discard                   pass
-check active_record/pool Pool dead_reclaimed            pass
 check active_record/pool Pool group_signalled_first     pass
-check active_record/pool Pool pinned_disconnect_fix     pass
-check active_record/pool Pool pinned_disconnect_fix_deadlock violation NoLockCycle
-check active_record/pool Pool pinned_clear_orphan       violation AvailIsIdle
-check active_record/pool Pool before_9dbbff9            violation LockExcludes
-check active_record/pool Pool pinned_disconnect_deadlock violation NoLockCycle
-check active_record/pool Pool fibers_no_bias            violation GroupSignalledFirst
+check active_record/pool Pool dead_reclaimed            pass
+check active_record/pool Pool discard                   pass
+# what is still open in it
+check active_record/pool Pool faults_strand_waiter      violation NoStrandedWaiter
+check active_record/pool Pool pinned_unpin_in_flight    violation HolderOwns
+check active_record/pool Pool reaper_lock_deadlock      violation NoReaperLockCycle
 check active_record/pool Pool fibers_abandoned          violation temporal
 check active_record/pool Pool discard_during_connect    violation CheckoutReturnsLeased
-check active_record/pool Pool forced_maintenance        violation MaintainingCounts
-check active_record/pool Pool pinned_disconnect         violation GroupWaits
-check active_record/pool Pool pinned_disconnect_spins   violation CollectedBounded
-check active_record/pool Pool pinned_unpin_in_flight    violation HolderOwns
-check active_record/pool Pool before_4992df6       violation LeaseRecorded
-check active_record/pool Pool before_fb13445       violation NoLeak
-check active_record/pool Pool stranded_waiter      violation NoStrandedWaiter
-check active_record/pool Pool flush_strands_waiter violation NoStrandedWaiter
+# a proposed fix
+check active_record/pool Pool reaper_lock_fix           pass
+check active_record/pool Pool reaper_lock_fix_pinner    pass
+# fixed bugs, replayed
+check active_record/pool Pool before_4992df6            violation LeaseRecorded
+check active_record/pool Pool before_fb13445            violation NoLeak
+check active_record/pool Pool before_9dbbff9            violation LockExcludes
+check active_record/pool Pool before_60249              violation NoStrandedWaiter
+check active_record/pool Pool before_60249_flush        violation NoStrandedWaiter
+check active_record/pool Pool before_60256              violation MaintainingCounts
+check active_record/pool Pool before_60257              violation GroupWaits
+check active_record/pool Pool before_60257_spins        violation CollectedBounded
+check active_record/pool Pool before_60258              violation AvailIsIdle
+check active_record/pool Pool before_60259              violation GroupSignalledFirst
+check active_record/pool Pool before_60262              violation NoLockCycle
 exit $status

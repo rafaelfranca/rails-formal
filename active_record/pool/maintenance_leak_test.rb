@@ -1,12 +1,14 @@
 # frozen_string_literal: true
 
-# Reproduces on the real pool the trace TLC finds for MaintainingCounts with
-# forced_maintenance.cfg. Copy into activerecord/test/cases/ of a rails/rails
+# Replays on the real pool the trace TLC finds for MaintainingCounts with
+# before_60256.cfg. Copy into activerecord/test/cases/ of a rails/rails
 # checkout and run:
 #
 #   cd activerecord && bin/test test/cases/maintenance_leak_test.rb
 #
-# The assertions describe the hazard, so the test passes while it exists.
+# Fixed by https://github.com/rails/rails/pull/60256. The assertions describe
+# the fixed behaviour, so the test fails on that pull request's parent commit
+# (0ef62b41054, the first parent of its merge 64cfee5f628).
 require "cases/helper"
 
 class MaintenanceLeakTest < ActiveRecord::TestCase
@@ -29,10 +31,11 @@ class MaintenanceLeakTest < ActiveRecord::TestCase
   #
   # A keepalive ping is stuck, as on a database that stopped answering.
   # disconnect! gives up waiting for that connection and takes it. When the
-  # ping returns, return_from_maintenance raises in conn.expire, before it
-  # counts @maintaining down. From then on a checkout that finds the queue
-  # empty waits for a connection "under maintenance" that does not exist.
-  test "disconnect! during maintenance leaves the pool waiting for a connection that never comes" do
+  # ping returns, return_from_maintenance raises in conn.expire. Before #60256
+  # that skipped counting @maintaining down, and from then on a checkout that
+  # found the queue empty waited for a connection "under maintenance" that did
+  # not exist. Now @maintaining is counted down in an ensure.
+  test "disconnect! during maintenance leaves no connection counted as under maintenance" do
     conn = @pool.checkout
     @pool.checkin(conn)
 
@@ -40,7 +43,7 @@ class MaintenanceLeakTest < ActiveRecord::TestCase
     resume = Queue.new
     conn.define_singleton_method(:active?) do
       pinging << true
-      resume.pop
+      resume.pop(timeout: 5)
       true
     end
 
@@ -54,23 +57,26 @@ class MaintenanceLeakTest < ActiveRecord::TestCase
     end
 
     @pool.keep_alive(-1) # on the pool's executor, as the reaper runs it
-    pinging.pop
+    assert pinging.pop(timeout: 5), "the keepalive ping did not start"
 
     @pool.disconnect!
     resume << true
-    assert_equal "Cannot expire connection, it is not currently leased.", expired.pop.message
+    assert_equal "Cannot expire connection, it is not currently leased.", expired.pop(timeout: 5)&.message
 
-    assert_equal 1, @pool.instance_variable_get(:@maintaining), "no connection is under maintenance"
+    assert_equal 0, @pool.instance_variable_get(:@maintaining), "no connection is under maintenance"
     assert_equal 0, @pool.stat[:connections], "the pool is empty"
 
     2.times do
       started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-      error = assert_raises(ActiveRecord::ConnectionTimeoutError) { @pool.checkout }
+      checked_out = assert_nothing_raised { @pool.checkout }
       waited = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
 
-      assert_match(/all pooled connections were in use/, error.message)
-      assert_operator waited, :>=, 0.2
-      assert_equal 0, @pool.stat[:connections], "and stays empty"
+      assert_operator waited, :<, 0.2
+      assert_not_same conn, checked_out
+      assert_includes @pool.connections, checked_out
     end
+    assert_equal 2, @pool.stat[:connections], "the pool establishes new connections"
+  ensure
+    resume&.close
   end
 end
