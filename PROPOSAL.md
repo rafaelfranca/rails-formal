@@ -20,20 +20,21 @@
     - Under fiber isolation an abandoned fiber's connection is never reaped, which may be a known limit.
     - A checkout that was connecting when the pool is discarded by hand returns a connection nobody owns.
 - **In the adapter, four more**, each reproduced by a Ruby test. There the model has one thread, and explores which round trip to the server fails.
-  - **Fixed, one.** A restore whose `BEGIN` is dropped left a transaction the server did not have, so a rolled back block was committed. A regression of [#59567](https://github.com/rails/rails/pull/59567), merged the day the model was written, and fixed by [#60298](https://github.com/rails/rails/pull/60298) as the model proposed.
-  - **Open, three**, on `9f3d28820ff`.
-    - A `reconnect!` that is retried after `configure_connection` failed forgets the open transactions: the block goes on outside any transaction.
+  - **Fixed, two**, each as the model proposed.
+    - A restore whose `BEGIN` is dropped left a transaction the server did not have, so a rolled back block was committed. A regression of [#59567](https://github.com/rails/rails/pull/59567), merged the day the model was written ([#60298](https://github.com/rails/rails/pull/60298)).
+    - A `reconnect!` that was retried after `configure_connection` failed forgot the open transactions: the block went on outside any transaction, and a rolled back block was committed ([#60301](https://github.com/rails/rails/pull/60301)).
+  - **Open, two**, on `0eafe73d86f`.
     - A reconnect inside a nested transaction raises `InstrumentationNotStartedError`.
     - A query is sent again after `retry_deadline`, which may be a limit to document.
 
-  The model with three changes nobody has written yet has none of the first two. The third is one it found in the design of the other two and of #60298.
+  The model with two changes nobody has written yet has none of the first. The second is one it found in the design of the first and of #60298 and #60301.
 - **Four earlier fixes, replayed** the same way: [#60182](https://github.com/rails/rails/pull/60182), [4992df6324f](https://github.com/rails/rails/commit/4992df6324f), [fb134455f47](https://github.com/rails/rails/commit/fb134455f47) and [9dbbff98885](https://github.com/rails/rails/commit/9dbbff98885). So is [#59567](https://github.com/rails/rails/pull/59567) in the adapter, which a user reported.
 - **What holds on main** (`992a6c1165e`). On three threads, the reaper and two connections, in every reachable state: no connection is leased to two threads, none is lost, the pool never exceeds its size, every checkout ends with a connection or a timeout, a thread waits for its timeout only on a full pool, and the reaper and `disconnect` never take a connection in use. The same holds with a thread doing the reaper's maintenance work. Under fiber isolation the safety properties hold; that every checkout ends was not checked there. With a pinned connection it holds only under assumptions the README states.
 - **Fixes checked as designs before they were written.** The model with the change of #60263 has no cycle between the reaper lock and the pinned connection's lock, in 5.2 million states. With the change of #60268 no checkout is stranded by a failed connect, and the model showed the one case that change leaves, a checkout waiting for a connection under maintenance.
 
 ## What it costs
 
-- **Size:** three models, 1,495 lines of TLA+, 52 configurations. `bin/check` runs them in about twenty-two minutes on 12 cores.
+- **Size:** three models, 1,499 lines of TLA+, 52 configurations. `bin/check` runs them in about twenty-two minutes on 12 cores.
 - **Tools:** TLC is one jar and needs Java; nothing is added to the Gemfile.
 - **Skill:** reading a model takes an afternoon to learn, writing one a few days. A model is a second description of the design and can drift from the code. Three things limit that:
   - each model maps its actions to Ruby methods;

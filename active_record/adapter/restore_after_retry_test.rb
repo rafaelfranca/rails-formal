@@ -1,13 +1,12 @@
 # frozen_string_literal: true
 
-# Reproduces on the real adapter the traces TLC finds for TxKept
-# (tx_lost_on_retry.cfg), NoInternalError (restart_restore.cfg) and
-# DeadlineRespected (deadline_per_budget.cfg). Copy into
-# activerecord/test/cases/ of a rails/rails checkout and run:
+# Reproduces on the real adapter the traces TLC finds for NoInternalError
+# (restart_restore.cfg) and DeadlineRespected (deadline_per_budget.cfg). Copy
+# into activerecord/test/cases/ of a rails/rails checkout and run:
 #
 #   cd activerecord && bin/test test/cases/restore_after_retry_test.rb
 #
-# The assertions describe what happens today (rails/rails 9f3d28820ffe), so
+# The assertions describe what happens today (rails/rails 0eafe73d86fe), so
 # the tests pass while the hazards exist.
 require "cases/helper"
 
@@ -27,34 +26,6 @@ class RestoreAfterRetryTest < ActiveRecord::TestCase
     @connection.reconnect!
     @connection.drop_table(TABLE, if_exists: true)
     @connection.disconnect!
-  end
-
-  # reset_transaction(restore: true) sets the transactions aside and puts them
-  # back after its block. When the block raises it does not, so the retry in
-  # reconnect! sets an empty TransactionManager aside and restores that.
-  test "a reconnect whose configure_connection fails once forgets the open transaction" do
-    fail_configure_once
-
-    @connection.transaction do
-      @connection.reconnect!(restore_transactions: true) # as verify! does after a failed query
-
-      assert_not_predicate @connection, :transaction_open?
-      @connection.execute("INSERT INTO #{TABLE} (n) VALUES (1)")
-      raise ActiveRecord::Rollback
-    end
-
-    assert_equal 1, rows, "the insert was rolled back"
-  end
-
-  # The same since #59567 when a query of configure_connection is dropped: it
-  # no longer reconnects by itself, so it reaches the retry of reconnect!.
-  test "a reconnect whose configure query is dropped once forgets the open transaction" do
-    fail_configure_once(through_query: true)
-
-    @connection.begin_transaction
-    @connection.reconnect!(restore_transactions: true)
-
-    assert_not_predicate @connection, :transaction_open?
   end
 
   # A nested transaction that restarts its parent has no BEGIN of its own, but
@@ -103,28 +74,4 @@ class RestoreAfterRetryTest < ActiveRecord::TestCase
     assert_equal 2, sent.size
     assert_operator sent.last, :>, deadline
   end
-
-  private
-    def rows
-      @connection.reconnect!
-      @connection.select_value("SELECT COUNT(*) FROM #{TABLE}")
-    end
-
-    def fail_configure_once(through_query: false)
-      failed = false
-      fail_once = -> do
-        unless failed
-          failed = true
-          raise ActiveRecord::ConnectionFailed, "connection dropped"
-        end
-      end
-      @connection.define_singleton_method(:configure_connection) do
-        if through_query
-          with_raw_connection(allow_retry: true, materialize_transactions: false) { fail_once.call }
-        else
-          fail_once.call
-        end
-        super()
-      end
-    end
 end
