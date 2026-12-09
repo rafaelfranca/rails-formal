@@ -55,7 +55,7 @@ Not modelled yet: nested pins, non-joinable transactions, sticky versus non-stic
 
 ### `active_record/pool`
 
-Checkout, checkin, the reaper and the group operations of `ConnectionPool`, as of rails/rails `11bc6181af5`. "Current main" below means that commit. It has the fixes for nine findings of this model, the first eight found when it described `5a40ffd1034`: [#60249](https://github.com/rails/rails/pull/60249), [#60256](https://github.com/rails/rails/pull/60256), [#60257](https://github.com/rails/rails/pull/60257), [#60258](https://github.com/rails/rails/pull/60258), [#60259](https://github.com/rails/rails/pull/60259), [#60262](https://github.com/rails/rails/pull/60262) and [#60263](https://github.com/rails/rails/pull/60263). Each fix is a constant of the model: `TRUE` is the code as it is, and `FALSE` in a `before_*` configuration replays the bug.
+Checkout, checkin, the reaper and the group operations of `ConnectionPool`, as of rails/rails `992a6c1165e`. "Current main" below means that commit. It has the fixes for ten findings of this model, the first eight found when it described `5a40ffd1034`: [#60249](https://github.com/rails/rails/pull/60249), [#60256](https://github.com/rails/rails/pull/60256), [#60257](https://github.com/rails/rails/pull/60257), [#60258](https://github.com/rails/rails/pull/60258), [#60259](https://github.com/rails/rails/pull/60259), [#60262](https://github.com/rails/rails/pull/60262), [#60263](https://github.com/rails/rails/pull/60263) and [#60268](https://github.com/rails/rails/pull/60268). Each fix is a constant of the model: `TRUE` is the code as it is, and `FALSE` in a `before_*` configuration replays the bug.
 
 One step of the model is one critical section of the pool's monitor (`synchronize`); other threads run between two steps, as they can in Ruby between two critical sections. Three client threads and the reaper thread share a pool of two connections, and one client may die holding its connection.
 
@@ -115,7 +115,8 @@ One step of the model is one critical section of the pool's monitor (`synchroniz
 |---|---|---|
 | `main` | current main, every invariant | holds, 96,528 states |
 | `checkout_ends` | current main under `FairSpec`, `CheckoutEnds` only, without symmetry | holds |
-| `faults` | with connects that raise and `flush(0)` at any time, every invariant but `NoStrandedWaiter` | holds |
+| `faults` | with connects that raise and `flush(0)` at any time, every invariant and `GroupSignalledFirst` | holds, 153,919 states |
+| `faults_checkout_ends` | with connects that raise, under `FairSpec`, `CheckoutEnds` only | holds |
 | `wide` | four clients, two of which may die | holds, 1,178,390 states |
 | `flush_zero` | with `flush(0)` at any time | holds, 126,413 states |
 | `flush_zero_checkout_ends` | the same under `FairSpec`, `CheckoutEnds` only | holds |
@@ -140,10 +141,7 @@ One step of the model is one critical section of the pool's monitor (`synchroniz
 | `pinned_unpin_in_flight` | `pinned` with an unpin while another thread borrows the connection | `HolderOwns` violated in 12 states: the trace of `pinned_lease/unpin_in_flight`, here with the queue |
 | `fibers_abandoned` | `dead_reclaimed` under fiber isolation | violated, see below |
 | `discard_during_connect` | `discard`, `CheckoutReturnsLeased` only | violated in 6 states, see below |
-| `faults_strand_waiter` | `main` with connects that raise, `NoStrandedWaiter` only | violated in 16 states, see below |
-| `failed_connect_fix` | `faults` with the fix of [#60268](https://github.com/rails/rails/pull/60268) (`WakeOnFailedConnect`), every invariant and `GroupSignalledFirst` | holds, 153,919 states |
-| `failed_connect_fix_checkout_ends` | that fix under `FairSpec`, `CheckoutEnds` only | holds |
-| `failed_connect_fix_maintenance` | that fix with an executor thread doing maintenance, `NoStrandedWaiter` only | violated in 26 states: the fix leaves this one, see below |
+| `faults_maintenance` | connects that raise with an executor thread doing maintenance, `NoStrandedWaiter` only | violated in 26 states, see below |
 
 #### Fixed bugs, replayed
 
@@ -161,6 +159,7 @@ One step of the model is one critical section of the pool's monitor (`synchroniz
 | `before_60259` | [#60259](https://github.com/rails/rails/pull/60259), under fiber isolation | `GroupSignalledFirst` violated in 18 states |
 | `before_60262` | [#60262](https://github.com/rails/rails/pull/60262) | `NoLockCycle` violated in 13 states |
 | `before_60263` | [#60263](https://github.com/rails/rails/pull/60263), where a thread may hold the pinned connection's lock and call a group operation from there | `NoReaperLockCycle` violated in 13 states |
+| `before_60268` | [#60268](https://github.com/rails/rails/pull/60268), with connects that raise, `NoStrandedWaiter` only | violated in 16 states |
 
 The Ruby test of a fixed bug asserts the fixed behaviour, and fails on the parent commit of its fix. The Ruby test of an open finding asserts the hazard, so it passes while the hazard exists.
 
@@ -172,13 +171,9 @@ The Ruby test of a fixed bug asserts the fixed behaviour, and fails on the paren
 
 `discard_during_connect`: `try_to_checkout_new_connection` finds the pool discarded in its second critical section, calls `conn.discard!`, does not lease the connection, and still returns it. `discard_during_connect_test.rb` reproduces it. `discard!` is meant for the child of a fork, where no other thread survives, so it takes a `discard!` called by hand while another thread connects.
 
-#### Open: a checkout waits for its timeout after other threads' connects fail
+#### Open: a checkout waiting for a connection under maintenance is not woken by a failed connect
 
-`faults_strand_waiter`: two threads are each establishing a connection, so a third finds the pool full (`@connections.size + @now_connecting`) and starts to wait. Both connects raise. Nothing was added to the pool and nothing signals the third thread: it waits `checkout_timeout` on an empty pool and raises `ConnectionTimeoutError`. `failed_connects_strand_waiter_test.rb` reproduces it. It takes a database that refuses connections while the pool is filling up, and the wait is no longer than the timeout the thread would have got from a full pool. The earlier version of the model did not check `NoStrandedWaiter` with connects that raise. Not seen in the wild.
-
-[rails/rails#60268](https://github.com/rails/rails/pull/60268), open, has a connect that fails wake the waiting threads when that leaves room, and a woken thread that finds room establish its own connection. `failed_connect_fix` checks that design. With that pull request the test fails, as it should.
-
-It leaves one case, `failed_connect_fix_maintenance`: a thread that waits for a connection under maintenance (`try_to_queue_for_background_connection`) is not woken that way, since that method waits while the pool has room by design. When the connection it waited for is removed and the one `remove` makes for it fails to establish, it waits for its timeout on an empty pool. No Ruby test here confirms that one.
+`faults_maintenance`: a thread that waits for a connection under maintenance (`try_to_queue_for_background_connection`) is not woken by a connect that fails, since that method waits while the pool has room by design. When the connection it waited for is removed and the one `remove` makes for it fails to establish, it waits for its timeout on an empty pool. #60268 leaves this case and says so. No Ruby test here confirms it.
 
 #### Replayed: a checkout can wait for its timeout on a pool that has room
 
@@ -188,7 +183,7 @@ It leaves one case, `failed_connect_fix_maintenance`: a thread that waits for a 
 2. The disconnect finishes. The ensure of `with_new_connections_blocked` counts the waiting threads to make connections for them, and counts none: the first thread has not reached `@available.poll(checkout_timeout)` yet.
 3. The first thread starts to wait. The pool is empty and nothing will be checked in, so it raises `ConnectionTimeoutError`, "all pooled connections were in use", after `checkout_timeout`.
 
-`before_60249_flush`: a checkin signals a waiting thread, and `flush` takes that connection before the thread has the monitor again. `#remove` makes a connection for a waiting thread when it takes one away, `#flush` did not.
+`before_60249_flush`: a checkin signals a waiting thread, and `flush` takes that connection before the thread has the monitor again. `#remove` makes a connection for a waiting thread when it takes one away, `#flush` did not. Since [#60268](https://github.com/rails/rails/pull/60268) the woken thread that finds room establishes its own connection, which closes this one by itself: `before_60249_flush` has `WakeOnFailedConnect` off too.
 
 [#60249](https://github.com/rails/rails/pull/60249) fixed both: `try_to_checkout_new_connection(checkout_timeout)` starts the wait in the critical section that finds it cannot connect, and `flush` calls `bulk_make_new_connections` for the waiting threads. `stranded_waiter_test.rb` replays both on the real pool.
 
@@ -234,6 +229,12 @@ Two things the model shows about group operations on a pinned pool, that no Ruby
 #### Replayed: under fiber isolation, a waiting `disconnect` is not served first
 
 `before_60259`: `BiasableQueue` lets a group operation that waits for a connection go ahead of the threads already waiting. `BiasedConditionVariable#wait` found the preferred one with `Thread.current == @preferred_thread`, and `with_a_bias_for` is given `IsolatedExecutionState.context`, which is a `Fiber` under fiber isolation. They were never equal, so nobody was preferred. [#60259](https://github.com/rails/rails/pull/60259) compares contexts. `fiber_isolation_test.rb` replays it.
+
+#### Replayed: a checkout waits for its timeout after other threads' connects fail
+
+`before_60268`: two threads are each establishing a connection, so a third finds the pool full (`@connections.size + @now_connecting`) and starts to wait. Both connects raise. Nothing was added to the pool and nothing signalled the third thread: it waited `checkout_timeout` on an empty pool and raised `ConnectionTimeoutError`. It takes a database that refuses connections while the pool is filling up. Not seen in the wild.
+
+[#60268](https://github.com/rails/rails/pull/60268) has a connect that fails wake the waiting threads when that leaves room, and a woken thread that finds room establish its own connection. The model checked that design before the fix was merged. `failed_connect_test.rb` replays it. The case it leaves is `faults_maintenance`, above.
 
 #### Link to the code
 

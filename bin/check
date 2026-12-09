@@ -32,6 +32,7 @@ check active_record/pinned_lease PinnedLease unpin_in_flight violation
 check active_record/pool Pool main                      pass
 check active_record/pool Pool checkout_ends             pass
 check active_record/pool Pool faults                    pass
+check active_record/pool Pool faults_checkout_ends      pass
 check active_record/pool Pool wide                      pass
 check active_record/pool Pool flush_zero                pass
 check active_record/pool Pool flush_zero_checkout_ends  pass
@@ -49,14 +50,10 @@ check active_record/pool Pool group_signalled_first     pass
 check active_record/pool Pool dead_reclaimed            pass
 check active_record/pool Pool discard                   pass
 # what is still open in it
-check active_record/pool Pool faults_strand_waiter      violation NoStrandedWaiter
 check active_record/pool Pool pinned_unpin_in_flight    violation HolderOwns
 check active_record/pool Pool fibers_abandoned          violation temporal
 check active_record/pool Pool discard_during_connect    violation CheckoutReturnsLeased
-# a proposed fix
-check active_record/pool Pool failed_connect_fix               pass
-check active_record/pool Pool failed_connect_fix_checkout_ends pass
-check active_record/pool Pool failed_connect_fix_maintenance   violation NoStrandedWaiter
+check active_record/pool Pool faults_maintenance        violation NoStrandedWaiter
 # fixed bugs, replayed
 check active_record/pool Pool before_4992df6            violation LeaseRecorded
 check active_record/pool Pool before_fb13445            violation NoLeak
@@ -70,4 +67,5 @@ check active_record/pool Pool before_60258              violation AvailIsIdle
 check active_record/pool Pool before_60259              violation GroupSignalledFirst
 check active_record/pool Pool before_60262              violation NoLockCycle
 check active_record/pool Pool before_60263              violation NoReaperLockCycle
+check active_record/pool Pool before_60268              violation NoStrandedWaiter
 exit $status

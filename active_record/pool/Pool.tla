@@ -1,7 +1,7 @@
 -------------------------------- MODULE Pool --------------------------------
 (* Checkout, checkin, the reaper and the group operations of
    ActiveRecord::ConnectionAdapters::ConnectionPool, as of rails/rails
-   11bc6181af5. One step of the model is one critical section of the pool's
+   992a6c1165e. One step of the model is one critical section of the pool's
    monitor (`synchronize`); what Ruby does between two critical sections is
    where other threads' steps interleave. README.md maps actions to methods.
 
@@ -29,9 +29,9 @@
                    connection
    UnlockFirst     #60263: the group operation calls disconnect! on the pinned
                    connection after it released the reaper lock
-   WakeOnFailedConnect is FALSE for the code as it is. TRUE is the fix
-   proposed in #60268: a connect that fails wakes the waiting threads, and
-   one that finds room establishes its own connection.
+   WakeOnFailedConnect #60268: a connect that fails wakes the waiting
+                   threads when that leaves room, and a woken thread that
+                   finds room establishes its own connection
 
    The others choose what the environment does.
    ConnectMayFail lets establishing a connection raise.
