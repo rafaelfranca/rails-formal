@@ -258,7 +258,7 @@ The call stack is explicit, and nothing in the model says which method sends whi
 | `RConfigure` | `#configure_connection`: no query, or one |
 | `RRestore`, `RLoop`, `RDone` | the end of `#reset_transaction`, `TransactionManager#restore_transactions` and `Transaction#restore!` |
 | `RFinish`, `RRescue` | the end of `#reconnect!`, and its `rescue`: `backoff` and `retry`, or `disconnect!` and raise |
-| `AppQuery`, `AppVerify`, `AppBegin`, `AppClose` | what the application calls: a query with or without `allow_retry`, `verify!`, `begin_transaction` (a real transaction, one that restarts its parent, or a savepoint), and `commit_transaction` or `rollback_transaction` at the end of a block, of which only the commit dirties the parent |
+| `AppQuery`, `AppVerify`, `AppBegin`, `AppClose` | what the application calls: a query with or without `allow_retry`, `verify!`, `begin_transaction` (a real transaction, one that restarts its parent, or a savepoint), and `commit_transaction` or `rollback_transaction` at the end of a block, of which only the commit dirties the parent, with what the block did or with its `RELEASE SAVEPOINT` |
 | `Rest` | between two calls: time passes, a checkout clears `@verified`, the server may close the connection, and an exception ends the application's transaction blocks |
 | `ad` | `@raw_connection` (nil, live, or an object whose server is gone), `@verified`, `@needs_reconnect`, `@last_activity` within `verify_timeout`, `@configuring_connection` |
 | `tms`, `cur` | every `TransactionManager` made so far, and which one is `@transaction_manager` |
@@ -288,7 +288,7 @@ The server may drop up to six round trips of one call, `connection_retries` is 1
 | `restore_begin_dropped` | current main, `Materializes` only | violated in 47 states, see below |
 | `restart_restore` | current main, `NoInternalError` only | violated in 43 states, see below |
 | `deadline_per_budget` | `deadline_total` with a limit of one tick, the deadline itself | violated in 30 states, see below |
-| `proposed` | with four changes that are not in rails/rails and three nested transactions, all eight invariants | holds, 93,811 states |
+| `proposed` | with four changes that are not in rails/rails and three nested transactions, all eight invariants | holds, 94,131 states |
 | `proposed_returns` | the same under `FairSpec`, `Returns` only | holds |
 | `savepoint_dirties` | `proposed` without the fourth change, `TxKept` only | violated in 61 states, see below |
 | `before_59567` | the code before [#59567](https://github.com/rails/rails/pull/59567), `BoundedDepth` only | violated in 19 states |

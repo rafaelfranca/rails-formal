@@ -364,15 +364,18 @@ AppBegin ==
   /\ UNCHANGED <<stack, exc, result, ad, cur, srvTx, env, hist>>
 
 \* commit_transaction or rollback_transaction, without their queries. Only a
-\* commit dirties the parent. ROLLBACK TO SAVEPOINT leaves the savepoint on
-\* the server, where the next one of that name shadows it: counted as gone.
+\* commit dirties the parent: when the child was dirty, and when it sends
+\* RELEASE SAVEPOINT, which is a query on the parent once the child is popped.
+\* ROLLBACK TO SAVEPOINT leaves the savepoint on the server, where the next
+\* one of that name shadows it: counted as gone.
 AppClose ==
   /\ Idle /\ Txs(cur) # <<>> /\ appTx = Len(Txs(cur))
   /\ \E commit \in BOOLEAN :
        LET ts == Txs(cur)  n == Len(ts)  t == ts[n]
            rest == SubSeq(ts, 1, n - 1)
-       IN /\ tms' = [tms EXCEPT ![cur].txs = IF commit /\ t.dirty /\ n > 1
-                                                THEN [rest EXCEPT ![n - 1].dirty = TRUE] ELSE rest]
+           dirties == commit /\ n > 1 /\ (t.dirty \/ (t.kind = "savepoint" /\ t.mat))
+       IN /\ tms' = [tms EXCEPT ![cur].txs = IF dirties THEN [rest EXCEPT ![n - 1].dirty = TRUE]
+                                                           ELSE rest]
           /\ srvTx' = IF t.kind # "restart" /\ t.mat /\ srvTx > 0 THEN srvTx - 1 ELSE srvTx
   /\ appTx' = appTx - 1
   /\ UNCHANGED <<stack, exc, result, ad, cur, env, hist>>
