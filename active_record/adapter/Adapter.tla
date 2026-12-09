@@ -1,0 +1,429 @@
+------------------------------ MODULE Adapter ------------------------------
+(* Queries, verify! and reconnect! of
+   ActiveRecord::ConnectionAdapters::AbstractAdapter with its
+   TransactionManager, as of rails/rails 1afd4d07a81c. One thread, so there
+   are no interleavings: what is explored is which round trip to the server
+   fails. One step of the model is one round trip (a query, a ping, a
+   connect) with the Ruby around it. README.md maps actions to methods.
+
+   The call stack is explicit. Nothing says which method calls which query:
+   every query, the application's, the one configure_connection sends and the
+   BEGIN of a transaction, is the same frame and goes the same way, through
+   ensure_connection_ready, the retry budget and, when it fails, verify! and
+   reconnect!. What nests in what follows from that.
+
+   Fix59567 is TRUE for the code as it is and FALSE for the code before
+   #59567: reconnect_can_restore_state? is false while
+   attempt_configure_connection runs.
+
+   These four are FALSE for the code as it is. Each is a change the model
+   checks as a design; none is in rails/rails:
+   KeepTxOnRetry       reset_transaction puts the transactions it set aside
+                       back when its block raises, so the retry of reconnect!
+                       sets them aside again
+   RestoreResumes      a transaction whose restore! failed after it cleared
+                       @materialized is restored by the next restore!
+   RestartSkipsRestore restore! does nothing for a RestartParentTransaction
+   SavepointKeepsClean create_savepoint passes materialize_transactions:
+                       false, as begin_db_transaction does, so a SAVEPOINT
+                       does not dirty the transaction
+
+   The others choose the environment. Retries is connection_retries.
+   MaxFaults is how many round trips of one call the server may drop, MaxTx
+   how deep the application nests transactions. With Timed a failed round
+   trip and a backoff may take one tick, and Deadline is retry_deadline in
+   ticks; MaxClock stops the clock. DepthBound, ConnectBound and
+   DeadlineBound are the limits the properties below check. *)
+EXTENDS Naturals, Sequences
+
+CONSTANTS Retries, MaxFaults, MaxTx, Fix59567,
+          KeepTxOnRetry, RestoreResumes, RestartSkipsRestore, SavepointKeepsClean,
+          Timed, Deadline, MaxClock, DepthBound, ConnectBound, DeadlineBound
+
+VARIABLES stack,    \* the call stack, the running method last
+          exc,      \* the exception being raised: "none", "conn", "internal"
+          result,   \* what the application's last call did: "none" while one
+                    \* runs or after it was read, "ok", or the exception
+          ad,       \* the adapter: @raw_connection ("nil", "live", or "lost":
+                    \* an object whose server is gone), @verified,
+                    \* @needs_reconnect, whether @last_activity is within
+                    \* verify_timeout, @configuring_connection
+          tms,      \* every TransactionManager made so far
+          cur,      \* which of them is @transaction_manager
+          srvTx,    \* how many transactions and savepoints the server has open
+          appTx,    \* how many `transaction do` blocks the application is in
+          clock, faults,                  \* of the running call
+          sent, connects, resentAfter, allowed \* history of the last call
+
+env == <<clock, faults>>
+hist == <<sent, connects, resentAfter, allowed>>
+vars == <<stack, exc, result, ad, tms, cur, srvTx, appTx, env, hist>>
+
+EmptyTm == [txs |-> <<>>, unmat |-> FALSE, busy |-> FALSE]
+Blank == [m |-> "", pc |-> "start", kind |-> "", ar |-> FALSE, mt |-> FALSE,
+          hasB |-> FALSE, left |-> 0, dl |-> 0, rcn |-> FALSE, r |-> FALSE,
+          tm |-> 0, i |-> 0, restore |-> FALSE, old |-> 0, saved |-> FALSE]
+\* kind: "app", "config", "begin" or "savepoint"; ar and mt are allow_retry
+\* and materialize_transactions
+Query(kind, ar, mt) == [Blank EXCEPT !.m = "query", !.kind = kind, !.ar = ar, !.mt = mt]
+Verify == [Blank EXCEPT !.m = "verify"]
+Reconnect(restore) == [Blank EXCEPT !.m = "reconnect", !.restore = restore]
+\* begin_db_transaction: query_command("BEGIN", allow_retry: true,
+\* materialize_transactions: false); create_savepoint: the defaults
+BeginQuery(kind) == IF kind = "real" THEN Query("begin", TRUE, FALSE)
+                                     ELSE Query("savepoint", FALSE, ~SavepointKeepsClean)
+
+Top == stack[Len(stack)]
+At(m, pc) == stack # <<>> /\ exc = "none" /\ Top.m = m /\ Top.pc = pc
+Raised(ms) == stack # <<>> /\ exc # "none" /\ Top.m \in ms
+SetTop(f) == stack' = [stack EXCEPT ![Len(stack)] = f]
+Call(f, callee) == stack' = Append([stack EXCEPT ![Len(stack)] = f], callee)
+\* return, or raise e, to the caller; the application gets it as `result`
+Finish(e) == /\ stack' = SubSeq(stack, 1, Len(stack) - 1)
+             /\ IF Len(stack) = 1
+                  THEN result' = (IF e = "none" THEN "ok" ELSE e) /\ exc' = "none"
+                  ELSE exc' = e /\ UNCHANGED result
+
+Txs(m) == tms[m].txs
+\* A RestartParentTransaction delegates materialize! and materialized? to its
+\* parent: the transaction that has the BEGIN or SAVEPOINT of the i-th one
+Owner(m, i) == LET S == {j \in 1..i : Txs(m)[j].kind # "restart"}
+               IN CHOOSE j \in S : \A k \in S : k <= j
+Mat(m, i) == Txs(m)[Owner(m, i)].mat
+Restorable(m) == \A i \in 1..Len(Txs(m)) : ~Txs(m)[i].dirty
+CanRestore == ~(Fix59567 /\ ad.configuring) /\ Restorable(cur)
+Skip(ar, rcn) == \/ ad.verified /\ ad.raw # "nil" /\ ~ad.needs
+                 \/ ~ad.needs /\ ad.raw # "nil" /\ ad.recent
+                 \/ IF rcn THEN ~ad.needs /\ ar ELSE TRUE
+Dirtied == IF Txs(cur) = <<>> THEN tms
+           ELSE [tms EXCEPT ![cur].txs[Len(Txs(cur))].dirty = TRUE]
+Ticks == IF Timed /\ clock < MaxClock THEN {clock, clock + 1} ELSE {clock}
+Expired(dl, c) == Timed /\ dl < c
+Max(a, b) == IF a > b THEN a ELSE b
+
+Init == /\ stack = <<>> /\ exc = "none" /\ result = "none"
+        /\ ad = [raw |-> "nil", verified |-> FALSE, needs |-> FALSE,
+                 recent |-> FALSE, configuring |-> FALSE]
+        /\ tms = <<EmptyTm>> /\ cur = 1 /\ srvTx = 0 /\ appTx = 0
+        /\ clock = 0 /\ faults = 0
+        /\ sent = 0 /\ connects = 0 /\ resentAfter = 0 /\ allowed = 0
+
+\* --- a query: QueryIntent#execute! and #execute_intent ---------------------
+QStart ==
+  /\ At("query", "start")
+  /\ IF Top.mt THEN Call([Top EXCEPT !.pc = "ready"], [Blank EXCEPT !.m = "mat", !.tm = cur])
+               ELSE SetTop([Top EXCEPT !.pc = "ready"])
+  /\ UNCHANGED <<exc, result, ad, tms, cur, srvTx, appTx, env, hist>>
+
+\* ensure_connection_ready: connect! if !connected? && reconnect_can_restore_state?
+QReady ==
+  /\ At("query", "ready")
+  /\ IF ad.raw = "nil" /\ CanRestore THEN Call([Top EXCEPT !.pc = "ready2"], Verify)
+                                     ELSE SetTop([Top EXCEPT !.pc = "ready2"])
+  /\ UNCHANGED <<exc, result, ad, tms, cur, srvTx, appTx, env, hist>>
+
+\* ... then verify! unless skip_verification?
+QReady2 ==
+  /\ At("query", "ready2")
+  /\ LET f == [Top EXCEPT !.pc = "send", !.r = CanRestore]
+     IN IF Skip(Top.ar, CanRestore) THEN SetTop(f) ELSE Call(f, Verify)
+  /\ UNCHANGED <<exc, result, ad, tms, cur, srvTx, appTx, env, hist>>
+
+\* intent.retry_budget ||= build_retry_budget, perform_query, and what
+\* deliver_result, deliver_failure and pump_retries do with the outcome
+QSend ==
+  /\ At("query", "send")
+  /\ LET f == IF Top.hasB THEN Top
+              ELSE [Top EXCEPT !.hasB = TRUE, !.left = IF Top.ar THEN Retries ELSE 0,
+                               !.dl = clock + Deadline, !.rcn = Top.r]
+         app == IF f.kind = "app" THEN 1 ELSE 0
+         Fail(e, c) ==
+           \* downgrade_connection_after_error, then attempt_retry
+           /\ ad' = [ad EXCEPT !.verified = FALSE, !.recent = FALSE, !.needs = @ \/ e = "conn",
+                               !.raw = IF @ = "nil" THEN "nil" ELSE "lost"]
+           /\ srvTx' = 0
+           /\ IF e = "conn" /\ f.left > 0 /\ ~Expired(f.dl, c) /\ f.rcn
+                THEN /\ SetTop([f EXCEPT !.left = @ - 1, !.rcn = FALSE, !.pc = "start"])
+                     /\ UNCHANGED <<exc, result, tms>>
+                ELSE /\ tms' = IF f.mt THEN Dirtied ELSE tms
+                     /\ Finish(e)
+     IN \E c \in Ticks :
+          /\ clock' = c
+          /\ resentAfter' = IF Top.hasB THEN Max(resentAfter, clock - (Top.dl - Deadline))
+                                       ELSE resentAfter
+          /\ \/ /\ ad.raw = "live" /\ c = clock
+                /\ ad' = [ad EXCEPT !.verified = TRUE, !.recent = TRUE]
+                /\ srvTx' = IF f.kind \in {"begin", "savepoint"} /\ srvTx <= MaxTx
+                              THEN srvTx + 1 ELSE srvTx
+                /\ sent' = sent + app
+                /\ tms' = IF f.mt THEN Dirtied ELSE tms
+                /\ Finish("none")
+                /\ UNCHANGED faults
+             \/ /\ ad.raw = "live" /\ faults < MaxFaults    \* dropped: it may have run
+                /\ faults' = faults + 1 /\ sent' = sent + app
+                /\ Fail("conn", c)
+             \/ /\ ad.raw = "lost" /\ Fail("conn", c) /\ UNCHANGED <<faults, sent>>
+             \/ /\ ad.raw = "nil" /\ Fail("internal", c) /\ UNCHANGED <<faults, sent>>
+  /\ UNCHANGED <<cur, appTx, connects, allowed>>
+
+\* --- TransactionManager#materialize_transactions ----------------------------
+MStart ==
+  /\ At("mat", "start")
+  /\ IF tms[Top.tm].busy \/ ~tms[Top.tm].unmat
+       THEN Finish("none") /\ UNCHANGED tms
+       ELSE /\ tms' = [tms EXCEPT ![Top.tm].busy = TRUE]
+            /\ SetTop([Top EXCEPT !.pc = "loop", !.i = 1])
+            /\ UNCHANGED <<exc, result>>
+  /\ UNCHANGED <<ad, cur, srvTx, appTx, env, hist>>
+
+MLoop ==
+  /\ At("mat", "loop")
+  /\ LET m == Top.tm  i == Top.i
+     IN IF i > Len(Txs(m))
+          THEN /\ tms' = [tms EXCEPT ![m].busy = FALSE, ![m].unmat = FALSE]
+               /\ Finish("none")
+          ELSE /\ IF Mat(m, i) THEN SetTop([Top EXCEPT !.i = i + 1])
+                  ELSE Call([Top EXCEPT !.pc = "done"], BeginQuery(Txs(m)[Owner(m, i)].kind))
+               /\ UNCHANGED <<exc, result, tms>>
+  /\ UNCHANGED <<ad, cur, srvTx, appTx, env, hist>>
+
+\* Transaction#materialize! after its BEGIN: @materialized = true and
+\* @instrumenter.start, which raises when it had started
+Materialized(m, o, next) ==
+  IF Txs(m)[o].mat
+    THEN exc' = "internal" /\ UNCHANGED <<stack, tms>>
+    ELSE /\ tms' = [tms EXCEPT ![m].txs[o].mat = TRUE, ![m].txs[o].pending = FALSE]
+         /\ SetTop(next) /\ UNCHANGED exc
+
+MDone ==
+  /\ At("mat", "done")
+  /\ Materialized(Top.tm, Owner(Top.tm, Top.i), [Top EXCEPT !.pc = "loop", !.i = @ + 1])
+  /\ UNCHANGED <<result, ad, cur, srvTx, appTx, env, hist>>
+
+MRescue ==
+  /\ Raised({"mat"})
+  /\ tms' = [tms EXCEPT ![Top.tm].busy = FALSE]
+  /\ Finish(exc)
+  /\ UNCHANGED <<ad, cur, srvTx, appTx, env, hist>>
+
+\* --- verify!, which connect! is ----------------------------------------------
+VStart ==
+  /\ At("verify", "start")
+  /\ \E c \in Ticks :
+       \/ /\ ad.needs \/ ad.raw = "nil"                 \* no ping
+          /\ c = clock
+          /\ Call([Top EXCEPT !.pc = "end"], Reconnect(TRUE))
+          /\ UNCHANGED <<exc, result, ad, srvTx, env>>
+       \/ /\ ~ad.needs /\ ad.raw = "live" /\ c = clock  \* active?
+          /\ ad' = [ad EXCEPT !.verified = TRUE, !.recent = TRUE]
+          /\ Finish("none")
+          /\ UNCHANGED <<srvTx, env>>
+       \/ /\ ~ad.needs                                  \* the ping fails
+          /\ \/ ad.raw = "lost" /\ UNCHANGED faults
+             \/ ad.raw = "live" /\ faults < MaxFaults /\ faults' = faults + 1
+          /\ clock' = c
+          /\ ad' = [ad EXCEPT !.raw = "lost"]
+          /\ srvTx' = 0
+          /\ Call([Top EXCEPT !.pc = "end"], Reconnect(TRUE))
+          /\ UNCHANGED <<exc, result>>
+  /\ UNCHANGED <<tms, cur, appTx, hist>>
+
+VEnd ==
+  /\ At("verify", "end")
+  /\ ad' = [ad EXCEPT !.verified = TRUE, !.recent = TRUE]
+  /\ Finish("none")
+  /\ UNCHANGED <<tms, cur, srvTx, appTx, env, hist>>
+
+\* --- reconnect! --------------------------------------------------------------
+\* build_retry_budget, and attempt_configure_connection sets
+\* @configuring_connection
+RStart ==
+  /\ At("reconnect", "start")
+  /\ SetTop([Top EXCEPT !.pc = "connect", !.left = Retries, !.dl = clock + Deadline,
+                        !.saved = ad.configuring])
+  /\ ad' = [ad EXCEPT !.configuring = TRUE]
+  /\ UNCHANGED <<exc, result, tms, cur, srvTx, appTx, env, hist>>
+
+\* `reconnect`, then reset_transaction(restore:) sets the transactions aside
+RConnect ==
+  /\ At("reconnect", "connect")
+  /\ \E c \in Ticks :
+       /\ clock' = c
+       /\ connects' = connects + 1
+       /\ srvTx' = 0
+       /\ \/ /\ c = clock
+             /\ ad' = [ad EXCEPT !.raw = "live", !.needs = FALSE, !.verified = TRUE, !.recent = TRUE]
+             /\ tms' = Append(tms, EmptyTm)
+             /\ cur' = Len(tms) + 1
+             /\ SetTop([Top EXCEPT !.pc = "configure",
+                                   !.old = IF Top.restore /\ Restorable(cur) THEN cur ELSE 0])
+             /\ UNCHANGED <<exc, faults>>
+          \/ /\ faults < MaxFaults
+             /\ faults' = faults + 1
+             /\ ad' = [ad EXCEPT !.raw = "nil"]
+             /\ exc' = "conn"
+             /\ UNCHANGED <<stack, tms, cur>>
+  /\ UNCHANGED <<result, appTx, sent, resentAfter, allowed>>
+
+\* configure_connection: no query, or one
+RConfigure ==
+  /\ At("reconnect", "configure")
+  /\ \/ SetTop([Top EXCEPT !.pc = "restore"])
+     \/ \E ar \in BOOLEAN : Call([Top EXCEPT !.pc = "restore"], Query("config", ar, FALSE))
+  /\ UNCHANGED <<exc, result, ad, tms, cur, srvTx, appTx, env, hist>>
+
+\* the end of reset_transaction: @transaction_manager = old_state, and
+\* restore_transactions, which does nothing unless restorable?
+RRestore ==
+  /\ At("reconnect", "restore")
+  /\ IF Top.old # 0
+       THEN /\ cur' = Top.old
+            /\ SetTop([Top EXCEPT !.pc = IF Restorable(Top.old) THEN "rloop" ELSE "finish", !.i = 1])
+       ELSE SetTop([Top EXCEPT !.pc = "finish"]) /\ UNCHANGED cur
+  /\ UNCHANGED <<exc, result, ad, tms, srvTx, appTx, env, hist>>
+
+\* Transaction#restore! for each: if materialized?, then incomplete!,
+\* @materialized = false and materialize!
+RLoop ==
+  /\ At("reconnect", "rloop")
+  /\ LET m == Top.old  i == Top.i  t == Txs(m)[i]
+         skip == SetTop([Top EXCEPT !.i = i + 1]) /\ UNCHANGED <<exc, tms>>
+     IN IF i > Len(Txs(m)) THEN SetTop([Top EXCEPT !.pc = "finish"]) /\ UNCHANGED <<exc, tms>>
+        ELSE IF t.kind = "restart"
+          \* its own instrumenter never started, so incomplete! raises
+          THEN IF Mat(m, i) /\ ~RestartSkipsRestore
+                 THEN exc' = "internal" /\ UNCHANGED <<stack, tms>>
+                 ELSE skip
+        ELSE IF ~(t.mat \/ t.pending) THEN skip
+        ELSE /\ tms' = [tms EXCEPT ![m].txs[i].mat = FALSE, ![m].txs[i].pending = RestoreResumes]
+             /\ Call([Top EXCEPT !.pc = "rdone"], BeginQuery(t.kind))
+             /\ UNCHANGED exc
+  /\ UNCHANGED <<result, ad, cur, srvTx, appTx, env, hist>>
+
+RDone ==
+  /\ At("reconnect", "rdone")
+  /\ Materialized(Top.old, Top.i, [Top EXCEPT !.pc = "rloop", !.i = @ + 1])
+  /\ UNCHANGED <<result, ad, cur, srvTx, appTx, env, hist>>
+
+RFinish ==
+  /\ At("reconnect", "finish")
+  /\ ad' = [ad EXCEPT !.configuring = Top.saved]
+  /\ Finish("none")
+  /\ UNCHANGED <<tms, cur, srvTx, appTx, env, hist>>
+
+\* the rescue of reconnect!: backoff and retry, or attempt_configure_connection
+\* calls disconnect! and raises
+RRescue ==
+  /\ Raised({"reconnect"})
+  /\ IF exc = "conn" /\ Top.left > 0 /\ ~Expired(Top.dl, clock)
+       THEN /\ \E c \in Ticks : clock' = c
+            /\ SetTop([Top EXCEPT !.pc = "connect", !.left = @ - 1])
+            /\ exc' = "none"
+            /\ cur' = IF KeepTxOnRetry /\ Top.old # 0 THEN Top.old ELSE cur
+            /\ UNCHANGED <<result, ad, tms, srvTx>>
+       ELSE /\ ad' = [ad EXCEPT !.raw = "nil", !.verified = FALSE, !.needs = FALSE,
+                                !.recent = FALSE, !.configuring = Top.saved]
+            /\ srvTx' = 0
+            /\ tms' = Append(tms, EmptyTm)
+            /\ cur' = Len(tms) + 1
+            /\ Finish(exc)
+            /\ UNCHANGED clock
+  /\ UNCHANGED <<appTx, faults, hist>>
+
+\* a query or verify! does not rescue what a method it called raised
+Unwind ==
+  /\ Raised({"query", "verify"})
+  /\ Finish(exc)
+  /\ UNCHANGED <<ad, tms, cur, srvTx, appTx, env, hist>>
+
+\* --- the application ---------------------------------------------------------
+Idle == stack = <<>> /\ result = "none"
+StartCall(f) == /\ stack' = <<f>> /\ clock' = 0 /\ faults' = 0
+                /\ sent' = 0 /\ connects' = 0 /\ resentAfter' = 0
+                \* how often the server may get the application's query
+                /\ allowed' = IF f.kind # "app" THEN 0
+                              ELSE IF f.ar /\ Restorable(cur) THEN 2 ELSE 1
+                /\ UNCHANGED <<exc, result, ad, tms, cur, srvTx, appTx>>
+
+AppQuery == Idle /\ \E ar \in BOOLEAN : StartCall(Query("app", ar, TRUE))
+\* verify! by hand, or by a checkout of the pinned connection. In a dirty
+\* transaction it reconnects without the transactions, by design: left out.
+AppVerify == Idle /\ Restorable(cur) /\ StartCall(Verify)
+
+\* TransactionManager#begin_transaction, lazy
+AppBegin ==
+  /\ Idle /\ Len(Txs(cur)) < MaxTx /\ appTx = Len(Txs(cur))
+  /\ \E j \in BOOLEAN :
+       LET ts == Txs(cur)  n == Len(ts)
+           kind == IF n = 0 THEN "real"
+                   ELSE IF ts[n].joinable /\ ~ts[n].dirty THEN "restart" ELSE "savepoint"
+       IN tms' = [tms EXCEPT ![cur].txs = Append(ts, [kind |-> kind, mat |-> FALSE, dirty |-> FALSE,
+                                                     pending |-> FALSE, joinable |-> j]),
+                             ![cur].unmat = @ \/ ~(kind = "restart" /\ Mat(cur, n))]
+  /\ appTx' = appTx + 1
+  /\ UNCHANGED <<stack, exc, result, ad, cur, srvTx, env, hist>>
+
+\* commit_transaction or rollback_transaction, without their queries. Only a
+\* commit dirties the parent: when the child was dirty, and when it sends
+\* RELEASE SAVEPOINT, which is a query on the parent once the child is popped.
+\* ROLLBACK TO SAVEPOINT leaves the savepoint on the server, where the next
+\* one of that name shadows it: counted as gone.
+AppClose ==
+  /\ Idle /\ Txs(cur) # <<>> /\ appTx = Len(Txs(cur))
+  /\ \E commit \in BOOLEAN :
+       LET ts == Txs(cur)  n == Len(ts)  t == ts[n]
+           rest == SubSeq(ts, 1, n - 1)
+           dirties == commit /\ n > 1 /\ (t.dirty \/ (t.kind = "savepoint" /\ t.mat))
+       IN /\ tms' = [tms EXCEPT ![cur].txs = IF dirties THEN [rest EXCEPT ![n - 1].dirty = TRUE]
+                                                           ELSE rest]
+          /\ srvTx' = IF t.kind # "restart" /\ t.mat /\ srvTx > 0 THEN srvTx - 1 ELSE srvTx
+  /\ appTx' = appTx - 1
+  /\ UNCHANGED <<stack, exc, result, ad, cur, env, hist>>
+
+\* Between two calls: the application reads the result, and leaves its
+\* transaction blocks when it was an exception. Time may pass, a checkout may
+\* clear @verified (clean!), and the server may close the connection.
+Rest ==
+  /\ stack = <<>> /\ result # "none"
+  /\ result' = "none"
+  /\ \E v \in BOOLEAN, r \in BOOLEAN, kill \in BOOLEAN :
+       /\ ad' = [ad EXCEPT !.verified = @ /\ v, !.recent = @ /\ r,
+                           !.raw = IF kill /\ @ = "live" THEN "lost" ELSE @]
+       /\ IF result = "ok"
+            THEN tms' = <<tms[cur]>> /\ srvTx' = (IF kill THEN 0 ELSE srvTx) /\ UNCHANGED appTx
+            ELSE tms' = <<EmptyTm>> /\ srvTx' = 0 /\ appTx' = 0
+  /\ cur' = 1
+  /\ UNCHANGED <<stack, exc, env, hist>>
+
+Run == QStart \/ QReady \/ QReady2 \/ QSend \/ MStart \/ MLoop \/ MDone \/ MRescue
+       \/ VStart \/ VEnd \/ RStart \/ RConnect \/ RConfigure \/ RRestore \/ RLoop
+       \/ RDone \/ RFinish \/ RRescue \/ Unwind
+Next == Run \/ AppQuery \/ AppVerify \/ AppBegin \/ AppClose \/ Rest
+
+Spec == Init /\ [][Next]_vars
+FairSpec == Spec /\ WF_vars(Run)
+
+\* --- properties ----------------------------------------------------------------
+\* The stack of one call is no deeper, and it connects no more often, than
+\* connection_retries allows, however many round trips fail.
+BoundedDepth == Len(stack) <= DepthBound
+AttemptsBounded == connects <= ConnectBound
+\* The application's query reaches the server once, or twice when it allowed
+\* a retry and no transaction was dirty when it started.
+SentBound == sent <= allowed
+\* A call returns, or raises a connection error: never an internal error.
+NoInternalError == exc # "internal" /\ result # "internal"
+\* After a call that returned, the adapter has the application's transactions,
+TxKept == result = "ok" => Len(Txs(cur)) = appTx
+\* each has its BEGIN or will get it before the next query,
+Materializes == result = "ok" => \A i \in 1..Len(Txs(cur)) : Mat(cur, i) \/ tms[cur].unmat
+\* and the server has as many open as the adapter thinks.
+TxAgreement == (result = "ok" /\ ad.raw = "live")
+                 => srvTx = Len(SelectSeq(Txs(cur), LAMBDA t : t.kind # "restart" /\ t.mat))
+\* After a call that raised, the adapter does not count a dead connection as verified.
+RaiseLeavesClean == result \notin {"none", "ok"} => ~(ad.verified /\ ad.raw # "live")
+\* No query is sent again later than DeadlineBound ticks after it was first sent.
+DeadlineRespected == resentAfter <= DeadlineBound
+\* Every call ends.
+Returns == []<>(stack = <<>>)
+=============================================================================

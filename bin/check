@@ -68,4 +68,21 @@ check active_record/pool Pool before_60259              violation GroupSignalled
 check active_record/pool Pool before_60262              violation NoLockCycle
 check active_record/pool Pool before_60263              violation NoReaperLockCycle
 check active_record/pool Pool before_60268              violation NoStrandedWaiter
+
+# the code as it is
+check active_record/adapter Adapter main                  pass
+check active_record/adapter Adapter returns               pass
+check active_record/adapter Adapter retries_two           pass
+check active_record/adapter Adapter deadline_total        pass
+# what is still open in it
+check active_record/adapter Adapter tx_lost_on_retry      violation TxKept
+check active_record/adapter Adapter restore_begin_dropped violation Materializes
+check active_record/adapter Adapter restart_restore       violation NoInternalError
+check active_record/adapter Adapter deadline_per_budget   violation DeadlineRespected
+# with four changes that are not in rails/rails, and without the fourth
+check active_record/adapter Adapter proposed              pass
+check active_record/adapter Adapter proposed_returns      pass
+check active_record/adapter Adapter savepoint_dirties     violation TxKept
+# fixed bugs, replayed
+check active_record/adapter Adapter before_59567          violation BoundedDepth
 exit $status
