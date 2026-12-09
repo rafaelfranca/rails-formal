@@ -1,7 +1,7 @@
 ------------------------------ MODULE Adapter ------------------------------
 (* Queries, verify! and reconnect! of
    ActiveRecord::ConnectionAdapters::AbstractAdapter with its
-   TransactionManager, as of rails/rails 1afd4d07a81c. One thread, so there
+   TransactionManager, as of rails/rails 9f3d28820ffe. One thread, so there
    are no interleavings: what is explored is which round trip to the server
    fails. One step of the model is one round trip (a query, a ping, a
    connect) with the Ruby around it. README.md maps actions to methods.
@@ -12,17 +12,19 @@
    ensure_connection_ready, the retry budget and, when it fails, verify! and
    reconnect!. What nests in what follows from that.
 
-   Fix59567 is TRUE for the code as it is and FALSE for the code before
-   #59567: reconnect_can_restore_state? is false while
-   attempt_configure_connection runs.
+   These two are TRUE for the code as it is, and FALSE replays the code
+   before the fix:
+   Fix59567            #59567: reconnect_can_restore_state? is false while
+                       attempt_configure_connection runs
+   RestoreResumes      #60298: a transaction whose restore! failed after it
+                       cleared @materialized is restored by the next
+                       restore! (@restoring)
 
-   These four are FALSE for the code as it is. Each is a change the model
+   These three are FALSE for the code as it is. Each is a change the model
    checks as a design; none is in rails/rails:
    KeepTxOnRetry       reset_transaction puts the transactions it set aside
                        back when its block raises, so the retry of reconnect!
                        sets them aside again
-   RestoreResumes      a transaction whose restore! failed after it cleared
-                       @materialized is restored by the next restore!
    RestartSkipsRestore restore! does nothing for a RestartParentTransaction
    SavepointKeepsClean create_savepoint passes materialize_transactions:
                        false, as begin_db_transaction does, so a SAVEPOINT
@@ -36,8 +38,8 @@
    DeadlineBound are the limits the properties below check. *)
 EXTENDS Naturals, Sequences
 
-CONSTANTS Retries, MaxFaults, MaxTx, Fix59567,
-          KeepTxOnRetry, RestoreResumes, RestartSkipsRestore, SavepointKeepsClean,
+CONSTANTS Retries, MaxFaults, MaxTx, Fix59567, RestoreResumes,
+          KeepTxOnRetry, RestartSkipsRestore, SavepointKeepsClean,
           Timed, Deadline, MaxClock, DepthBound, ConnectBound, DeadlineBound
 
 VARIABLES stack,    \* the call stack, the running method last
@@ -188,7 +190,9 @@ MLoop ==
   /\ UNCHANGED <<ad, cur, srvTx, appTx, env, hist>>
 
 \* Transaction#materialize! after its BEGIN: @materialized = true and
-\* @instrumenter.start, which raises when it had started
+\* @instrumenter.start, which raises when it had started. pending is
+\* @restoring, which only restore! clears; clearing it here too changes
+\* nothing, since restore! sets it first whenever @materialized is true.
 Materialized(m, o, next) ==
   IF Txs(m)[o].mat
     THEN exc' = "internal" /\ UNCHANGED <<stack, tms>>
@@ -283,7 +287,8 @@ RRestore ==
   /\ UNCHANGED <<exc, result, ad, tms, srvTx, appTx, env, hist>>
 
 \* Transaction#restore! for each: if materialized?, then incomplete!,
-\* @materialized = false and materialize!
+\* @materialized = false and @restoring = true; if @restoring, materialize!
+\* and @restoring = false
 RLoop ==
   /\ At("reconnect", "rloop")
   /\ LET m == Top.old  i == Top.i  t == Txs(m)[i]
