@@ -1,17 +1,17 @@
 # frozen_string_literal: true
 
-# Reproduces on the real pool the trace TLC finds for NoReaperLockCycle
-# (reaper_lock_deadlock.cfg). Copy into activerecord/test/cases/ of a
-# rails/rails checkout and run:
+# Replays on the real pool the trace TLC finds for NoReaperLockCycle
+# (before_60263.cfg). Copy into activerecord/test/cases/ of a rails/rails
+# checkout and run:
 #
-#   cd activerecord && bin/test test/cases/reaper_lock_deadlock_test.rb
+#   cd activerecord && bin/test test/cases/reaper_lock_test.rb
 #
-# The assertions describe the hazard, so the test passes while it exists
-# (rails/rails e9963dc86d3). https://github.com/rails/rails/pull/60263
-# proposes a fix; with it the test fails.
+# The assertions describe the fixed behaviour. The deadlock was fixed by
+# https://github.com/rails/rails/pull/60263: the test fails on its parent
+# commit (899e8beaf62, the first parent of its merge f3b3148cc8d).
 require "cases/helper"
 
-class ReaperLockDeadlockTest < ActiveRecord::TestCase
+class ReaperLockTest < ActiveRecord::TestCase
   self.use_transactional_tests = false
 
   setup do
@@ -26,9 +26,9 @@ class ReaperLockDeadlockTest < ActiveRecord::TestCase
 
   # A thread inside the pinned connection's lock, as inside a transaction on
   # it, calls a group operation, which takes the reaper lock. Another
-  # thread's disconnect has the reaper lock and waits for the connection's
-  # lock, to call disconnect! on the pinned connection.
-  test "a group operation inside the pinned connection's lock and a disconnect in another thread deadlock" do
+  # thread's disconnect waits for the connection's lock, to call disconnect!
+  # on the pinned connection. Before the fix it had the reaper lock then.
+  test "a group operation inside the pinned connection's lock and a disconnect in another thread do not deadlock" do
     @pool.pin_connection!(true)
     connection = @pool.checkout
     lock = connection.lock
@@ -55,10 +55,9 @@ class ReaperLockDeadlockTest < ActiveRecord::TestCase
     go << true
 
     # 5 times the timeout of a group operation, which is twice checkout_timeout
-    assert_nil holder.join(1), "the group operation inside the lock finished"
-    assert_nil disconnecter.join(0), "disconnect finished"
-    assert_equal "sleep", holder.status
-    assert_equal "sleep", disconnecter.status
+    assert holder.join(1), "the group operation inside the lock is still waiting"
+    assert disconnecter.join(1), "disconnect is still waiting"
+    assert_not_predicate connection, :connected?
   ensure
     go&.close
     holder&.kill&.join(5)

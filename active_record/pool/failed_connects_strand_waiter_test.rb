@@ -7,7 +7,8 @@
 #   cd activerecord && bin/test test/cases/failed_connects_strand_waiter_test.rb
 #
 # The assertions describe the hazard, so the test passes while it exists
-# (rails/rails e9963dc86d3).
+# (rails/rails 11bc6181af5). https://github.com/rails/rails/pull/60268
+# proposes a fix; with it the test fails.
 require "cases/helper"
 
 class FailedConnectsStrandWaiterTest < ActiveRecord::TestCase
