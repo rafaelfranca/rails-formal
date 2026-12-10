@@ -9,10 +9,11 @@
 #
 # The server knows a worker only once the worker has called start_worker, the
 # first thing it does after the fork. The assertions describe what happens on
-# 9331efd2f372, with rails/rails#60320: a worker that dies before it calls
-# start_worker leaves Parallelization#shutdown waiting forever, and a worker
-# that calls it after the server failed the tests in flight runs a test that
-# is never failed when the worker dies in it.
+# da433622f540, with rails/rails#60320 and #60323: a worker that dies before it
+# calls start_worker leaves Parallelization#shutdown waiting forever, and a
+# worker that calls it after the server failed the tests in flight runs a test
+# that gets no result when the worker dies in it. The run still fails then, by
+# the exit status of that worker.
 #
 # The hook on Worker#set_process_title stands for what happens before
 # start_worker: a kill or an out-of-memory kill there, or a slow start.
@@ -117,8 +118,11 @@ class UnregisteredWorkerTest < ActiveSupport::TestCase
       Timeout.timeout(5) { parallelization.shutdown }
     end
 
-    assert_equal ["test_dies"], reporter.results.map(&:name), "test_dies_late died and has no result"
-    assert_includes reporter.results.first.failures.first.message, "result not reported"
+    # with rails/rails#60323 the exit status of each worker fails the run
+    teardowns, tests = reporter.results.partition { |result| result.name == "parallelize_teardown" }
+    assert_equal ["test_dies"], tests.map(&:name), "test_dies_late died and has no result"
+    assert_includes tests.first.failures.first.message, "result not reported"
+    assert_equal 2, teardowns.size
   end
 
   private

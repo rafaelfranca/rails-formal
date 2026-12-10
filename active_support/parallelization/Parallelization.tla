@@ -1,7 +1,7 @@
 --------------------------- MODULE Parallelization ---------------------------
 (* The shutdown of ActiveSupport::Testing::Parallelization, the process
-   executor of parallel tests, as of rails/rails 9331efd2f372, with #59730
-   and #60320. The parent process runs a DRb server, forked workers take
+   executor of parallel tests, as of rails/rails da433622f540, with #59730,
+   #60320 and #60323. The parent process runs a DRb server, forked workers take
    tests from it and record results on it, and Parallelization#shutdown
    waits for them. README.md maps actions to methods.
 
@@ -9,25 +9,29 @@
    the parent is one pass of a loop of the shutdown. A worker process can die
    between any two of its steps.
 
-   These three are TRUE for the code as it is, and FALSE replays the code
-   before the fix:
+   These are TRUE for the code as it is, and FALSE replays the code before
+   the fix:
    Reaps            #57052: wait_for_active_workers reaps dead workers
    ReportsTeardown  #59730: a worker reports a StandardError of its
                     parallelize_teardown hooks, and always calls stop_worker
    DrainReaps       #60320: the first loop of Server#shutdown reaps dead
                     workers too, and stops waiting once it has found one
 
-   These are changes the model checks as designs. They are not in
-   rails/rails:
-   ExitStatus       where the parent looks at a worker's exit status: "none"
-                    (the code as it is), "join" (only at the blocking waitpid
-                    at the end of the shutdown), "all" (wherever it reaps)
-   RegistersAtFork  the server knows a worker from its fork, not only once
-                    the worker has called start_worker
+   This one is "all" for #60323, "none" replays the code before it, and
+   "join" is a variant it rules out:
+   ExitStatus       where the parent keeps a worker's exit status, to fail
+                    the run at the end of the shutdown when it is non-zero:
+                    "all" wherever it reaps the worker, "join" only at the
+                    blocking waitpid at the end, "none" nowhere
 
    This one is TRUE for #59730, and FALSE is a variant it rules out:
    RecordsAfterJoin the teardown errors are recorded after every worker has
                     exited, not when the server has no active worker left
+
+   This one is a change the model checks as a design. It is not in
+   rails/rails:
+   RegistersAtFork  the server knows a worker from its fork, not only once
+                    the worker has called start_worker
 
    The others choose the environment. Stealing is work_stealing. CrashAt is
    the set of worker states in which the process may die (a kill, a segfault,
@@ -56,7 +60,7 @@ VARIABLES
   werr,      \* Server @worker_errors
   recorded,  \* the teardown errors recorded as failed results
   reaped,    \* the workers a waitpid has already returned
-  seen,      \* the workers whose non-zero exit status the parent looked at
+  seen,      \* the workers whose non-zero exit status the parent kept
   died,      \* Server @worker_died
   ps         \* where Parallelization#shutdown is
 vars == <<queue, closed, ws, cur, bad, active, inflight, res, werr, recorded, reaped, seen, died, ps>>
@@ -154,9 +158,11 @@ Step(w) == Start(w) \/ Take(w) \/ TakeNil(w) \/ Record(w) \/ Teardown(w)
 
 (* ------------------------------ the parent ----------------------------- *)
 
+\* Server#reap_worker, with #60323: the exit status of the workers in S
 Look(S) == IF ExitStatus = "all" THEN seen \cup Failed(S) ELSE seen
 
-\* Parallelization#shutdown: waitpid(pid, WNOHANG) for every worker, then
+\* Parallelization#shutdown: waitpid(pid, WNOHANG) for every worker, with
+\* #60323 through Server#reap_worker, then
 \* Server#remove_dead_workers, which with #60320 sets @worker_died for a
 \* worker that had called start_worker
 Sweep ==
@@ -200,7 +206,8 @@ FailInFlight ==
   /\ UNCHANGED <<queue, closed, ws, cur, bad, active, inflight, werr, reaped, seen, died>>
 
 \* Parallelization#shutdown: waitpid(pid) for every worker, which raises
-\* ECHILD for one that was reaped before, then Server#record_worker_errors
+\* ECHILD for one that was reaped before, then with #60323 a failed result
+\* for each non-zero exit status the parent kept, and Server#record_worker_errors
 Join ==
   /\ ps = "join" /\ \A w \in Workers : Gone(w)
   /\ seen' = IF ExitStatus = "none" THEN seen ELSE seen \cup Failed(Workers \ reaped)
