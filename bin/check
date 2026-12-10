@@ -105,35 +105,77 @@ check active_record/adapter Adapter before_60319                violation TxKept
 check active_record/adapter Adapter before_60330                violation NoInternalError
 
 # the code as it is
-check active_support/parallelization Parallelization main                            pass
-check active_support/parallelization Parallelization stealing                        pass
-check active_support/parallelization Parallelization teardown_raises                 pass
-check active_support/parallelization Parallelization teardown_raises_stealing        pass
-check active_support/parallelization Parallelization crash                           pass
-check active_support/parallelization Parallelization crash_stealing                  pass
-check active_support/parallelization Parallelization interrupt                       pass
-check active_support/parallelization Parallelization interrupt_stealing              pass
-check active_support/parallelization Parallelization after_fork_raises_rest          pass
-check active_support/parallelization Parallelization after_fork_raises_rest_stealing pass
+check active_support/parallelization Parallelization main                                 pass
+check active_support/parallelization Parallelization stealing                             pass
+check active_support/parallelization Parallelization teardown_raises                      pass
+check active_support/parallelization Parallelization teardown_raises_stealing             pass
+check active_support/parallelization Parallelization crash                                pass
+check active_support/parallelization Parallelization crash_stealing                       pass
+check active_support/parallelization Parallelization interrupt                            pass
+check active_support/parallelization Parallelization interrupt_stealing                   pass
+check active_support/parallelization Parallelization after_fork_raises_rest               pass
+check active_support/parallelization Parallelization after_fork_raises_rest_stealing      pass
+check active_support/parallelization Parallelization early_stop_rest                      pass
+check active_support/parallelization Parallelization early_stop_rest_stealing             pass
+check active_support/parallelization Parallelization crash_skips                          pass
+check active_support/parallelization Parallelization setup_unreported                     pass
 # what is still open in it
-check active_support/parallelization Parallelization after_fork_raises               violation temporal
-check active_support/parallelization Parallelization after_fork_raises_stealing      violation temporal
-check active_support/parallelization Parallelization crash_unreported                violation AllReported
+check active_support/parallelization Parallelization after_fork_raises                    violation temporal
+check active_support/parallelization Parallelization after_fork_raises_stealing           violation temporal
+check active_support/parallelization Parallelization early_stop                           violation temporal
+check active_support/parallelization Parallelization early_stop_stealing                  violation temporal
+check active_support/parallelization Parallelization early_stop_silent                    violation NoSilentSkip
+check active_support/parallelization Parallelization early_stop_silent_stealing           violation NoSilentSkip
+check active_support/parallelization Parallelization setup_unreported_stealing            violation SetupReported
+check active_support/parallelization Parallelization crash_unreported                     violation AllReported
 # what the code allows by design, and variants of it
-check active_support/parallelization Parallelization registers_after_stop            violation NeverActiveAfterStop
-check active_support/parallelization Parallelization two_maps                        violation temporal
-check active_support/parallelization Parallelization two_maps_stealing               violation temporal
-check active_support/parallelization Parallelization two_maps_crash                  violation temporal
-check active_support/parallelization Parallelization two_maps_crash_stealing         violation temporal
-check active_support/parallelization Parallelization exit_status_at_join             violation Accounted
-check active_support/parallelization Parallelization records_early                   violation Accounted
+check active_support/parallelization Parallelization registers_after_stop                 violation NeverActiveAfterStop
+check active_support/parallelization Parallelization two_maps                             violation temporal
+check active_support/parallelization Parallelization two_maps_stealing                    violation temporal
+check active_support/parallelization Parallelization two_maps_crash                       violation temporal
+check active_support/parallelization Parallelization two_maps_crash_stealing              violation temporal
+check active_support/parallelization Parallelization exit_status_at_join                  violation Accounted
+check active_support/parallelization Parallelization records_early                        violation Accounted
+# designs for after_fork_raises and early_stop that are not in rails/rails
+check active_support/parallelization Parallelization rescues_setup                        pass
+check active_support/parallelization Parallelization rescues_setup_stealing               pass
+check active_support/parallelization Parallelization rescues_setup_silent                 pass
+check active_support/parallelization Parallelization rescues_setup_silent_stealing        violation SetupReported
+check active_support/parallelization Parallelization rescues_setup_early                  violation temporal
+check active_support/parallelization Parallelization rescues_setup_early_stealing         violation temporal
+check active_support/parallelization Parallelization stop_inactive                        violation temporal
+check active_support/parallelization Parallelization stop_inactive_stealing               pass
+check active_support/parallelization Parallelization stop_any                             pass
+check active_support/parallelization Parallelization stop_any_stealing                    pass
+check active_support/parallelization Parallelization stop_any_interrupt                   pass
+check active_support/parallelization Parallelization stop_any_interrupt_stealing          pass
+check active_support/parallelization Parallelization stop_any_silent                      violation NoSilentSkip
+check active_support/parallelization Parallelization stop_any_silent_stealing             violation NoSilentSkip
+check active_support/parallelization Parallelization stop_reports_main                    pass
+check active_support/parallelization Parallelization stop_reports_main_stealing           pass
+check active_support/parallelization Parallelization stop_reports                         pass
+check active_support/parallelization Parallelization stop_reports_stealing                pass
+check active_support/parallelization Parallelization stop_reports_interrupt               pass
+check active_support/parallelization Parallelization stop_reports_interrupt_stealing      pass
+check active_support/parallelization Parallelization stop_reports_late_main               pass
+check active_support/parallelization Parallelization stop_reports_late_main_stealing      pass
+check active_support/parallelization Parallelization stop_reports_late                    pass
+check active_support/parallelization Parallelization stop_reports_late_stealing           pass
+check active_support/parallelization Parallelization stop_reports_late_interrupt          pass
+check active_support/parallelization Parallelization stop_reports_late_interrupt_stealing pass
+check active_support/parallelization Parallelization stop_reports_no_stop_main            pass
+check active_support/parallelization Parallelization stop_reports_no_stop_main_stealing   pass
+check active_support/parallelization Parallelization stop_reports_no_stop                 pass
+check active_support/parallelization Parallelization stop_reports_no_stop_stealing        pass
+check active_support/parallelization Parallelization stop_reports_no_stop_interrupt       pass
+check active_support/parallelization Parallelization stop_reports_no_stop_interrupt_stealing pass
 # fixed bugs, replayed
-check active_support/parallelization Parallelization before_57052                    violation temporal
-check active_support/parallelization Parallelization before_59730                    violation Accounted
-check active_support/parallelization Parallelization before_60320                    violation temporal
-check active_support/parallelization Parallelization before_60320_stealing           violation temporal
-check active_support/parallelization Parallelization before_60323                    violation Accounted
-check active_support/parallelization Parallelization before_60331                    violation temporal
-check active_support/parallelization Parallelization before_60331_stealing           violation temporal
-check active_support/parallelization Parallelization before_60331_late               violation NoLateResult
+check active_support/parallelization Parallelization before_57052                         violation temporal
+check active_support/parallelization Parallelization before_59730                         violation Accounted
+check active_support/parallelization Parallelization before_60320                         violation temporal
+check active_support/parallelization Parallelization before_60320_stealing                violation temporal
+check active_support/parallelization Parallelization before_60323                         violation Accounted
+check active_support/parallelization Parallelization before_60331                         violation temporal
+check active_support/parallelization Parallelization before_60331_stealing                violation temporal
+check active_support/parallelization Parallelization before_60331_late                    violation NoLateResult
 exit $status
