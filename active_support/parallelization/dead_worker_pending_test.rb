@@ -1,14 +1,15 @@
 # frozen_string_literal: true
 
-# Reproduces on the real executor the trace TLC finds for DrainEnds
-# (crash_drain.cfg). Copy into activesupport/test/ of a rails/rails checkout
-# and run:
+# Replays rails/rails#60320 (before_60320.cfg and before_60320_stealing.cfg).
+# Copy into activesupport/test/ of a rails/rails checkout and run:
 #
 #   cd activesupport && bin/test test/dead_worker_pending_test.rb
 #
-# The assertions describe what happens today: a worker process that dies while
-# its queue still has a test leaves Parallelization#shutdown waiting forever,
-# in the first loop of Server#shutdown.
+# A worker process that dies while its queue still has a test used to leave
+# Parallelization#shutdown waiting forever, in the first loop of
+# Server#shutdown. These assert the fixed behaviour: the shutdown returns, and
+# the test the worker died in is failed as not reported. The tests left in
+# its queue get no result. They fail on 2a50fce994f9, the parent of the fix.
 require_relative "abstract_unit"
 require "timeout"
 
@@ -41,30 +42,32 @@ class DeadWorkerPendingTest < ActiveSupport::TestCase
     def record(result) = @results << result
   end
 
-  test "shutdown waits forever for the tests in the queue of a worker that died" do
-    assert_shutdown_hangs(workers: 1, tests: ["test_dies", "test_stranded"])
+  test "shutdown returns when a worker dies with tests left in its queue" do
+    assert_shutdown_fails_dead_test(workers: 1, tests: ["test_dies", "test_stranded"])
   end
 
-  test "with work stealing, shutdown waits forever once every worker died" do
+  test "with work stealing, shutdown returns when every worker dies" do
     # round robin: the second worker gets the second test, the first the others
-    assert_shutdown_hangs(workers: 2, work_stealing: true, tests: ["test_dies", "test_dies", "test_stranded"])
+    assert_shutdown_fails_dead_test(workers: 2, work_stealing: true, tests: ["test_dies", "test_dies", "test_stranded"])
   end
 
   private
-    def assert_shutdown_hangs(workers:, tests:, **options)
+    def assert_shutdown_fails_dead_test(workers:, tests:, **options)
       reporter = Reporter.new
       parallelization = ActiveSupport::Testing::Parallelization.new(workers, **options)
       parallelization.start
       tests.each { |name| parallelization << [Victim, name, reporter] }
 
-      assert_raises(Timeout::Error) do
-        Timeout.timeout(3) { parallelization.shutdown }
+      begin
+        Timeout.timeout(5) { parallelization.shutdown }
+      rescue Timeout::Error
+        flunk "shutdown waited forever for the tests of a dead worker"
       end
-      assert_empty reporter.results, "no test was reported"
 
-      server = parallelization.instance_variable_get(:@queue_server)
-      distributor = server.instance_variable_get(:@distributor)
-      assert_predicate distributor, :pending?, "the stranded test is still in the queue"
+      assert_equal ["test_dies"], reporter.results.map(&:name).uniq, "only the tests the workers died in are reported"
+      reporter.results.each do |result|
+        assert_includes result.failures.first.message, "result not reported"
+      end
     ensure
       parallelization.instance_variable_get(:@worker_pool).each do |pid|
         Process.kill("KILL", pid)
