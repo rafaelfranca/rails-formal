@@ -1,7 +1,7 @@
 ------------------------------ MODULE Adapter ------------------------------
 (* Queries, verify! and reconnect! of
    ActiveRecord::ConnectionAdapters::AbstractAdapter with its
-   TransactionManager, as of rails/rails 2a50fce994f9. One thread, so there
+   TransactionManager, as of rails/rails 6c42c93d13ca. One thread, so there
    are no interleavings: what is explored is which round trip to the server
    fails. One step of the model is one round trip (a query, a ping, a
    connect) with the Ruby around it. README.md maps actions to methods.
@@ -12,8 +12,8 @@
    ensure_connection_ready, the retry budget and, when it fails, verify! and
    reconnect!. What nests in what follows from that.
 
-   These six are TRUE for the code as it is, and FALSE replays the code
-   before the fix:
+   These seven are TRUE, or "kept", for the code as it is, and FALSE, or
+   "none", replays the code before the fix:
    Fix59567            #59567: reconnect_can_restore_state? is false while
                        attempt_configure_connection runs
    RestoreResumes      #60298: a transaction whose restore! failed after it
@@ -30,16 +30,18 @@
    SavepointKeepsClean #60319: create_savepoint calls materialize_transactions,
                        then sends SAVEPOINT with materialize_transactions:
                        false, so a SAVEPOINT does not dirty the transaction
+   RestoreGuard        #60330: restore_transactions sets
+                       @materializing_transactions around its loop, so the
+                       create_savepoint of a restore does not materialize,
+                       and puts back the value it found ("kept"). "cleared",
+                       a variant not in rails/rails, sets it to false
+                       afterwards
 
-   These four are designs for the open finding, a restore that sends a
-   savepoint's SAVEPOINT twice. None is in rails/rails: FALSE, or "none", is
-   the code as it is.
+   These three are other fixes for the bug #60330 fixed, checked as designs
+   on the code before it, RestoreGuard "none". None is in rails/rails: FALSE
+   is the code as it is.
    ClearsUnmat         commit_transaction and rollback_transaction work out
                        @has_unmaterialized_transactions again after the pop
-   RestoreGuard        restore_transactions sets @materializing_transactions
-                       around its loop, so the create_savepoint of a restore
-                       does not materialize: "kept" puts back the value it
-                       found, "cleared" sets it to false afterwards
    SkipsRestoring      materialize_transactions skips a transaction that is
                        @restoring
    BareSavepoint       begin_savepoint_transaction sends SAVEPOINT and does
@@ -371,9 +373,10 @@ RConfigure ==
 
 \* the end of reset_transaction: @transaction_manager = old_state, and
 \* restore_transactions, which does nothing unless restorable?
-\* With RestoreGuard its loop runs with @materializing_transactions (busy)
-\* set. A materialize_transactions further up the stack may have set it
-\* already, when the BEGIN it sent is what reconnects.
+\* Since #60330 (RestoreGuard) its loop runs with @materializing_transactions
+\* (busy) set, and an ensure puts back the value it found. A
+\* materialize_transactions further up the stack may have set it already,
+\* when the BEGIN it sent is what reconnects.
 RRestore ==
   /\ At("reconnect", "restore")
   /\ IF Top.old # 0
