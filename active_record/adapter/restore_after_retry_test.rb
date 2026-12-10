@@ -1,13 +1,13 @@
 # frozen_string_literal: true
 
-# Reproduces on the real adapter the traces TLC finds for NoInternalError
-# (restart_restore.cfg) and DeadlineRespected (deadline_per_budget.cfg). Copy
-# into activerecord/test/cases/ of a rails/rails checkout and run:
+# Reproduces on the real adapter the trace TLC finds for DeadlineRespected
+# (deadline_per_budget.cfg). Copy into activerecord/test/cases/ of a
+# rails/rails checkout and run:
 #
 #   cd activerecord && bin/test test/cases/restore_after_retry_test.rb
 #
-# The assertions describe what happens today (rails/rails 0eafe73d86fe), so
-# the tests pass while the hazards exist.
+# The assertions describe what happens today (rails/rails ce27b41d463f), so
+# the test passes while the hazard exists.
 require "cases/helper"
 
 class RestoreAfterRetryTest < ActiveRecord::TestCase
@@ -26,22 +26,6 @@ class RestoreAfterRetryTest < ActiveRecord::TestCase
     @connection.reconnect!
     @connection.drop_table(TABLE, if_exists: true)
     @connection.disconnect!
-  end
-
-  # A nested transaction that restarts its parent has no BEGIN of its own, but
-  # says it is materialized when its parent is. restore! then finishes an
-  # instrumenter that never started.
-  test "a reconnect inside a nested transaction raises an instrumentation error and disconnects" do
-    @connection.begin_transaction
-    @connection.begin_transaction
-    assert_kind_of ActiveRecord::ConnectionAdapters::RestartParentTransaction, @connection.current_transaction
-    @connection.materialize_transactions
-
-    assert_raises(ActiveRecord::ConnectionAdapters::TransactionInstrumenter::InstrumentationNotStartedError) do
-      @connection.reconnect!(restore_transactions: true)
-    end
-    assert_not_predicate @connection, :connected?
-    assert_not_predicate @connection, :transaction_open?
   end
 
   # retry_deadline is checked when a query fails, against the budget of that

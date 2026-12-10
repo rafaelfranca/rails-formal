@@ -1,7 +1,7 @@
 ------------------------------ MODULE Adapter ------------------------------
 (* Queries, verify! and reconnect! of
    ActiveRecord::ConnectionAdapters::AbstractAdapter with its
-   TransactionManager, as of rails/rails 0eafe73d86fe. One thread, so there
+   TransactionManager, as of rails/rails ce27b41d463f. One thread, so there
    are no interleavings: what is explored is which round trip to the server
    fails. One step of the model is one round trip (a query, a ping, a
    connect) with the Ruby around it. README.md maps actions to methods.
@@ -12,7 +12,7 @@
    ensure_connection_ready, the retry budget and, when it fails, verify! and
    reconnect!. What nests in what follows from that.
 
-   These three are TRUE for the code as it is, and FALSE replays the code
+   These four are TRUE for the code as it is, and FALSE replays the code
    before the fix:
    Fix59567            #59567: reconnect_can_restore_state? is false while
                        attempt_configure_connection runs
@@ -22,10 +22,11 @@
    KeepTxOnRetry       #60301: reset_transaction puts the transactions it set
                        aside back when its block raises, so the retry of
                        reconnect! sets them aside again
+   RestartSkipsRestore #60312: restore! does nothing for a
+                       RestartParentTransaction; its parent restores it
 
-   These two are FALSE for the code as it is. Each is a change the model
-   checks as a design; none is in rails/rails:
-   RestartSkipsRestore restore! does nothing for a RestartParentTransaction
+   This one is FALSE for the code as it is. It is a change the model checks
+   as a design, and is not in rails/rails:
    SavepointKeepsClean create_savepoint passes materialize_transactions:
                        false, as begin_db_transaction does, so a SAVEPOINT
                        does not dirty the transaction
@@ -295,7 +296,8 @@ RLoop ==
          skip == SetTop([Top EXCEPT !.i = i + 1]) /\ UNCHANGED <<exc, tms>>
      IN IF i > Len(Txs(m)) THEN SetTop([Top EXCEPT !.pc = "finish"]) /\ UNCHANGED <<exc, tms>>
         ELSE IF t.kind = "restart"
-          \* its own instrumenter never started, so incomplete! raises
+          \* #60312 makes its restore! a no-op. Before, materialized? was its
+          \* parent's, its own instrumenter never started, and incomplete! raised
           THEN IF Mat(m, i) /\ ~RestartSkipsRestore
                  THEN exc' = "internal" /\ UNCHANGED <<stack, tms>>
                  ELSE skip
