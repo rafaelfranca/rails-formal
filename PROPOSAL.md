@@ -19,8 +19,8 @@
     - A unit of work in flight at unpin keeps a connection another thread can check out ([#60250](https://github.com/rails/rails/pull/60250), merged, closes the system test case that reaches it; the pool still allows it).
     - Under fiber isolation an abandoned fiber's connection is never reaped, which may be a known limit.
     - A checkout that was connecting when the pool is discarded by hand returns a connection nobody owns.
-- **In the adapter, seven more**, each reproduced by a Ruby test. There the model has one thread, and explores which round trip to the server fails.
-  - **Fixed, all seven.** The first three as the model proposed.
+- **In the adapter, eight more**, each reproduced by a Ruby test. There the model has one thread, and explores which round trip to the server fails.
+  - **Fixed, all eight.** The first three as the model proposed.
     - A restore whose `BEGIN` is dropped left a transaction the server did not have, so a rolled back block was committed. A regression of [#59567](https://github.com/rails/rails/pull/59567), merged the day the model was written ([#60298](https://github.com/rails/rails/pull/60298)).
     - A `reconnect!` that was retried after `configure_connection` failed forgot the open transactions: the block went on outside any transaction, and a rolled back block was committed ([#60301](https://github.com/rails/rails/pull/60301)).
     - A reconnect inside a nested transaction that restarts its parent raised `InstrumentationNotStartedError` and disconnected ([#60312](https://github.com/rails/rails/pull/60312)).
@@ -28,14 +28,14 @@
     - A `SAVEPOINT` dropped during a restore left the block outside any transaction, so a rolled back block was committed: a hazard in the design of the first three fixes ([#60319](https://github.com/rails/rails/pull/60319)). The change the model had checked for it was unsafe where the model cannot see, and the fix differs from it.
     - After a nested block rolled back before any query, a restore sent a savepoint's `SAVEPOINT` twice and raised `InstrumentationAlreadyStartedError` where it would have restored. The model found it once it checked #60319 with three nested transactions, and checked five designs for a fix: the fix is the one that held ([#60330](https://github.com/rails/rails/pull/60330)).
     - A savepoint the application made itself with `create_savepoint` left the transaction clean since #60319, so a nested block that restarted the transaction, or a restore, lost it, and the next `rollback_to_savepoint` raised. Nothing was committed outside the transaction. The model checked four designs for a fix, and the fix is one of the three that held ([#60349](https://github.com/rails/rails/pull/60349)).
-  - **Open, one more**, on `1bd07d80f327`, which the model had left out as by design: `verify!` called in a dirty transaction, by the application or by a checkout of a pinned connection, reconnects without the transactions and returns, so what the application writes next is committed at once. A design where `verify!` raises there holds, and a fix is being made in rails/rails.
+    - `verify!` called in a dirty transaction, by the application or by a checkout of a pinned connection, reconnected without the transactions and returned, so what the application wrote next was committed at once. The model had left it out as by design. The fix is the design the model checked: `verify!` raises there, and leaves the transaction for the block to roll back ([#60351](https://github.com/rails/rails/pull/60351)).
 - **Four earlier fixes, replayed** the same way: [#60182](https://github.com/rails/rails/pull/60182), [4992df6324f](https://github.com/rails/rails/commit/4992df6324f), [fb134455f47](https://github.com/rails/rails/commit/fb134455f47) and [9dbbff98885](https://github.com/rails/rails/commit/9dbbff98885). So is [#59567](https://github.com/rails/rails/pull/59567) in the adapter, which a user reported.
 - **What holds on main** (`992a6c1165e`). On three threads, the reaper and two connections, in every reachable state: no connection is leased to two threads, none is lost, the pool never exceeds its size, every checkout ends with a connection or a timeout, a thread waits for its timeout only on a full pool, and the reaper and `disconnect` never take a connection in use. The same holds with a thread doing the reaper's maintenance work. Under fiber isolation the safety properties hold; that every checkout ends was not checked there. With a pinned connection it holds only under assumptions the README states.
 - **Fixes checked as designs before they were written.** The model with the change of #60263 has no cycle between the reaper lock and the pinned connection's lock, in 5.2 million states. With the change of #60268 no checkout is stranded by a failed connect, and the model showed the one case that change leaves, a checkout waiting for a connection under maintenance.
 
 ## What it costs
 
-- **Size:** three models, 1,702 lines of TLA+, 65 configurations. `bin/check` runs them in about twenty-two minutes on 12 cores.
+- **Size:** three models, 1,713 lines of TLA+, 64 configurations. `bin/check` runs them in about twenty-two minutes on 12 cores.
 - **Tools:** TLC is one jar and needs Java; nothing is added to the Gemfile.
 - **Skill:** reading a model takes an afternoon to learn, writing one a few days. A model is a second description of the design and can drift from the code. Three things limit that:
   - each model maps its actions to Ruby methods;
