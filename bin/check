@@ -110,19 +110,19 @@ check active_support/parallelization Parallelization crash                      
 check active_support/parallelization Parallelization crash_stealing                       pass
 check active_support/parallelization Parallelization interrupt                            pass
 check active_support/parallelization Parallelization interrupt_stealing                   pass
-check active_support/parallelization Parallelization after_fork_raises_rest               pass
-check active_support/parallelization Parallelization after_fork_raises_rest_stealing      pass
-check active_support/parallelization Parallelization early_stop_rest                      pass
-check active_support/parallelization Parallelization early_stop_rest_stealing             pass
+check active_support/parallelization Parallelization early_stop                           pass
+check active_support/parallelization Parallelization early_stop_stealing                  pass
+check active_support/parallelization Parallelization early_stop_interrupt                 pass
+check active_support/parallelization Parallelization early_stop_interrupt_stealing        pass
+check active_support/parallelization Parallelization early_stop_once                      pass
+check active_support/parallelization Parallelization early_stop_once_stealing             pass
+check active_support/parallelization Parallelization early_stop_report_fails              pass
+check active_support/parallelization Parallelization early_stop_report_fails_stealing     pass
+check active_support/parallelization Parallelization report_fails                         pass
+check active_support/parallelization Parallelization report_fails_stealing                pass
 check active_support/parallelization Parallelization crash_skips                          pass
 check active_support/parallelization Parallelization setup_unreported                     pass
 # what is still open in it
-check active_support/parallelization Parallelization after_fork_raises                    violation temporal
-check active_support/parallelization Parallelization after_fork_raises_stealing           violation temporal
-check active_support/parallelization Parallelization early_stop                           violation temporal
-check active_support/parallelization Parallelization early_stop_stealing                  violation temporal
-check active_support/parallelization Parallelization early_stop_silent                    violation NoSilentSkip
-check active_support/parallelization Parallelization early_stop_silent_stealing           violation NoSilentSkip
 check active_support/parallelization Parallelization setup_unreported_stealing            violation SetupReported
 check active_support/parallelization Parallelization crash_unreported                     violation AllReported
 # what the code allows by design, and variants of it
@@ -131,9 +131,10 @@ check active_support/parallelization Parallelization two_maps                   
 check active_support/parallelization Parallelization two_maps_stealing                    violation temporal
 check active_support/parallelization Parallelization two_maps_crash                       violation temporal
 check active_support/parallelization Parallelization two_maps_crash_stealing              violation temporal
+check active_support/parallelization Parallelization early_stop_no_exit_status            violation EarlyFails
 check active_support/parallelization Parallelization exit_status_at_join                  violation Accounted
 check active_support/parallelization Parallelization records_early                        violation Accounted
-# designs for after_fork_raises and early_stop that are not in rails/rails
+# the designs rails/rails#60363 was chosen from, which are not in rails/rails
 check active_support/parallelization Parallelization rescues_setup                        pass
 check active_support/parallelization Parallelization rescues_setup_stealing               pass
 check active_support/parallelization Parallelization rescues_setup_silent                 pass
@@ -166,6 +167,7 @@ check active_support/parallelization Parallelization stop_reports_no_stop       
 check active_support/parallelization Parallelization stop_reports_no_stop_stealing        pass
 check active_support/parallelization Parallelization stop_reports_no_stop_interrupt       pass
 check active_support/parallelization Parallelization stop_reports_no_stop_interrupt_stealing pass
+check active_support/parallelization Parallelization stop_reports_no_stop_twice           violation ReportedOnce
 # fixed bugs, replayed
 check active_support/parallelization Parallelization before_57052                         violation temporal
 check active_support/parallelization Parallelization before_59730                         violation Accounted
@@ -175,4 +177,10 @@ check active_support/parallelization Parallelization before_60323               
 check active_support/parallelization Parallelization before_60331                         violation temporal
 check active_support/parallelization Parallelization before_60331_stealing                violation temporal
 check active_support/parallelization Parallelization before_60331_late                    violation NoLateResult
+check active_support/parallelization Parallelization before_60363                         violation temporal
+check active_support/parallelization Parallelization before_60363_stealing                violation temporal
+check active_support/parallelization Parallelization before_60363_early_stop              violation temporal
+check active_support/parallelization Parallelization before_60363_early_stop_stealing     violation temporal
+check active_support/parallelization Parallelization before_60363_silent                  violation NoSilentSkip
+check active_support/parallelization Parallelization before_60363_silent_stealing         violation NoSilentSkip
 exit $status
