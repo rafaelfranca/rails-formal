@@ -82,7 +82,8 @@ class EarlyStopTest < ActiveSupport::TestCase
 
   test "with work stealing, a run passes when the setup of a worker that ran no test raised" do
     # the hook of the first worker raises once the second has run both tests
-    stolen = File.join(Dir.mktmpdir, "stolen")
+    dir = Dir.mktmpdir
+    stolen = File.join(dir, "stolen")
     hook = ->(number) do
       if number == 0
         sleep 0.05 until File.exist?(stolen)
@@ -101,6 +102,7 @@ class EarlyStopTest < ActiveSupport::TestCase
     assert reporter.results.all?(&:passed?)
   ensure
     ActiveSupport::Testing::Parallelization.after_fork_hooks.delete(hook)
+    FileUtils.rm_rf(dir)
   end
 
   private
