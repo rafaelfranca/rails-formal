@@ -6,8 +6,8 @@
 #
 #   cd activerecord && bin/test test/cases/user_savepoint_test.rb
 #
-# The assertions describe what happens today (rails/rails 2a50fce994f9), so
-# the tests pass while the hazard exists. On its parent b2cc96163e53, before
+# The assertions describe what happens today (rails/rails 6c42c93d13ca), so
+# the tests pass while the hazard exists. On b2cc96163e53, before
 # https://github.com/rails/rails/pull/60319, both fail: create_savepoint
 # dirtied the transaction.
 require "cases/helper"

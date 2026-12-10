@@ -73,44 +73,36 @@ check active_record/pool Pool before_60263              violation NoReaperLockCy
 check active_record/pool Pool before_60268              violation NoStrandedWaiter
 
 # the code as it is
-check active_record/adapter Adapter main                  pass
-check active_record/adapter Adapter returns               pass
-check active_record/adapter Adapter retries_two           pass
-check active_record/adapter Adapter deadline              pass
-check active_record/adapter Adapter three_levels          pass
-check active_record/adapter Adapter eager                 pass
+check active_record/adapter Adapter main                        pass
+check active_record/adapter Adapter returns                     pass
+check active_record/adapter Adapter retries_two                 pass
+check active_record/adapter Adapter deadline                    pass
+check active_record/adapter Adapter three_levels                pass
+check active_record/adapter Adapter eager                       pass
+check active_record/adapter Adapter user_savepoint              pass
 # what is still open in it
-check active_record/adapter Adapter restore_twice         violation NoInternalError
+check active_record/adapter Adapter user_savepoint_lost         violation SavepointKept
+check active_record/adapter Adapter user_savepoint_raises       violation NoInternalError
+check active_record/adapter Adapter dirty_verify                violation NoAutocommit
 # designs for it that are not in rails/rails
-check active_record/adapter Adapter restore_guard         pass
-check active_record/adapter Adapter restore_guard_returns pass
-check active_record/adapter Adapter restore_guard_cleared violation NoInternalError
-check active_record/adapter Adapter clears_unmat          violation NoInternalError
-check active_record/adapter Adapter skips_restoring       violation TxAgreement
-check active_record/adapter Adapter bare_savepoint        violation NoInternalError
-# with a savepoint the application makes itself, and designs for it
-check active_record/adapter Adapter user_savepoint                    pass
-check active_record/adapter Adapter user_savepoint_guard              pass
-check active_record/adapter Adapter user_savepoint_lost               violation SavepointKept
-check active_record/adapter Adapter user_savepoint_lost_guard         violation SavepointKept
-check active_record/adapter Adapter user_savepoint_raises             violation NoInternalError
-check active_record/adapter Adapter savepoint_dirties                 pass
-check active_record/adapter Adapter savepoint_dirties_guard           pass
-check active_record/adapter Adapter savepoint_resent                  violation SavepointKept
-check active_record/adapter Adapter savepoint_resent_guard            violation SavepointKept
-check active_record/adapter Adapter savepoint_resent_no_restart       pass
-check active_record/adapter Adapter savepoint_resent_no_restart_guard pass
-check active_record/adapter Adapter savepoint_no_restore              pass
-check active_record/adapter Adapter savepoint_no_restore_guard        pass
-check active_record/adapter Adapter dirty_verify                      violation NoAutocommit
-check active_record/adapter Adapter dirty_verify_raises               pass
+check active_record/adapter Adapter savepoint_dirties           pass
+check active_record/adapter Adapter savepoint_resent            violation SavepointKept
+check active_record/adapter Adapter savepoint_resent_no_restart pass
+check active_record/adapter Adapter savepoint_no_restore        pass
+check active_record/adapter Adapter dirty_verify_raises         pass
+# other fixes for before_60330, checked as designs
+check active_record/adapter Adapter restore_guard_cleared       violation NoInternalError
+check active_record/adapter Adapter clears_unmat                violation NoInternalError
+check active_record/adapter Adapter skips_restoring             violation TxAgreement
+check active_record/adapter Adapter bare_savepoint              violation NoInternalError
 # fixed bugs, replayed
-check active_record/adapter Adapter before_59567          violation BoundedDepth
-check active_record/adapter Adapter before_60298          violation Materializes
-check active_record/adapter Adapter before_60301          violation TxKept
-check active_record/adapter Adapter before_60312          violation NoInternalError
-check active_record/adapter Adapter before_60315          violation DeadlineRespected
-check active_record/adapter Adapter before_60319          violation TxKept
+check active_record/adapter Adapter before_59567                violation BoundedDepth
+check active_record/adapter Adapter before_60298                violation Materializes
+check active_record/adapter Adapter before_60301                violation TxKept
+check active_record/adapter Adapter before_60312                violation NoInternalError
+check active_record/adapter Adapter before_60315                violation DeadlineRespected
+check active_record/adapter Adapter before_60319                violation TxKept
+check active_record/adapter Adapter before_60330                violation NoInternalError
 
 # the code as it is
 check active_support/parallelization Parallelization main                     pass
