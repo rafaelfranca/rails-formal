@@ -81,15 +81,13 @@ check active_record/adapter Adapter three_levels                pass
 check active_record/adapter Adapter eager                       pass
 check active_record/adapter Adapter user_savepoint              pass
 # what is still open in it
-check active_record/adapter Adapter user_savepoint_lost         violation SavepointKept
-check active_record/adapter Adapter user_savepoint_raises       violation NoInternalError
 check active_record/adapter Adapter dirty_verify                violation NoAutocommit
-# designs for it that are not in rails/rails
-check active_record/adapter Adapter savepoint_dirties           pass
+# a design for it that is not in rails/rails
+check active_record/adapter Adapter dirty_verify_raises         pass
+# other fixes for before_60349, variants not in rails/rails
 check active_record/adapter Adapter savepoint_resent            violation SavepointKept
 check active_record/adapter Adapter savepoint_resent_no_restart pass
 check active_record/adapter Adapter savepoint_no_restore        pass
-check active_record/adapter Adapter dirty_verify_raises         pass
 # other fixes for before_60330, checked as designs
 check active_record/adapter Adapter restore_guard_cleared       violation NoInternalError
 check active_record/adapter Adapter clears_unmat                violation NoInternalError
@@ -103,6 +101,8 @@ check active_record/adapter Adapter before_60312                violation NoInte
 check active_record/adapter Adapter before_60315                violation DeadlineRespected
 check active_record/adapter Adapter before_60319                violation TxKept
 check active_record/adapter Adapter before_60330                violation NoInternalError
+check active_record/adapter Adapter before_60349                violation SavepointKept
+check active_record/adapter Adapter before_60349_raises         violation NoInternalError
 
 # the code as it is
 check active_support/parallelization Parallelization main                            pass

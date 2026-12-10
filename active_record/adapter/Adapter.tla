@@ -1,7 +1,7 @@
 ------------------------------ MODULE Adapter ------------------------------
 (* Queries, verify! and reconnect! of
    ActiveRecord::ConnectionAdapters::AbstractAdapter with its
-   TransactionManager, as of rails/rails 6c42c93d13ca. One thread, so there
+   TransactionManager, as of rails/rails 1bd07d80f327. One thread, so there
    are no interleavings: what is explored is which round trip to the server
    fails. One step of the model is one round trip (a query, a ping, a
    connect) with the Ruby around it. README.md maps actions to methods.
@@ -27,12 +27,14 @@
    RecheckDeadline     #60315: a query whose retry_deadline has passed by the
                        end of the reconnect of its retry is not sent again,
                        and raises its error
-   SavepointKeepsClean #60319: create_savepoint calls materialize_transactions,
-                       then sends SAVEPOINT with materialize_transactions:
-                       false, so a SAVEPOINT does not dirty the transaction
+   SavepointKeepsClean #60319: the SAVEPOINT of a transaction calls
+                       materialize_transactions, then sends SAVEPOINT with
+                       materialize_transactions: false, so it does not dirty
+                       the transaction. create_savepoint did that until
+                       #60349, begin_savepoint_transaction does since
    RestoreGuard        #60330: restore_transactions sets
                        @materializing_transactions around its loop, so the
-                       create_savepoint of a restore does not materialize,
+                       SAVEPOINT of a restore does not materialize,
                        and puts back the value it found ("kept"). "cleared",
                        a variant not in rails/rails, sets it to false
                        afterwards
@@ -50,11 +52,14 @@
    UserSavepoint is what the application does with savepoints of its own,
    create_savepoint("first") called directly and then rollback_to_savepoint
    or release_savepoint, and what the adapter does about them. "none": the
-   application has none. "clean": the code as it is, where the SAVEPOINT
-   leaves the transaction clean. The others are designs, none in rails/rails:
-   "dirties"           create_savepoint dirties the transaction, as before
-                       #60319, and begin_savepoint_transaction sends the
+   application has none.
+   "dirties"           the code as it is, #60349: create_savepoint is
+                       query_command with its defaults, so it dirties the
+                       transaction, and begin_savepoint_transaction sends the
                        clean SAVEPOINT of a transaction itself
+   "clean"             replays the code before #60349, where the SAVEPOINT
+                       of the application left the transaction clean
+   The others are variants of "clean", not in rails/rails:
    "resent"            restore! sends the SAVEPOINT of the application again
                        after the BEGIN or SAVEPOINT it follows
    "resent_no_restart" the same, and a transaction with one is not restartable?
@@ -121,14 +126,16 @@ Query(kind, ar, mt) == [Blank EXCEPT !.m = "query", !.kind = kind, !.ar = ar, !.
 Verify == [Blank EXCEPT !.m = "verify"]
 Reconnect(restore) == [Blank EXCEPT !.m = "reconnect", !.restore = restore]
 \* begin_db_transaction: query_command("BEGIN", allow_retry: true,
-\* materialize_transactions: false). create_savepoint: query_command with its
-\* defaults; since #60319, materialize_transactions, then query_command with
-\* materialize_transactions: false. Either way it materializes first
-\* (QStart). Without that, a direct create_savepoint or an eager savepoint on
-\* a lazy parent would send SAVEPOINT with no BEGIN before it, which
-\* PostgreSQL rejects. The model has neither: each SAVEPOINT it sends follows
-\* its parent's BEGIN, so it cannot tell the two apart. With Eager it has the
-\* eager savepoint, and QSend has the server reject a SAVEPOINT with no BEGIN.
+\* materialize_transactions: false). The SAVEPOINT of a transaction was
+\* create_savepoint, query_command with its defaults. Since #60319 it is
+\* materialize_transactions, then query_command with materialize_transactions:
+\* false, in create_savepoint and, since #60349, in begin_savepoint_transaction.
+\* Either way it materializes first (QStart). Without that, a direct
+\* create_savepoint or an eager savepoint on a lazy parent would send
+\* SAVEPOINT with no BEGIN before it, which PostgreSQL rejects. Each SAVEPOINT
+\* of a transaction block the model sends follows its parent's BEGIN, so it
+\* cannot tell the two apart. With Eager it has the eager savepoint, and
+\* QSend has the server reject a SAVEPOINT with no BEGIN.
 BeginQuery(kind) == IF kind = "real" THEN Query("begin", TRUE, FALSE)
                                      ELSE Query("savepoint", FALSE, ~SavepointKeepsClean)
 
@@ -495,9 +502,9 @@ AppBegin ==
 \* begin_transaction(_lazy: false): materialize! at once, and push when it
 \* did not raise. Left out: an eager transaction that restarts a parent which
 \* is not materialized. Its materialize! is the parent's. For a real
-\* transaction that sends BEGIN. For a savepoint, create_savepoint
-\* materializes that same savepoint first, and it raises as in the open
-\* finding, unless BareSavepoint. Nothing in rails/rails begins one.
+\* transaction that sends BEGIN. For a savepoint, begin_savepoint_transaction
+\* materializes that same savepoint first, and it raises as in
+\* before_60330, unless BareSavepoint. Nothing in rails/rails begins one.
 AppBeginEager ==
   /\ Eager /\ Idle /\ Len(Txs(cur)) < MaxTx /\ appTx = Len(Txs(cur))
   /\ \E j \in BOOLEAN :
@@ -526,10 +533,10 @@ EPush ==
 \* block and while it holds none, and rollback_to_savepoint("first") or
 \* release_savepoint("first") while it holds one, in the block it made it
 \* in: from a block nested in that one, either would take the SAVEPOINT of
-\* that block with it. create_savepoint calls
-\* materialize_transactions and sends SAVEPOINT with materialize_transactions:
-\* false; with "dirties" it is query_command with its defaults, as the other
-\* two are.
+\* that block with it. Since #60349 ("dirties") create_savepoint is
+\* query_command with its defaults, as the other two are. Before it
+\* ("clean") it called materialize_transactions and sent SAVEPOINT with
+\* materialize_transactions: false.
 AppSavepoint ==
   /\ UserSavepoint # "none" /\ Idle /\ appTx > 0 /\ appTx = Len(Txs(cur))
   /\ \E k \in IF appSp = 0 THEN {"usp"} ELSE IF appSp = appTx THEN {"rbsp", "relsp"} ELSE {} :
