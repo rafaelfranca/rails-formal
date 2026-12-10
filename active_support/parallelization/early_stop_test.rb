@@ -99,13 +99,16 @@ class EarlyStopTest < ActiveSupport::TestCase
 
   test "with work stealing, shutdown ends once every worker left in test_exits" do
     statuses = nil
-    reporter = shutdown(["test_exits", "test_exits", "test_passes"], work_stealing: true) do |parallelization|
+    # whichever worker takes a test, stolen or its own, leaves in it
+    reporter = shutdown(["test_exits", "test_exits"], work_stealing: true) do |parallelization|
       Timeout.timeout(5, Minitest::Assertion, "shutdown did not end") { parallelization.shutdown }
       statuses = exit_statuses(parallelization)
     end
 
     teardowns, tests = reporter.results.partition { |result| result.name == "parallelize_teardown" }
-    assert_not_includes tests.map(&:name), "test_passes"
+    # @in_flight has one entry for the two, which have the same name
+    assert_equal ["test_exits"], tests.map(&:name)
+    tests.each { |test| assert_includes test.failures.first.message, "result not reported" }
     assert_equal ["Parallelization worker 0", "Parallelization worker 1"], teardowns.map(&:klass).sort
     assert_equal [0, 0], statuses
   end
