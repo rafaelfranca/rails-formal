@@ -1,31 +1,30 @@
 # frozen_string_literal: true
 
-# Reproduces on the real executor the traces TLC finds for DrainEnds in
-# early_stop.cfg and for SetupReported in setup_unreported_stealing.cfg.
-# Copy into activesupport/test/ of a rails/rails checkout and run:
+# Replays on the real executor the traces TLC finds for DrainEnds in
+# before_60363_early_stop.cfg, and shows what early_stop_report_fails.cfg
+# checks. Copy into activesupport/test/ of a rails/rails checkout and run:
 #
 #   cd activesupport && bin/test test/early_stop_test.rb
 #
-# Worker#start rescues an Interrupt around work_from_queue and nothing else.
-# Any other exception that leaves it sends the worker to its ensure while
-# the queues are open, as a parallelize_setup hook that raises a LoadError
-# does (after_fork_raises_test.rb): an exit or a SIGTERM in a test, which
-# Minitest passes through, or an error of Server#record. The worker calls
-# stop_worker and exits, the server knows of no worker that died, and the
-# first loop of Server#shutdown waits forever for the tests left in the
-# queue of that worker.
+# Worker#start rescued an Interrupt around work_from_queue and nothing else.
+# Any other exception that left it sent the worker to its ensure while the
+# queues were open, as a parallelize_setup hook that raises a LoadError did
+# (after_fork_raises_test.rb): an exit or a SIGTERM in a test, which Minitest
+# passes through, or an error of Server#record. The worker called stop_worker
+# and exited, the server knew of no worker that died, and the first loop of
+# Server#shutdown waited forever for the tests left in the queue of that
+# worker.
 #
-# The last test is another hazard: a StandardError of a parallelize_setup
-# hook is added to the results of that worker, and with work stealing the
-# worker may record none. Its hook waits until the other worker has run every
-# test.
+# With rails/rails#60363 the worker rescues the exception, reports it and
+# does not call stop_worker, so the server reaps it as a worker that died.
+# The process ends with a status of zero, so the report is the only thing
+# that fails the run. When the report raises in the worker, the process ends
+# with a non-zero status, and that fails the run (rails/rails#60323).
 #
-# The assertions describe what happens on 922c7b9d65e5: they pass while the
-# hazards exist.
+# The assertions describe that: they pass on e98e4d81f5f6 and fail on
+# a157e4977455, its first parent.
 require_relative "abstract_unit"
 require "timeout"
-require "tmpdir"
-require "fileutils"
 
 class EarlyStopTest < ActiveSupport::TestCase
   class Victim < ActiveSupport::TestCase
@@ -67,48 +66,76 @@ class EarlyStopTest < ActiveSupport::TestCase
     end
   end
 
-  %w[test_exits test_is_terminated test_breaks_the_reporter].each do |name|
-    test "shutdown waits forever for the tests of a worker that left in #{name}" do
-      reporter = shutdown([name, "test_passes", "test_passes"]) do |parallelization|
-        assert_raises(Timeout::Error) do
-          Timeout.timeout(3) { parallelization.shutdown }
-        end
-      end
-
-      # the second worker ran its test, the second test of the first has no result
-      assert_equal ["test_passes"], reporter.results.map(&:name)
+  # The server answers the report of an early stop as a lost connection does.
+  module LosesReports
+    def report_worker_error(number, error)
+      raise DRb::DRbConnError, "connection closed" unless error.message.include?("worker exited unexpectedly")
+      super
     end
   end
 
-  test "with work stealing, a run passes when the setup of a worker that ran no test raised" do
-    # the hook of the first worker raises once the second has run both tests
-    dir = Dir.mktmpdir
-    stolen = File.join(dir, "stolen")
-    hook = ->(number) do
-      if number == 0
-        sleep 0.05 until File.exist?(stolen)
-        raise "setup broke"
+  {
+    "test_exits" => "SystemExit: exit",
+    "test_is_terminated" => "SignalException: SIGTERM",
+    "test_breaks_the_reporter" => "reporter broke"
+  }.each do |name, message|
+    test "shutdown ends when a worker left in #{name}, and its report fails the run once" do
+      statuses = nil
+      reporter = shutdown([name, "test_passes", "test_passes"]) do |parallelization|
+        Timeout.timeout(5, Minitest::Assertion, "shutdown did not end") { parallelization.shutdown }
+        statuses = exit_statuses(parallelization)
       end
-    end
-    ActiveSupport::Testing::Parallelization.after_fork_hooks << hook
 
-    reporter = shutdown(["test_passes", "test_passes"], work_stealing: true) do |parallelization, reporter|
-      Timeout.timeout(10) { sleep 0.05 until reporter.results.size == 2 }
-      FileUtils.touch(stolen)
-      Timeout.timeout(10) { parallelization.shutdown }
+      # the second worker ran its test, and the second test of the first has
+      # no result, as rails/rails#60320 chose
+      teardowns, tests = reporter.results.partition { |result| result.name == "parallelize_teardown" }
+      assert_equal 1, tests.count { |test| test.name == "test_passes" }
+      # the report is the only worker failure: both exited with a status of zero
+      assert_equal ["Parallelization worker 0"], teardowns.map(&:klass)
+      assert_includes teardowns.first.failures.first.message, message
+      assert_equal [0, 0], statuses
+    end
+  end
+
+  test "with work stealing, shutdown ends once every worker left in test_exits" do
+    statuses = nil
+    # whichever worker takes a test, stolen or its own, leaves in it
+    reporter = shutdown(["test_exits", "test_exits"], work_stealing: true) do |parallelization|
+      Timeout.timeout(5, Minitest::Assertion, "shutdown did not end") { parallelization.shutdown }
+      statuses = exit_statuses(parallelization)
     end
 
-    assert_equal 2, reporter.results.size
-    assert reporter.results.all?(&:passed?)
-  ensure
-    ActiveSupport::Testing::Parallelization.after_fork_hooks.delete(hook)
-    FileUtils.rm_rf(dir)
+    teardowns, tests = reporter.results.partition { |result| result.name == "parallelize_teardown" }
+    # @in_flight has one entry for the two, which have the same name
+    assert_equal ["test_exits"], tests.map(&:name)
+    tests.each { |test| assert_includes test.failures.first.message, "result not reported" }
+    assert_equal ["Parallelization worker 0", "Parallelization worker 1"], teardowns.map(&:klass).sort
+    assert_equal [0, 0], statuses
+  end
+
+  test "a worker whose report of an early stop raises exits with a non-zero status, which fails the run" do
+    statuses = nil
+    reporter = shutdown(["test_exits", "test_passes", "test_passes"], loses_reports: true) do |parallelization|
+      Timeout.timeout(5, Minitest::Assertion, "shutdown did not end") { parallelization.shutdown }
+      statuses = exit_statuses(parallelization)
+    end
+
+    teardowns = reporter.results.select { |result| result.name == "parallelize_teardown" }
+    assert_equal ["Parallelization worker 0"], teardowns.map(&:klass)
+    assert_includes teardowns.first.failures.first.message, "worker exited unexpectedly"
+    assert_equal [1, 0], statuses
   end
 
   private
-    def shutdown(tests, **options)
+    def exit_statuses(parallelization)
+      server = parallelization.instance_variable_get(:@queue_server)
+      parallelization.instance_variable_get(:@worker_pool).map { |pid| server.worker_exit_status(pid)&.exitstatus }
+    end
+
+    def shutdown(tests, loses_reports: false, **options)
       reporter = Reporter.new
       parallelization = ActiveSupport::Testing::Parallelization.new(2, **options)
+      parallelization.instance_variable_get(:@queue_server).extend(LosesReports) if loses_reports
       parallelization.start
       # round robin: the first worker gets the first and the third test
       tests.each { |name| parallelization << [Victim, name, reporter] }
