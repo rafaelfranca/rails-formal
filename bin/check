@@ -85,7 +85,7 @@ check active_record/adapter Adapter before_60312          violation NoInternalEr
 check active_record/adapter Adapter before_60315          violation DeadlineRespected
 check active_record/adapter Adapter before_60319          violation TxKept
 
-# the code as it is, with rails/rails#59730
+# the code as it is
 check active_support/parallelization Parallelization main                     pass
 check active_support/parallelization Parallelization stealing                 pass
 check active_support/parallelization Parallelization teardown_raises          pass
@@ -93,8 +93,10 @@ check active_support/parallelization Parallelization teardown_raises_stealing pa
 check active_support/parallelization Parallelization crash                    pass
 check active_support/parallelization Parallelization crash_stealing           pass
 # what is still open in it
-check active_support/parallelization Parallelization crash_drain              violation temporal
-check active_support/parallelization Parallelization crash_drain_stealing     violation temporal
+check active_support/parallelization Parallelization dies_unstarted           violation temporal
+check active_support/parallelization Parallelization dies_unstarted_stealing  violation temporal
+check active_support/parallelization Parallelization starts_late              violation NoLateResult
+check active_support/parallelization Parallelization crash_unreported         violation AllReported
 check active_support/parallelization Parallelization crash_silent             violation Accounted
 check active_support/parallelization Parallelization teardown_other           violation Accounted
 # with two changes that are not in rails/rails, and variants of them
@@ -105,4 +107,6 @@ check active_support/parallelization Parallelization records_early            vi
 # fixed bugs, replayed
 check active_support/parallelization Parallelization before_57052             violation temporal
 check active_support/parallelization Parallelization before_59730             violation Accounted
+check active_support/parallelization Parallelization before_60320             violation temporal
+check active_support/parallelization Parallelization before_60320_stealing    violation temporal
 exit $status
