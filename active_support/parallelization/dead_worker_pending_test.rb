@@ -8,8 +8,10 @@
 # A worker process that dies while its queue still has a test used to leave
 # Parallelization#shutdown waiting forever, in the first loop of
 # Server#shutdown. These assert the fixed behaviour: the shutdown returns, and
-# the test the worker died in is failed as not reported. The tests left in
-# its queue get no result. They fail on 2a50fce994f9, the parent of the fix.
+# the test the worker died in is failed as not reported, and since
+# rails/rails#60323 so is the worker, by its exit status. The tests left in its
+# queue get no result. They pass on da433622f540 and fail on 2a50fce994f9, the
+# parent of the fix.
 require_relative "abstract_unit"
 require "timeout"
 
@@ -64,10 +66,12 @@ class DeadWorkerPendingTest < ActiveSupport::TestCase
         flunk "shutdown waited forever for the tests of a dead worker"
       end
 
-      assert_equal ["test_dies"], reporter.results.map(&:name).uniq, "only the tests the workers died in are reported"
-      reporter.results.each do |result|
-        assert_includes result.failures.first.message, "result not reported"
-      end
+      teardowns, dead = reporter.results.partition { |result| result.name == "parallelize_teardown" }
+      assert_equal ["test_dies"], dead.map(&:name).uniq, "only the tests the workers died in are reported"
+      dead.each { |result| assert_includes result.failures.first.message, "result not reported" }
+      # with rails/rails#60323, the exit status of each worker fails the run too
+      assert_equal workers, teardowns.size
+      teardowns.each { |result| assert_includes result.failures.first.message, "worker exited unexpectedly" }
     ensure
       parallelization.instance_variable_get(:@worker_pool).each do |pid|
         Process.kill("KILL", pid)

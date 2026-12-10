@@ -8,8 +8,11 @@ cd "$(dirname "$0")/.."
 status=0
 
 check() { # <dir> <module> <config> <pass|violation> [violated invariant or action property, or "temporal"]
-  local out
-  out=$(cd "$1" && "$TLC_BIN" -workers auto -config "$3.cfg" "$2.tla" 2>&1)
+  local out meta
+  # TLC names its directory after the second it starts in, which two runs may share
+  meta=$(mktemp -d)
+  out=$(cd "$1" && "$TLC_BIN" -workers auto -metadir "$meta/states" -config "$3.cfg" "$2.tla" 2>&1)
+  rm -rf "$meta"
   local got=pass
   if [ "${5:-}" = temporal ]; then
     grep -Eq "Temporal propert(y [^ ]+ was|ies were) violated" <<<"$out" && got=violation
@@ -97,9 +100,7 @@ check active_support/parallelization Parallelization dies_unstarted           vi
 check active_support/parallelization Parallelization dies_unstarted_stealing  violation temporal
 check active_support/parallelization Parallelization starts_late              violation NoLateResult
 check active_support/parallelization Parallelization crash_unreported         violation AllReported
-check active_support/parallelization Parallelization crash_silent             violation Accounted
-check active_support/parallelization Parallelization teardown_other           violation Accounted
-# with two changes that are not in rails/rails, and variants of them
+# with a change that is not in rails/rails, and variants of the code
 check active_support/parallelization Parallelization proposed                 pass
 check active_support/parallelization Parallelization proposed_stealing        pass
 check active_support/parallelization Parallelization exit_status_at_join      violation Accounted
@@ -109,4 +110,5 @@ check active_support/parallelization Parallelization before_57052             vi
 check active_support/parallelization Parallelization before_59730             violation Accounted
 check active_support/parallelization Parallelization before_60320             violation temporal
 check active_support/parallelization Parallelization before_60320_stealing    violation temporal
+check active_support/parallelization Parallelization before_60323             violation Accounted
 exit $status
