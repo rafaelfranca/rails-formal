@@ -85,4 +85,25 @@ check active_record/adapter Adapter before_59567          violation BoundedDepth
 check active_record/adapter Adapter before_60298          violation Materializes
 check active_record/adapter Adapter before_60301          violation TxKept
 check active_record/adapter Adapter before_60312          violation NoInternalError
+
+# the code as it is, with rails/rails#59730
+check active_support/parallelization Parallelization main                     pass
+check active_support/parallelization Parallelization stealing                 pass
+check active_support/parallelization Parallelization teardown_raises          pass
+check active_support/parallelization Parallelization teardown_raises_stealing pass
+check active_support/parallelization Parallelization crash                    pass
+check active_support/parallelization Parallelization crash_stealing           pass
+# what is still open in it
+check active_support/parallelization Parallelization crash_drain              violation temporal
+check active_support/parallelization Parallelization crash_drain_stealing     violation temporal
+check active_support/parallelization Parallelization crash_silent             violation Accounted
+check active_support/parallelization Parallelization teardown_other           violation Accounted
+# with two changes that are not in rails/rails, and variants of them
+check active_support/parallelization Parallelization proposed                 pass
+check active_support/parallelization Parallelization proposed_stealing        pass
+check active_support/parallelization Parallelization exit_status_at_join      violation Accounted
+check active_support/parallelization Parallelization records_early            violation Accounted
+# fixed bugs, replayed
+check active_support/parallelization Parallelization before_57052             violation temporal
+check active_support/parallelization Parallelization before_59730             violation Accounted
 exit $status
