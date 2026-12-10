@@ -88,6 +88,22 @@ check active_record/adapter Adapter restore_guard_cleared violation NoInternalEr
 check active_record/adapter Adapter clears_unmat          violation NoInternalError
 check active_record/adapter Adapter skips_restoring       violation TxAgreement
 check active_record/adapter Adapter bare_savepoint        violation NoInternalError
+# with a savepoint the application makes itself, and designs for it
+check active_record/adapter Adapter user_savepoint                    pass
+check active_record/adapter Adapter user_savepoint_guard              pass
+check active_record/adapter Adapter user_savepoint_lost               violation SavepointKept
+check active_record/adapter Adapter user_savepoint_lost_guard         violation SavepointKept
+check active_record/adapter Adapter user_savepoint_raises             violation NoInternalError
+check active_record/adapter Adapter savepoint_dirties                 pass
+check active_record/adapter Adapter savepoint_dirties_guard           pass
+check active_record/adapter Adapter savepoint_resent                  violation SavepointKept
+check active_record/adapter Adapter savepoint_resent_guard            violation SavepointKept
+check active_record/adapter Adapter savepoint_resent_no_restart       pass
+check active_record/adapter Adapter savepoint_resent_no_restart_guard pass
+check active_record/adapter Adapter savepoint_no_restore              pass
+check active_record/adapter Adapter savepoint_no_restore_guard        pass
+check active_record/adapter Adapter dirty_verify                      violation NoAutocommit
+check active_record/adapter Adapter dirty_verify_raises               pass
 # fixed bugs, replayed
 check active_record/adapter Adapter before_59567          violation BoundedDepth
 check active_record/adapter Adapter before_60298          violation Materializes
