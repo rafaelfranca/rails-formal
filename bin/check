@@ -115,6 +115,8 @@ check active_support/parallelization Parallelization crash_unreported           
 check active_support/parallelization Parallelization registers_after_stop            violation NeverActiveAfterStop
 check active_support/parallelization Parallelization two_maps                        violation temporal
 check active_support/parallelization Parallelization two_maps_stealing               violation temporal
+check active_support/parallelization Parallelization two_maps_crash                  violation temporal
+check active_support/parallelization Parallelization two_maps_crash_stealing         violation temporal
 check active_support/parallelization Parallelization exit_status_at_join             violation Accounted
 check active_support/parallelization Parallelization records_early                   violation Accounted
 # fixed bugs, replayed

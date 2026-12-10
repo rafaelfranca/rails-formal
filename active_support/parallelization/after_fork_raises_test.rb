@@ -7,14 +7,20 @@
 #   cd activesupport && bin/test test/after_fork_raises_test.rb
 #
 # Worker#start rescues a StandardError of the parallelize_setup hooks and
-# adds it to every result of that worker. Any other exception, such as a
-# LoadError or a NotImplementedError, goes past that rescue: the worker runs
-# its ensure, calls stop_worker and exits. The server then knows of no worker
-# that died, so the first loop of Server#shutdown waits forever for the tests
-# in that worker's queue. The assertions describe what happens on
-# 922c7b9d65e5: they pass while the hazard exists.
+# adds it to every result of that worker. A LoadError, a NotImplementedError
+# or a failed assertion goes past that rescue: the worker runs its ensure,
+# calls stop_worker and exits. The server then knows of no worker that died,
+# so the first loop of Server#shutdown waits forever for the tests in that
+# worker's queue. The assertions describe what happens on 922c7b9d65e5: they
+# pass while the hazard exists.
+#
+# The hooks wait until Parallelization#start has returned. A worker that
+# stopped before the parent registered it is registered after its stop, and
+# reaped as a dead worker, which ends the loop.
 require_relative "abstract_unit"
 require "timeout"
+require "tmpdir"
+require "fileutils"
 
 class AfterForkRaisesTest < ActiveSupport::TestCase
   class Victim < ActiveSupport::TestCase
@@ -63,7 +69,13 @@ class AfterForkRaisesTest < ActiveSupport::TestCase
 
   private
     def shutdown(workers:, raises_in:, **options)
-      hook = ->(number) { raise LoadError, "cannot load such file -- missing" if raises_in.include?(number) }
+      started = File.join(Dir.mktmpdir, "started")
+      hook = ->(number) do
+        if raises_in.include?(number)
+          sleep 0.05 until File.exist?(started)
+          raise LoadError, "cannot load such file -- missing"
+        end
+      end
       ActiveSupport::Testing::Parallelization.after_fork_hooks << hook
 
       reporter = Reporter.new
@@ -71,6 +83,7 @@ class AfterForkRaisesTest < ActiveSupport::TestCase
       parallelization.start
       # round robin: each worker gets one test
       workers.times { parallelization << [Victim, "test_passes", reporter] }
+      FileUtils.touch(started)
 
       yield parallelization
       reporter
