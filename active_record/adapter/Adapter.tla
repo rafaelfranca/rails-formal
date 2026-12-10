@@ -1,7 +1,7 @@
 ------------------------------ MODULE Adapter ------------------------------
 (* Queries, verify! and reconnect! of
    ActiveRecord::ConnectionAdapters::AbstractAdapter with its
-   TransactionManager, as of rails/rails 1bd07d80f327. One thread, so there
+   TransactionManager, as of rails/rails 0ee00c2d630e. One thread, so there
    are no interleavings: what is explored is which round trip to the server
    fails. One step of the model is one round trip (a query, a ping, a
    connect) with the Ruby around it. README.md maps actions to methods.
@@ -65,11 +65,18 @@
    "resent_no_restart" the same, and a transaction with one is not restartable?
    "no_restore"        a transaction with one is neither restorable? nor
                        restartable?, and stays clean
-   DirtyVerify is verify! called in a transaction that cannot be restored, by
-   the application or by a checkout of a pinned connection. "none": nobody
-   calls it. "drops": the code as it is, reconnect! drops the transactions
-   and returns. "raises", a design: verify! raises there, and leaves the
-   connection as it found it.
+   DirtyVerify is verify! called by the application in a transaction that
+   cannot be restored. "none": it never is, as the replays of the fixes
+   before #60351 have it.
+   "raises"            the code as it is, #60351:
+                       reconnect!(restore_transactions: true) raises
+                       ConnectionFailed there, and leaves the connection
+                       and the transactions as it found them, with
+                       @verified false
+   "drops"             replays the code before #60351, where reconnect!
+                       dropped the transactions and returned, and a
+                       checkout of a pinned connection called verify! there
+                       too
 
    The others choose the environment. With Eager the application also begins
    transactions with _lazy: false. Retries is connection_retries.
@@ -312,15 +319,11 @@ MRescue ==
 \* --- verify!, which connect! is ----------------------------------------------
 VStart ==
   /\ At("verify", "start")
-  /\ LET reconnects ==
-           IF DirtyVerify = "raises" /\ ~Restorable(cur)
-             THEN exc' = "conn" /\ UNCHANGED <<stack, result>>
-             ELSE Call([Top EXCEPT !.pc = "end"], Reconnect(TRUE)) /\ UNCHANGED <<exc, result>>
-     IN \E c \in Ticks :
+  /\ \E c \in Ticks :
        \/ /\ ad.needs \/ ad.raw = "nil"                 \* no ping
           /\ c = clock
-          /\ reconnects
-          /\ UNCHANGED <<ad, srv, env>>
+          /\ Call([Top EXCEPT !.pc = "end"], Reconnect(TRUE))
+          /\ UNCHANGED <<exc, result, ad, srv, env>>
        \/ /\ ~ad.needs /\ ad.raw = "live" /\ c = clock  \* active?
           /\ ad' = [ad EXCEPT !.verified = TRUE, !.recent = TRUE]
           /\ Finish("none")
@@ -329,9 +332,10 @@ VStart ==
           /\ \/ ad.raw = "lost" /\ UNCHANGED faults
              \/ ad.raw = "live" /\ faults < MaxFaults /\ faults' = faults + 1
           /\ clock' = c
-          /\ ad' = [ad EXCEPT !.raw = "lost", !.verified = @ /\ DirtyVerify # "raises"]
+          /\ ad' = [ad EXCEPT !.raw = "lost"]
           /\ SrvGone
-          /\ reconnects
+          /\ Call([Top EXCEPT !.pc = "end"], Reconnect(TRUE))
+          /\ UNCHANGED <<exc, result>>
   /\ UNCHANGED <<tms, cur, app, hist>>
 
 VEnd ==
@@ -342,13 +346,18 @@ VEnd ==
 
 \* --- reconnect! --------------------------------------------------------------
 \* build_retry_budget, and attempt_configure_connection sets
-\* @configuring_connection
+\* @configuring_connection. Since #60351 (DirtyVerify "raises") it raises
+\* first when it restores transactions that are not restorable?
 RStart ==
   /\ At("reconnect", "start")
-  /\ SetTop([Top EXCEPT !.pc = "connect", !.left = Retries, !.dl = clock + Deadline,
-                        !.saved = ad.configuring])
-  /\ ad' = [ad EXCEPT !.configuring = TRUE]
-  /\ UNCHANGED <<exc, result, tms, cur, srv, app, env, hist>>
+  /\ IF Top.restore /\ DirtyVerify = "raises" /\ ~Restorable(cur)
+       THEN /\ ad' = [ad EXCEPT !.verified = FALSE]
+            /\ Finish("conn")
+       ELSE /\ SetTop([Top EXCEPT !.pc = "connect", !.left = Retries, !.dl = clock + Deadline,
+                                  !.saved = ad.configuring])
+            /\ ad' = [ad EXCEPT !.configuring = TRUE]
+            /\ UNCHANGED <<exc, result>>
+  /\ UNCHANGED <<tms, cur, srv, app, env, hist>>
 
 \* `reconnect`, then reset_transaction(restore:) sets the transactions aside
 RConnect ==
@@ -481,9 +490,11 @@ StartCall(f) == /\ stack' = <<f>> /\ clock' = 0 /\ faults' = 0
                 /\ UNCHANGED <<exc, result, ad, tms, cur, srv, app>>
 
 AppQuery == Idle /\ \E ar \in BOOLEAN : StartCall(Query("app", ar, TRUE))
-\* verify! by hand, or by a checkout of the pinned connection. In a dirty
-\* transaction it reconnects without the transactions, by design: left out,
-\* unless DirtyVerify.
+\* verify! by hand, or by a checkout of the pinned connection, in a dirty
+\* transaction only with DirtyVerify. Since #60351 the checkout calls verify,
+\* which returns there without calling verify!, a stutter step; in a clean
+\* transaction it calls verify!, unless @verified or a recent query let it
+\* return first.
 AppVerify == Idle /\ (DirtyVerify # "none" \/ Restorable(cur)) /\ StartCall(Verify)
 
 \* TransactionManager#begin_transaction, lazy
