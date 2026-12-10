@@ -1,15 +1,15 @@
 # frozen_string_literal: true
 
-# Reproduces on the real adapter the traces TLC finds for SavepointKept
-# (user_savepoint_lost.cfg). Copy into activerecord/test/cases/ of a
-# rails/rails checkout and run:
+# Replays on the real adapter the traces TLC finds for SavepointKept and
+# NoInternalError (before_60349.cfg, before_60349_raises.cfg). Copy into
+# activerecord/test/cases/ of a rails/rails checkout and run:
 #
 #   cd activerecord && bin/test test/cases/user_savepoint_test.rb
 #
-# The assertions describe what happens today (rails/rails 6c42c93d13ca), so
-# the tests pass while the hazard exists. On b2cc96163e53, before
-# https://github.com/rails/rails/pull/60319, both fail: create_savepoint
-# dirtied the transaction.
+# The assertions describe the fixed behaviour. The lost savepoint was fixed
+# by https://github.com/rails/rails/pull/60349: create_savepoint dirties the
+# transaction again. Both tests fail on the first parent of its merge
+# 1bd07d80f327, 99ed86382e65, where the SAVEPOINT left the transaction clean.
 require "cases/helper"
 
 class UserSavepointTest < ActiveRecord::TestCase
@@ -29,36 +29,48 @@ class UserSavepointTest < ActiveRecord::TestCase
     @connection.disconnect!
   end
 
-  # create_savepoint leaves the transaction clean, so a nested block restarts
-  # it in place of nesting a savepoint. Its rollback is ROLLBACK and BEGIN,
-  # which takes the application's savepoint with it. No connection is lost.
-  test "a nested block that rolls back takes a savepoint of the application with it" do
+  # create_savepoint dirties the transaction, so a nested block nests a
+  # savepoint of its own. Before #60349 the transaction stayed clean, the
+  # block restarted it, and its rollback (ROLLBACK and BEGIN) took the
+  # application's savepoint with it.
+  test "a nested block that rolls back keeps a savepoint of the application" do
     @connection.transaction do
       @connection.create_savepoint("first")
-      assert_not_predicate @connection.current_transaction, :dirty?
 
       @connection.transaction(requires_new: true) do
-        assert_kind_of ActiveRecord::ConnectionAdapters::RestartParentTransaction, @connection.current_transaction
         @connection.execute("INSERT INTO #{TABLE} (n) VALUES (1)")
         raise ActiveRecord::Rollback
       end
 
-      assert_raises(ActiveRecord::StatementInvalid) { @connection.rollback_to_savepoint("first") }
+      @connection.execute("INSERT INTO #{TABLE} (n) VALUES (2)")
+      @connection.rollback_to_savepoint("first")
+      assert_equal 0, @connection.select_value("SELECT COUNT(*) FROM #{TABLE}")
     end
   end
 
-  # The transaction is clean, so a reconnect restores it: BEGIN, and nothing
-  # for the savepoint.
-  test "a restore does not bring back a savepoint of the application" do
-    @connection.begin_transaction
-    @connection.create_savepoint("first")
+  # The transaction is dirty, so a query that loses the connection is not
+  # retried in a restored transaction: it raises, and the application leaves
+  # its block. Before #60349 the transaction was restored without the
+  # savepoint, the query ran again, and rollback_to_savepoint raised
+  # StatementInvalid.
+  test "a retryable query that loses the connection after a savepoint of the application raises" do
+    dropped = false
+    @connection.singleton_class.define_method(:perform_query) do |raw_connection, intent|
+      if !dropped && intent.processed_sql.start_with?("SELECT 1 AS lost")
+        dropped = true
+        raise ActiveRecord::ConnectionFailed.new("connection dropped")
+      end
+      super(raw_connection, intent)
+    end
 
-    @connection.reconnect!(restore_transactions: true) # as verify! does after a failed query
-
-    assert_equal 1, @connection.open_transactions
-    assert_raises(ActiveRecord::StatementInvalid) { @connection.rollback_to_savepoint("first") }
-    @connection.execute("INSERT INTO #{TABLE} (n) VALUES (1)")
-    @connection.rollback_transaction
+    assert_raises(ActiveRecord::ConnectionFailed) do
+      @connection.transaction do
+        @connection.create_savepoint("first")
+        @connection.select_all("SELECT 1 AS lost", allow_retry: true)
+        @connection.execute("INSERT INTO #{TABLE} (n) VALUES (1)")
+        @connection.rollback_to_savepoint("first")
+      end
+    end
 
     @connection.reconnect!
     assert_equal 0, @connection.select_value("SELECT COUNT(*) FROM #{TABLE}")
