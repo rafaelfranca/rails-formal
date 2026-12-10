@@ -1,7 +1,7 @@
 ------------------------------ MODULE Adapter ------------------------------
 (* Queries, verify! and reconnect! of
    ActiveRecord::ConnectionAdapters::AbstractAdapter with its
-   TransactionManager, as of rails/rails a7dacf7e03ac. One thread, so there
+   TransactionManager, as of rails/rails 2a50fce994f9. One thread, so there
    are no interleavings: what is explored is which round trip to the server
    fails. One step of the model is one round trip (a query, a ping, a
    connect) with the Ruby around it. README.md maps actions to methods.
@@ -12,7 +12,7 @@
    ensure_connection_ready, the retry budget and, when it fails, verify! and
    reconnect!. What nests in what follows from that.
 
-   These five are TRUE for the code as it is, and FALSE replays the code
+   These six are TRUE for the code as it is, and FALSE replays the code
    before the fix:
    Fix59567            #59567: reconnect_can_restore_state? is false while
                        attempt_configure_connection runs
@@ -27,12 +27,9 @@
    RecheckDeadline     #60315: a query whose retry_deadline has passed by the
                        end of the reconnect of its retry is not sent again,
                        and raises its error
-
-   This one is FALSE for the code as it is. It is a change the model checks
-   as a design, and is not in rails/rails:
-   SavepointKeepsClean create_savepoint passes materialize_transactions:
-                       false, as begin_db_transaction does, so a SAVEPOINT
-                       does not dirty the transaction
+   SavepointKeepsClean #60319: create_savepoint calls materialize_transactions,
+                       then sends SAVEPOINT with materialize_transactions:
+                       false, so a SAVEPOINT does not dirty the transaction
 
    The others choose the environment. Retries is connection_retries.
    MaxFaults is how many round trips of one call the server may drop, MaxTx
@@ -75,7 +72,13 @@ Query(kind, ar, mt) == [Blank EXCEPT !.m = "query", !.kind = kind, !.ar = ar, !.
 Verify == [Blank EXCEPT !.m = "verify"]
 Reconnect(restore) == [Blank EXCEPT !.m = "reconnect", !.restore = restore]
 \* begin_db_transaction: query_command("BEGIN", allow_retry: true,
-\* materialize_transactions: false); create_savepoint: the defaults
+\* materialize_transactions: false). create_savepoint: query_command with its
+\* defaults; since #60319, materialize_transactions, then query_command with
+\* materialize_transactions: false. Either way it materializes first
+\* (QStart). Without that, a direct create_savepoint or an eager savepoint on
+\* a lazy parent would send SAVEPOINT with no BEGIN before it, which
+\* PostgreSQL rejects. The model has neither: each SAVEPOINT it sends follows
+\* its parent's BEGIN, so it cannot tell the two apart.
 BeginQuery(kind) == IF kind = "real" THEN Query("begin", TRUE, FALSE)
                                      ELSE Query("savepoint", FALSE, ~SavepointKeepsClean)
 
@@ -117,8 +120,9 @@ Init == /\ stack = <<>> /\ exc = "none" /\ result = "none"
 \* --- a query: QueryIntent#execute! and #execute_intent ---------------------
 QStart ==
   /\ At("query", "start")
-  /\ IF Top.mt THEN Call([Top EXCEPT !.pc = "ready"], [Blank EXCEPT !.m = "mat", !.tm = cur])
-               ELSE SetTop([Top EXCEPT !.pc = "ready"])
+  /\ IF Top.mt \/ Top.kind = "savepoint"
+       THEN Call([Top EXCEPT !.pc = "ready"], [Blank EXCEPT !.m = "mat", !.tm = cur])
+       ELSE SetTop([Top EXCEPT !.pc = "ready"])
   /\ UNCHANGED <<exc, result, ad, tms, cur, srvTx, appTx, env, hist>>
 
 \* ensure_connection_ready: connect! if !connected? && reconnect_can_restore_state?
@@ -392,7 +396,9 @@ AppBegin ==
 \* commit dirties the parent: when the child was dirty, and when it sends
 \* RELEASE SAVEPOINT, which is a query on the parent once the child is popped.
 \* ROLLBACK TO SAVEPOINT leaves the savepoint on the server, where the next
-\* one of that name shadows it: counted as gone.
+\* one of that name shadows it: counted as gone. Neither clears
+\* @has_unmaterialized_transactions (unmat) when the transaction it pops was
+\* never materialized.
 AppClose ==
   /\ Idle /\ Txs(cur) # <<>> /\ appTx = Len(Txs(cur))
   /\ \E commit \in BOOLEAN :

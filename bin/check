@@ -74,16 +74,16 @@ check active_record/adapter Adapter main                  pass
 check active_record/adapter Adapter returns               pass
 check active_record/adapter Adapter retries_two           pass
 check active_record/adapter Adapter deadline              pass
-# with one change that is not in rails/rails, and without it
-check active_record/adapter Adapter proposed              pass
-check active_record/adapter Adapter proposed_returns      pass
-check active_record/adapter Adapter savepoint_dirties     violation TxKept
+check active_record/adapter Adapter three_levels          pass
+# what is still open in it
+check active_record/adapter Adapter restore_twice         violation NoInternalError
 # fixed bugs, replayed
 check active_record/adapter Adapter before_59567          violation BoundedDepth
 check active_record/adapter Adapter before_60298          violation Materializes
 check active_record/adapter Adapter before_60301          violation TxKept
 check active_record/adapter Adapter before_60312          violation NoInternalError
 check active_record/adapter Adapter before_60315          violation DeadlineRespected
+check active_record/adapter Adapter before_60319          violation TxKept
 
 # the code as it is, with rails/rails#59730
 check active_support/parallelization Parallelization main                     pass
