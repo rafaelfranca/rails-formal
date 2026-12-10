@@ -31,7 +31,22 @@
                        then sends SAVEPOINT with materialize_transactions:
                        false, so a SAVEPOINT does not dirty the transaction
 
-   The others choose the environment. Retries is connection_retries.
+   These four are designs for the open finding, a restore that sends a
+   savepoint's SAVEPOINT twice. None is in rails/rails: FALSE, or "none", is
+   the code as it is.
+   ClearsUnmat         commit_transaction and rollback_transaction work out
+                       @has_unmaterialized_transactions again after the pop
+   RestoreGuard        restore_transactions sets @materializing_transactions
+                       around its loop, so the create_savepoint of a restore
+                       does not materialize: "kept" puts back the value it
+                       found, "cleared" sets it to false afterwards
+   SkipsRestoring      materialize_transactions skips a transaction that is
+                       @restoring
+   BareSavepoint       begin_savepoint_transaction sends SAVEPOINT and does
+                       not call materialize_transactions
+
+   The others choose the environment. With Eager the application also begins
+   transactions with _lazy: false. Retries is connection_retries.
    MaxFaults is how many round trips of one call the server may drop, MaxTx
    how deep the application nests transactions. With Timed a failed round
    trip and a backoff may take one tick, and Deadline is retry_deadline in
@@ -41,7 +56,8 @@ EXTENDS Naturals, Sequences
 
 CONSTANTS Retries, MaxFaults, MaxTx, Fix59567, RestoreResumes, KeepTxOnRetry,
           RestartSkipsRestore, RecheckDeadline, SavepointKeepsClean,
-          Timed, Deadline, MaxClock, DepthBound, ConnectBound, DeadlineBound
+          ClearsUnmat, RestoreGuard, SkipsRestoring, BareSavepoint,
+          Eager, Timed, Deadline, MaxClock, DepthBound, ConnectBound, DeadlineBound
 
 VARIABLES stack,    \* the call stack, the running method last
           exc,      \* the exception being raised: "none", "conn", "internal"
@@ -65,7 +81,8 @@ vars == <<stack, exc, result, ad, tms, cur, srvTx, appTx, env, hist>>
 EmptyTm == [txs |-> <<>>, unmat |-> FALSE, busy |-> FALSE]
 Blank == [m |-> "", pc |-> "start", kind |-> "", ar |-> FALSE, mt |-> FALSE,
           hasB |-> FALSE, left |-> 0, dl |-> 0, rcn |-> FALSE, r |-> FALSE,
-          tm |-> 0, i |-> 0, restore |-> FALSE, old |-> 0, saved |-> FALSE]
+          tm |-> 0, i |-> 0, restore |-> FALSE, old |-> 0, saved |-> FALSE,
+          wasBusy |-> FALSE, j |-> FALSE]
 \* kind: "app", "config", "begin" or "savepoint"; ar and mt are allow_retry
 \* and materialize_transactions
 Query(kind, ar, mt) == [Blank EXCEPT !.m = "query", !.kind = kind, !.ar = ar, !.mt = mt]
@@ -78,7 +95,8 @@ Reconnect(restore) == [Blank EXCEPT !.m = "reconnect", !.restore = restore]
 \* (QStart). Without that, a direct create_savepoint or an eager savepoint on
 \* a lazy parent would send SAVEPOINT with no BEGIN before it, which
 \* PostgreSQL rejects. The model has neither: each SAVEPOINT it sends follows
-\* its parent's BEGIN, so it cannot tell the two apart.
+\* its parent's BEGIN, so it cannot tell the two apart. With Eager it has the
+\* eager savepoint, and QSend has the server reject a SAVEPOINT with no BEGIN.
 BeginQuery(kind) == IF kind = "real" THEN Query("begin", TRUE, FALSE)
                                      ELSE Query("savepoint", FALSE, ~SavepointKeepsClean)
 
@@ -120,7 +138,7 @@ Init == /\ stack = <<>> /\ exc = "none" /\ result = "none"
 \* --- a query: QueryIntent#execute! and #execute_intent ---------------------
 QStart ==
   /\ At("query", "start")
-  /\ IF Top.mt \/ Top.kind = "savepoint"
+  /\ IF Top.mt \/ (Top.kind = "savepoint" /\ ~BareSavepoint)
        THEN Call([Top EXCEPT !.pc = "ready"], [Blank EXCEPT !.m = "mat", !.tm = cur])
        ELSE SetTop([Top EXCEPT !.pc = "ready"])
   /\ UNCHANGED <<exc, result, ad, tms, cur, srvTx, appTx, env, hist>>
@@ -172,7 +190,10 @@ QSend ==
             /\ clock' = c
             /\ resentAfter' = IF Top.hasB THEN Max(resentAfter, clock - (Top.dl - Deadline))
                                          ELSE resentAfter
-            /\ \/ /\ ad.raw = "live" /\ c = clock
+            /\ \/ /\ ad.raw = "live" /\ c = clock /\ f.kind = "savepoint" /\ srvTx = 0
+                  /\ Finish("internal")       \* a SAVEPOINT outside any transaction
+                  /\ UNCHANGED <<ad, tms, srvTx, faults, sent>>
+               \/ /\ ad.raw = "live" /\ c = clock /\ ~(f.kind = "savepoint" /\ srvTx = 0)
                   /\ ad' = [ad EXCEPT !.verified = TRUE, !.recent = TRUE]
                   /\ srvTx' = IF f.kind \in {"begin", "savepoint"} /\ srvTx <= MaxTx
                                 THEN srvTx + 1 ELSE srvTx
@@ -203,7 +224,8 @@ MLoop ==
      IN IF i > Len(Txs(m))
           THEN /\ tms' = [tms EXCEPT ![m].busy = FALSE, ![m].unmat = FALSE]
                /\ Finish("none")
-          ELSE /\ IF Mat(m, i) THEN SetTop([Top EXCEPT !.i = i + 1])
+          ELSE /\ IF Mat(m, i) \/ (SkipsRestoring /\ Txs(m)[i].pending)
+                    THEN SetTop([Top EXCEPT !.i = i + 1])
                   ELSE Call([Top EXCEPT !.pc = "done"], BeginQuery(Txs(m)[Owner(m, i)].kind))
                /\ UNCHANGED <<exc, result, tms>>
   /\ UNCHANGED <<ad, cur, srvTx, appTx, env, hist>>
@@ -297,13 +319,25 @@ RConfigure ==
 
 \* the end of reset_transaction: @transaction_manager = old_state, and
 \* restore_transactions, which does nothing unless restorable?
+\* With RestoreGuard its loop runs with @materializing_transactions (busy)
+\* set. A materialize_transactions further up the stack may have set it
+\* already, when the BEGIN it sent is what reconnects.
 RRestore ==
   /\ At("reconnect", "restore")
   /\ IF Top.old # 0
        THEN /\ cur' = Top.old
-            /\ SetTop([Top EXCEPT !.pc = IF Restorable(Top.old) THEN "rloop" ELSE "finish", !.i = 1])
-       ELSE SetTop([Top EXCEPT !.pc = "finish"]) /\ UNCHANGED cur
-  /\ UNCHANGED <<exc, result, ad, tms, srvTx, appTx, env, hist>>
+            /\ IF Restorable(Top.old)
+                 THEN /\ SetTop([Top EXCEPT !.pc = "rloop", !.i = 1, !.wasBusy = tms[Top.old].busy])
+                      /\ tms' = IF RestoreGuard = "none" THEN tms
+                                 ELSE [tms EXCEPT ![Top.old].busy = TRUE]
+                 ELSE SetTop([Top EXCEPT !.pc = "finish"]) /\ UNCHANGED tms
+       ELSE SetTop([Top EXCEPT !.pc = "finish"]) /\ UNCHANGED <<cur, tms>>
+  /\ UNCHANGED <<exc, result, ad, srvTx, appTx, env, hist>>
+
+\* the ensure of that loop, when the frame f is in it
+Unguarded(f) ==
+  IF RestoreGuard = "none" \/ f.pc \notin {"rloop", "rdone"} THEN tms
+  ELSE [tms EXCEPT ![f.old].busy = RestoreGuard = "kept" /\ f.wasBusy]
 
 \* Transaction#restore! for each: if materialized?, then incomplete!,
 \* @materialized = false and @restoring = true; if @restoring, materialize!
@@ -312,7 +346,8 @@ RLoop ==
   /\ At("reconnect", "rloop")
   /\ LET m == Top.old  i == Top.i  t == Txs(m)[i]
          skip == SetTop([Top EXCEPT !.i = i + 1]) /\ UNCHANGED <<exc, tms>>
-     IN IF i > Len(Txs(m)) THEN SetTop([Top EXCEPT !.pc = "finish"]) /\ UNCHANGED <<exc, tms>>
+     IN IF i > Len(Txs(m))
+          THEN SetTop([Top EXCEPT !.pc = "finish"]) /\ tms' = Unguarded(Top) /\ UNCHANGED exc
         ELSE IF t.kind = "restart"
           \* #60312 makes its restore! a no-op. Before, materialized? was its
           \* parent's, its own instrumenter never started, and incomplete! raised
@@ -349,11 +384,12 @@ RRescue ==
             /\ SetTop([Top EXCEPT !.pc = "connect", !.left = @ - 1])
             /\ exc' = "none"
             /\ cur' = IF KeepTxOnRetry /\ Top.old # 0 THEN Top.old ELSE cur
-            /\ UNCHANGED <<result, ad, tms, srvTx>>
+            /\ tms' = Unguarded(Top)
+            /\ UNCHANGED <<result, ad, srvTx>>
        ELSE /\ ad' = [ad EXCEPT !.raw = "nil", !.verified = FALSE, !.needs = FALSE,
                                 !.recent = FALSE, !.configuring = Top.saved]
             /\ srvTx' = 0
-            /\ tms' = Append(tms, EmptyTm)
+            /\ tms' = Append(Unguarded(Top), EmptyTm)
             /\ cur' = Len(tms) + 1
             /\ Finish(exc)
             /\ UNCHANGED clock
@@ -361,7 +397,7 @@ RRescue ==
 
 \* a query or verify! does not rescue what a method it called raised
 Unwind ==
-  /\ Raised({"query", "verify"})
+  /\ Raised({"query", "verify", "eager"})
   /\ Finish(exc)
   /\ UNCHANGED <<ad, tms, cur, srvTx, appTx, env, hist>>
 
@@ -392,13 +428,42 @@ AppBegin ==
   /\ appTx' = appTx + 1
   /\ UNCHANGED <<stack, exc, result, ad, cur, srvTx, env, hist>>
 
+\* begin_transaction(_lazy: false): materialize! at once, and push when it
+\* did not raise. Left out: an eager transaction that restarts a parent which
+\* is not materialized. Its materialize! is the parent's. For a real
+\* transaction that sends BEGIN. For a savepoint, create_savepoint
+\* materializes that same savepoint first, and it raises as in the open
+\* finding, unless BareSavepoint. Nothing in rails/rails begins one.
+AppBeginEager ==
+  /\ Eager /\ Idle /\ Len(Txs(cur)) < MaxTx /\ appTx = Len(Txs(cur))
+  /\ \E j \in BOOLEAN :
+       LET ts == Txs(cur)  n == Len(ts)
+           kind == IF n = 0 THEN "real"
+                   ELSE IF ts[n].joinable /\ ~ts[n].dirty THEN "restart" ELSE "savepoint"
+       IN /\ kind = "restart" => Mat(cur, n)
+          /\ StartCall([Blank EXCEPT !.m = "eager", !.kind = kind, !.j = j])
+
+EStart ==
+  /\ At("eager", "start")
+  /\ IF Top.kind = "restart" THEN SetTop([Top EXCEPT !.pc = "push"])
+                              ELSE Call([Top EXCEPT !.pc = "push"], BeginQuery(Top.kind))
+  /\ UNCHANGED <<exc, result, ad, tms, cur, srvTx, appTx, env, hist>>
+
+EPush ==
+  /\ At("eager", "push")
+  /\ tms' = [tms EXCEPT ![cur].txs = Append(@, [kind |-> Top.kind, mat |-> Top.kind # "restart",
+                                                 dirty |-> FALSE, pending |-> FALSE, joinable |-> Top.j])]
+  /\ appTx' = appTx + 1
+  /\ Finish("none")
+  /\ UNCHANGED <<ad, cur, srvTx, env, hist>>
+
 \* commit_transaction or rollback_transaction, without their queries. Only a
 \* commit dirties the parent: when the child was dirty, and when it sends
 \* RELEASE SAVEPOINT, which is a query on the parent once the child is popped.
 \* ROLLBACK TO SAVEPOINT leaves the savepoint on the server, where the next
 \* one of that name shadows it: counted as gone. Neither clears
 \* @has_unmaterialized_transactions (unmat) when the transaction it pops was
-\* never materialized.
+\* never materialized, unless ClearsUnmat.
 AppClose ==
   /\ Idle /\ Txs(cur) # <<>> /\ appTx = Len(Txs(cur))
   /\ \E commit \in BOOLEAN :
@@ -406,7 +471,9 @@ AppClose ==
            rest == SubSeq(ts, 1, n - 1)
            dirties == commit /\ n > 1 /\ (t.dirty \/ (t.kind = "savepoint" /\ t.mat))
        IN /\ tms' = [tms EXCEPT ![cur].txs = IF dirties THEN [rest EXCEPT ![n - 1].dirty = TRUE]
-                                                           ELSE rest]
+                                                           ELSE rest,
+                                ![cur].unmat = IF ClearsUnmat THEN \E i \in 1..(n - 1) : ~Mat(cur, i)
+                                                              ELSE @]
           /\ srvTx' = IF t.kind # "restart" /\ t.mat /\ srvTx > 0 THEN srvTx - 1 ELSE srvTx
   /\ appTx' = appTx - 1
   /\ UNCHANGED <<stack, exc, result, ad, cur, env, hist>>
@@ -428,8 +495,8 @@ Rest ==
 
 Run == QStart \/ QReady \/ QReady2 \/ QSend \/ MStart \/ MLoop \/ MDone \/ MRescue
        \/ VStart \/ VEnd \/ RStart \/ RConnect \/ RConfigure \/ RRestore \/ RLoop
-       \/ RDone \/ RFinish \/ RRescue \/ Unwind
-Next == Run \/ AppQuery \/ AppVerify \/ AppBegin \/ AppClose \/ Rest
+       \/ RDone \/ RFinish \/ RRescue \/ Unwind \/ EStart \/ EPush
+Next == Run \/ AppQuery \/ AppVerify \/ AppBegin \/ AppBeginEager \/ AppClose \/ Rest
 
 Spec == Init /\ [][Next]_vars
 FairSpec == Spec /\ WF_vars(Run)

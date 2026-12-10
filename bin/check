@@ -78,8 +78,16 @@ check active_record/adapter Adapter returns               pass
 check active_record/adapter Adapter retries_two           pass
 check active_record/adapter Adapter deadline              pass
 check active_record/adapter Adapter three_levels          pass
+check active_record/adapter Adapter eager                 pass
 # what is still open in it
 check active_record/adapter Adapter restore_twice         violation NoInternalError
+# designs for it that are not in rails/rails
+check active_record/adapter Adapter restore_guard         pass
+check active_record/adapter Adapter restore_guard_returns pass
+check active_record/adapter Adapter restore_guard_cleared violation NoInternalError
+check active_record/adapter Adapter clears_unmat          violation NoInternalError
+check active_record/adapter Adapter skips_restoring       violation TxAgreement
+check active_record/adapter Adapter bare_savepoint        violation NoInternalError
 # fixed bugs, replayed
 check active_record/adapter Adapter before_59567          violation BoundedDepth
 check active_record/adapter Adapter before_60298          violation Materializes
