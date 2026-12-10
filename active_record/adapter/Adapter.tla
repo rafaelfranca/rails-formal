@@ -1,7 +1,7 @@
 ------------------------------ MODULE Adapter ------------------------------
 (* Queries, verify! and reconnect! of
    ActiveRecord::ConnectionAdapters::AbstractAdapter with its
-   TransactionManager, as of rails/rails ce27b41d463f. One thread, so there
+   TransactionManager, as of rails/rails a7dacf7e03ac. One thread, so there
    are no interleavings: what is explored is which round trip to the server
    fails. One step of the model is one round trip (a query, a ping, a
    connect) with the Ruby around it. README.md maps actions to methods.
@@ -12,7 +12,7 @@
    ensure_connection_ready, the retry budget and, when it fails, verify! and
    reconnect!. What nests in what follows from that.
 
-   These four are TRUE for the code as it is, and FALSE replays the code
+   These five are TRUE for the code as it is, and FALSE replays the code
    before the fix:
    Fix59567            #59567: reconnect_can_restore_state? is false while
                        attempt_configure_connection runs
@@ -24,6 +24,9 @@
                        reconnect! sets them aside again
    RestartSkipsRestore #60312: restore! does nothing for a
                        RestartParentTransaction; its parent restores it
+   RecheckDeadline     #60315: a query whose retry_deadline has passed by the
+                       end of the reconnect of its retry is not sent again,
+                       and raises its error
 
    This one is FALSE for the code as it is. It is a change the model checks
    as a design, and is not in rails/rails:
@@ -40,7 +43,7 @@
 EXTENDS Naturals, Sequences
 
 CONSTANTS Retries, MaxFaults, MaxTx, Fix59567, RestoreResumes, KeepTxOnRetry,
-          RestartSkipsRestore, SavepointKeepsClean,
+          RestartSkipsRestore, RecheckDeadline, SavepointKeepsClean,
           Timed, Deadline, MaxClock, DepthBound, ConnectBound, DeadlineBound
 
 VARIABLES stack,    \* the call stack, the running method last
@@ -133,7 +136,14 @@ QReady2 ==
   /\ UNCHANGED <<exc, result, ad, tms, cur, srvTx, appTx, env, hist>>
 
 \* intent.retry_budget ||= build_retry_budget, perform_query, and what
-\* deliver_result, deliver_failure and pump_retries do with the outcome
+\* deliver_result, deliver_failure and pump_retries do with the outcome.
+\* A retry here always follows a connection error and a reconnect. #60315:
+\* when the retry finds the budget expired after ensure_connection_ready,
+\* abandon_retry raises the error that led to it, dirtying the transaction,
+\* and the query is not sent. This frame is the QueryIntent path.
+\* with_raw_connection does not materialize again before a retry, but checks
+\* the deadline at the same point, after the reconnect with nothing between
+\* it and the send, so for DeadlineRespected the two paths are the same.
 QSend ==
   /\ At("query", "send")
   /\ LET f == IF Top.hasB THEN Top
@@ -150,23 +160,27 @@ QSend ==
                      /\ UNCHANGED <<exc, result, tms>>
                 ELSE /\ tms' = IF f.mt THEN Dirtied ELSE tms
                      /\ Finish(e)
-     IN \E c \in Ticks :
-          /\ clock' = c
-          /\ resentAfter' = IF Top.hasB THEN Max(resentAfter, clock - (Top.dl - Deadline))
-                                       ELSE resentAfter
-          /\ \/ /\ ad.raw = "live" /\ c = clock
-                /\ ad' = [ad EXCEPT !.verified = TRUE, !.recent = TRUE]
-                /\ srvTx' = IF f.kind \in {"begin", "savepoint"} /\ srvTx <= MaxTx
-                              THEN srvTx + 1 ELSE srvTx
-                /\ sent' = sent + app
-                /\ tms' = IF f.mt THEN Dirtied ELSE tms
-                /\ Finish("none")
-                /\ UNCHANGED faults
-             \/ /\ ad.raw = "live" /\ faults < MaxFaults    \* dropped: it may have run
-                /\ faults' = faults + 1 /\ sent' = sent + app
-                /\ Fail("conn", c)
-             \/ /\ ad.raw = "lost" /\ Fail("conn", c) /\ UNCHANGED <<faults, sent>>
-             \/ /\ ad.raw = "nil" /\ Fail("internal", c) /\ UNCHANGED <<faults, sent>>
+     IN IF RecheckDeadline /\ Top.hasB /\ Expired(Top.dl, clock)
+          THEN /\ tms' = IF f.mt THEN Dirtied ELSE tms
+               /\ Finish("conn")
+               /\ UNCHANGED <<ad, srvTx, env, sent, resentAfter>>
+          ELSE \E c \in Ticks :
+            /\ clock' = c
+            /\ resentAfter' = IF Top.hasB THEN Max(resentAfter, clock - (Top.dl - Deadline))
+                                         ELSE resentAfter
+            /\ \/ /\ ad.raw = "live" /\ c = clock
+                  /\ ad' = [ad EXCEPT !.verified = TRUE, !.recent = TRUE]
+                  /\ srvTx' = IF f.kind \in {"begin", "savepoint"} /\ srvTx <= MaxTx
+                                THEN srvTx + 1 ELSE srvTx
+                  /\ sent' = sent + app
+                  /\ tms' = IF f.mt THEN Dirtied ELSE tms
+                  /\ Finish("none")
+                  /\ UNCHANGED faults
+               \/ /\ ad.raw = "live" /\ faults < MaxFaults    \* dropped: it may have run
+                  /\ faults' = faults + 1 /\ sent' = sent + app
+                  /\ Fail("conn", c)
+               \/ /\ ad.raw = "lost" /\ Fail("conn", c) /\ UNCHANGED <<faults, sent>>
+               \/ /\ ad.raw = "nil" /\ Fail("internal", c) /\ UNCHANGED <<faults, sent>>
   /\ UNCHANGED <<cur, appTx, connects, allowed>>
 
 \* --- TransactionManager#materialize_transactions ----------------------------
