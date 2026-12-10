@@ -1,19 +1,19 @@
 # frozen_string_literal: true
 
-# Reproduces on the real executor the traces TLC finds for DrainEnds
-# (dies_unstarted.cfg, dies_unstarted_stealing.cfg) and NoLateResult
-# (starts_late.cfg). Copy into activesupport/test/ of a rails/rails checkout
-# and run:
+# Replays on the real executor the traces TLC finds for DrainEnds
+# (before_60331.cfg, before_60331_stealing.cfg) and NoLateResult
+# (before_60331_late.cfg). Copy into activesupport/test/ of a rails/rails
+# checkout and run:
 #
 #   cd activesupport && bin/test test/unregistered_worker_test.rb
 #
-# The server knows a worker only once the worker has called start_worker, the
-# first thing it does after the fork. The assertions describe what happens on
-# da433622f540, with rails/rails#60320 and #60323: a worker that dies before it
-# calls start_worker leaves Parallelization#shutdown waiting forever, and a
-# worker that calls it after the server failed the tests in flight runs a test
-# that gets no result when the worker dies in it. The run still fails then, by
-# the exit status of that worker.
+# Before rails/rails#60331 the server knew a worker only once the worker had
+# called start_worker, the first thing it does after the fork. A worker that
+# died before that call left Parallelization#shutdown waiting forever, and a
+# worker that called it after the server had failed the tests in flight ran a
+# test that got no result when the worker died in it. With #60331 the parent
+# registers each worker when it forks it. The assertions describe that: they
+# pass on 922c7b9d65e5 and fail on 170f00632f82, its first parent.
 #
 # The hook on Worker#set_process_title stands for what happens before
 # start_worker: a kill or an out-of-memory kill there, or a slow start.
@@ -34,7 +34,7 @@ class UnregisteredWorkerTest < ActiveSupport::TestCase
   end
   ActiveSupport::Testing::Parallelization::Worker.prepend(OnStart)
 
-  # Touches a file once Server#shutdown has failed the tests in flight.
+  # Touches a file once Server#shutdown has returned.
   module AfterShutdown
     singleton_class.attr_accessor :path
 
@@ -82,34 +82,43 @@ class UnregisteredWorkerTest < ActiveSupport::TestCase
     OnStart.hook = AfterShutdown.path = nil
   end
 
-  test "shutdown waits forever for the tests of a worker that died before start_worker" do
+  test "shutdown ends when a worker died before start_worker, and its exit fails the run" do
     OnStart.hook = ->(number) { Process.kill("KILL", Process.pid) if number == 0 }
 
     # round robin: the first worker gets the first test, the second the other
-    shutdown(workers: 2, tests: ["test_passes", "test_passes"]) do |parallelization|
-      assert_raises(Timeout::Error) do
-        Timeout.timeout(3) { parallelization.shutdown }
-      end
+    reporter = shutdown(workers: 2, tests: ["test_passes", "test_passes"]) do |parallelization|
+      Timeout.timeout(5, Minitest::Assertion, "shutdown did not end") { parallelization.shutdown }
     end
+
+    # the test left in the queue of the dead worker has no result, as
+    # rails/rails#60320 chose
+    teardowns, tests = reporter.results.partition { |result| result.name == "parallelize_teardown" }
+    assert_equal ["test_passes"], tests.map(&:name)
+    assert_equal ["Parallelization worker 0"], teardowns.map(&:klass)
+    assert_includes teardowns.first.failures.first.message, "SIGKILL"
   end
 
-  test "with work stealing, shutdown waits forever once every worker died before start_worker" do
+  test "with work stealing, shutdown ends once every worker died before start_worker" do
     OnStart.hook = ->(number) { Process.kill("KILL", Process.pid) }
 
     shutdown(workers: 2, work_stealing: true, tests: ["test_passes", "test_passes"]) do |parallelization|
-      assert_raises(Timeout::Error) do
-        Timeout.timeout(3) { parallelization.shutdown }
+      # no result was recorded, so there is no reporter: the exit statuses
+      # fail the run by raising
+      error = Timeout.timeout(5, Minitest::Assertion, "shutdown did not end") do
+        assert_raises(RuntimeError) { parallelization.shutdown }
       end
+      assert_includes error.message, "worker 0: RuntimeError: worker exited unexpectedly"
+      assert_includes error.message, "worker 1: RuntimeError: worker exited unexpectedly"
     end
   end
 
-  test "a worker that starts after the tests in flight were failed runs a test nobody fails" do
-    # the second worker calls start_worker once the server has failed the
-    # tests in flight, or after 3 seconds if it never does
+  test "the test of a worker that starts late and dies in it is failed as not reported" do
+    # the second worker calls start_worker once Server#shutdown has returned,
+    # which it did before rails/rails#60331, or after 1 second
     AfterShutdown.path = path = File.join(Dir.mktmpdir, "shutdown")
     OnStart.hook = ->(number) do
       if number == 1
-        deadline = Time.now + 3
+        deadline = Time.now + 1
         sleep 0.05 until File.exist?(path) || Time.now > deadline
       end
     end
@@ -120,8 +129,8 @@ class UnregisteredWorkerTest < ActiveSupport::TestCase
 
     # with rails/rails#60323 the exit status of each worker fails the run
     teardowns, tests = reporter.results.partition { |result| result.name == "parallelize_teardown" }
-    assert_equal ["test_dies"], tests.map(&:name), "test_dies_late died and has no result"
-    assert_includes tests.first.failures.first.message, "result not reported"
+    assert_equal ["test_dies", "test_dies_late"], tests.map(&:name).sort
+    tests.each { |test| assert_includes test.failures.first.message, "result not reported" }
     assert_equal 2, teardowns.size
   end
 

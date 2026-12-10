@@ -113,26 +113,35 @@ check active_record/adapter Adapter before_60315          violation DeadlineResp
 check active_record/adapter Adapter before_60319          violation TxKept
 
 # the code as it is
-check active_support/parallelization Parallelization main                     pass
-check active_support/parallelization Parallelization stealing                 pass
-check active_support/parallelization Parallelization teardown_raises          pass
-check active_support/parallelization Parallelization teardown_raises_stealing pass
-check active_support/parallelization Parallelization crash                    pass
-check active_support/parallelization Parallelization crash_stealing           pass
+check active_support/parallelization Parallelization main                            pass
+check active_support/parallelization Parallelization stealing                        pass
+check active_support/parallelization Parallelization teardown_raises                 pass
+check active_support/parallelization Parallelization teardown_raises_stealing        pass
+check active_support/parallelization Parallelization crash                           pass
+check active_support/parallelization Parallelization crash_stealing                  pass
+check active_support/parallelization Parallelization interrupt                       pass
+check active_support/parallelization Parallelization interrupt_stealing              pass
+check active_support/parallelization Parallelization after_fork_raises_rest          pass
+check active_support/parallelization Parallelization after_fork_raises_rest_stealing pass
 # what is still open in it
-check active_support/parallelization Parallelization dies_unstarted           violation temporal
-check active_support/parallelization Parallelization dies_unstarted_stealing  violation temporal
-check active_support/parallelization Parallelization starts_late              violation NoLateResult
-check active_support/parallelization Parallelization crash_unreported         violation AllReported
-# with a change that is not in rails/rails, and variants of the code
-check active_support/parallelization Parallelization proposed                 pass
-check active_support/parallelization Parallelization proposed_stealing        pass
-check active_support/parallelization Parallelization exit_status_at_join      violation Accounted
-check active_support/parallelization Parallelization records_early            violation Accounted
+check active_support/parallelization Parallelization after_fork_raises               violation temporal
+check active_support/parallelization Parallelization after_fork_raises_stealing      violation temporal
+check active_support/parallelization Parallelization crash_unreported                violation AllReported
+# what the code allows by design, and variants of it
+check active_support/parallelization Parallelization registers_after_stop            violation NeverActiveAfterStop
+check active_support/parallelization Parallelization two_maps                        violation temporal
+check active_support/parallelization Parallelization two_maps_stealing               violation temporal
+check active_support/parallelization Parallelization two_maps_crash                  violation temporal
+check active_support/parallelization Parallelization two_maps_crash_stealing         violation temporal
+check active_support/parallelization Parallelization exit_status_at_join             violation Accounted
+check active_support/parallelization Parallelization records_early                   violation Accounted
 # fixed bugs, replayed
-check active_support/parallelization Parallelization before_57052             violation temporal
-check active_support/parallelization Parallelization before_59730             violation Accounted
-check active_support/parallelization Parallelization before_60320             violation temporal
-check active_support/parallelization Parallelization before_60320_stealing    violation temporal
-check active_support/parallelization Parallelization before_60323             violation Accounted
+check active_support/parallelization Parallelization before_57052                    violation temporal
+check active_support/parallelization Parallelization before_59730                    violation Accounted
+check active_support/parallelization Parallelization before_60320                    violation temporal
+check active_support/parallelization Parallelization before_60320_stealing           violation temporal
+check active_support/parallelization Parallelization before_60323                    violation Accounted
+check active_support/parallelization Parallelization before_60331                    violation temporal
+check active_support/parallelization Parallelization before_60331_stealing           violation temporal
+check active_support/parallelization Parallelization before_60331_late               violation NoLateResult
 exit $status
