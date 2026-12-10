@@ -244,7 +244,7 @@ Not modelled yet: what the forced variants do to the threads they take connectio
 
 ### `active_record/adapter`
 
-Queries, `verify!` and `reconnect!` of `ActiveRecord::ConnectionAdapters::AbstractAdapter`, with the `TransactionManager`, as of rails/rails `2a50fce994f`. "Current main" below means that commit. It has the fixes for five findings of this model, [#60298](https://github.com/rails/rails/pull/60298), [#60301](https://github.com/rails/rails/pull/60301), [#60312](https://github.com/rails/rails/pull/60312), [#60315](https://github.com/rails/rails/pull/60315) and [#60319](https://github.com/rails/rails/pull/60319). One more is open. Those fixes and the one of [#59567](https://github.com/rails/rails/pull/59567) are constants of the model: `TRUE` is the code as it is, and `FALSE` in a `before_*` configuration replays the bug. This one has no concurrency: one thread runs one call at a time, and what TLC explores is which round trip to the server fails. One step of the model is one round trip (a query, a ping, a connect) with the Ruby around it.
+Queries, `verify!` and `reconnect!` of `ActiveRecord::ConnectionAdapters::AbstractAdapter`, with the `TransactionManager`, as of rails/rails `2a50fce994f`. "Current main" below means that commit. It has the fixes for five findings of this model, [#60298](https://github.com/rails/rails/pull/60298), [#60301](https://github.com/rails/rails/pull/60301), [#60312](https://github.com/rails/rails/pull/60312), [#60315](https://github.com/rails/rails/pull/60315) and [#60319](https://github.com/rails/rails/pull/60319). One more is open. Those fixes and the one of [#59567](https://github.com/rails/rails/pull/59567) are constants of the model: `TRUE` is the code as it is, and `FALSE` in a `before_*` configuration replays the bug. Four more constants are designs for the open finding, off for the code as it is. This one has no concurrency: one thread runs one call at a time, and what TLC explores is which round trip to the server fails. One step of the model is one round trip (a query, a ping, a connect) with the Ruby around it.
 
 The call stack is explicit, and nothing in the model says which method sends which query. The application's query, the one `configure_connection` sends and the `BEGIN` of a transaction are the same frame and go the same way: `ensure_connection_ready`, the retry budget and, when the query fails, `verify!` and `reconnect!`. That a query of `configure_connection` reconnects inside the `reconnect!` that is configuring ([#59567](https://github.com/rails/rails/pull/59567)), and that the `BEGIN` of a restore is a query that can be dropped too, follow from that.
 
@@ -258,6 +258,7 @@ The call stack is explicit, and nothing in the model says which method sends whi
 | `RConfigure` | `#configure_connection`: no query, or one |
 | `RRestore`, `RLoop`, `RDone` | the end of `#reset_transaction`, `TransactionManager#restore_transactions` and `Transaction#restore!` |
 | `RFinish`, `RRescue` | the end of `#reconnect!`, and its `rescue`: `backoff` and `retry`, or `disconnect!` and raise |
+| `AppBeginEager`, `EStart`, `EPush` | `begin_transaction(_lazy: false)`, as the fixtures call it: `materialize!` at once. Only in the configurations that say so |
 | `AppQuery`, `AppVerify`, `AppBegin`, `AppClose` | what the application calls: a query with or without `allow_retry`, `verify!`, `begin_transaction` (a real transaction, one that restarts its parent, or a savepoint), and `commit_transaction` or `rollback_transaction` at the end of a block, of which only the commit dirties the parent, with what the block did or with its `RELEASE SAVEPOINT` |
 | `Rest` | between two calls: time passes, a checkout clears `@verified`, the server may close the connection, and an exception ends the application's transaction blocks |
 | `ad` | `@raw_connection` (nil, live, or an object whose server is gone), `@verified`, `@needs_reconnect`, `@last_activity` within `verify_timeout`, `@configuring_connection` |
@@ -285,7 +286,14 @@ The server may drop up to six round trips of one call, `connection_retries` is 1
 | `retries_two` | `connection_retries: 2`, up to nine dropped round trips | holds, 69,888 states |
 | `deadline` | `retry_deadline` of one tick, where a failed round trip and a backoff may each take one, and up to twelve dropped round trips: the invariants of `main`, and `DeadlineRespected`, no query is sent again later than the deadline after it was first sent | holds, 267,479 states |
 | `three_levels` | current main with three nested transactions, the invariants of `main` but `NoInternalError` | holds, 98,575 states |
-| `restore_twice` | the same, `NoInternalError` only | violated in 73 states, see below |
+| `eager` | `three_levels` where the application also begins transactions with `_lazy: false`, and the server rejects a `SAVEPOINT` outside any transaction | holds, 116,217 states |
+| `restore_twice` | `three_levels`, `NoInternalError` only | violated in 73 states, see below |
+| `restore_guard` | a design: `eager` with `restore_transactions` under the guard of `materialize_transactions`, every invariant with `NoInternalError` | holds, 115,733 states |
+| `restore_guard_returns` | the same under `FairSpec`, `Returns` only | holds |
+| `restore_guard_cleared` | a design: the same guard, set to false afterwards | `NoInternalError` violated in 38 states |
+| `clears_unmat` | a design: the flag worked out again when a transaction is popped | `NoInternalError` violated in 79 states |
+| `skips_restoring` | a design: `materialize_transactions` skips a transaction being restored | `TxAgreement` violated in 83 states |
+| `bare_savepoint` | a design: `begin_savepoint_transaction` does not materialize, with `_lazy: false` | `NoInternalError` violated in 17 states |
 | `before_59567` | the code before [#59567](https://github.com/rails/rails/pull/59567), `BoundedDepth` only | violated in 19 states, see below |
 | `before_60298` | the code before [#60298](https://github.com/rails/rails/pull/60298), `Materializes` only | violated in 47 states, see below |
 | `before_60301` | the code before [#60301](https://github.com/rails/rails/pull/60301), `TxKept` only | violated in 18 states, see below |
@@ -304,7 +312,34 @@ The server may drop up to six round trips of one call, `connection_retries` is 1
 3. `materialize_transactions` finds the flag and materializes every transaction that is not materialized, which is the savepoint being restored: its `SAVEPOINT` is sent and its instrumenter started.
 4. Back in `restore!`, `create_savepoint` sends `SAVEPOINT` again, and `Transaction#materialize!` starts the instrumenter a second time: `InstrumentationAlreadyStartedError`. `attempt_configure_connection` disconnects, and `reconnect!` raises with no transaction open.
 
-The call raises where it would have reconnected and restored. It was there before #60319 too, since `query_command` called `materialize_transactions` by default. The model did not show it until #60319: `savepoint_dirties`, now `before_60319`, checked three nested transactions for `TxKept` only, and `proposed` checked a `create_savepoint` that did not call `materialize_transactions`. With three nested transactions every other invariant holds (`three_levels`). No fix has been checked yet.
+The call raises where it would have reconnected and restored. It was there before #60319 too, since `query_command` called `materialize_transactions` by default. The model did not show it until #60319: `savepoint_dirties`, now `before_60319`, checked three nested transactions for `TxKept` only, and `proposed` checked a `create_savepoint` that did not call `materialize_transactions`. With three nested transactions every other invariant holds (`three_levels`).
+
+The flag does not have to be stale. A nested transaction that is open and has not sent its `SAVEPOINT` yet sets it too, and a restore under it raises the same way. A `verify!` before the first query of the block gets there, as a checkout of a pinned connection calls it.
+
+#### F5: designs checked
+
+Five changes for the finding above, each a constant of the model that is off for the code as it is. None is in rails/rails. All are checked with three nested transactions and every invariant, `NoInternalError` included. `restore_guard` and `bare_savepoint` also let the application begin a transaction with `_lazy: false`, and there the server rejects a `SAVEPOINT` outside any transaction.
+
+| Design | Change | Result |
+|---|---|---|
+| `restore_guard` | `restore_transactions` sets `@materializing_transactions` around its loop and puts back the value it found, so the `create_savepoint` of a restore sends its `SAVEPOINT` and nothing else | holds, and every call ends (`restore_guard_returns`) |
+| `restore_guard_cleared` | the same, but sets the guard to false afterwards | fails |
+| `clears_unmat` | `commit_transaction` and `rollback_transaction` work out `@has_unmaterialized_transactions` again after the pop | fails |
+| `skips_restoring` | `materialize_transactions` skips a transaction that is `@restoring` | fails |
+| `bare_savepoint` | `begin_savepoint_transaction` sends `SAVEPOINT` without `materialize_transactions`, and `create_savepoint` keeps it for direct calls | fails |
+
+`restore_guard` holds because a restore needs no materializing: `restore!` runs over the stack from the outside in and sends the `BEGIN` or `SAVEPOINT` of each transaction that had one, and a transaction that had none stays for the next query. It also holds with `connection_retries: 2` and with `retry_deadline`, run once by hand with three nested transactions.
+
+- `restore_guard_cleared`: the first query of two nested transactions finds no connection. `materialize_transactions` sends `BEGIN`, which connects, and that `reconnect!` restores, though no transaction is materialized. The restore clears the guard that `materialize_transactions` had set, so the `create_savepoint` of the savepoint it materializes next materializes that savepoint itself: `SAVEPOINT` twice, and the same error.
+- `clears_unmat`: it closes the trace of `restore_twice`, and leaves the one where the flag is not stale, above.
+- `skips_restoring`: with a third transaction open and not materialized, the `create_savepoint` that restores the second one materializes the third, before the `SAVEPOINT` of the second is sent. `restore!` then finds the third materialized and restores it: its `SAVEPOINT` is sent twice, the first time out of order, and the server has one more savepoint than the adapter.
+- `bare_savepoint`: `begin_transaction(_lazy: false)` on a transaction that has no `BEGIN` yet sends `SAVEPOINT` outside any transaction. This is the design the model had passed before #60319. With `_lazy: false` in the model it fails.
+
+Callers the model does not have, read in rails/rails `2a50fce994f` for `restore_guard`. A direct `create_savepoint` is never inside a restore, so it materializes as before. `materialize_transactions` returns before taking the lock when the guard is set, as it does when it re-enters. The proxy adapter of the Ractor connection handler overrides `begin_savepoint_transaction` and does not call `create_savepoint`. The stale flag stays, and costs the next `materialize_transactions` one pass over the stack.
+
+The first four were written as patches and run on SQLite against `2a50fce994f`. With the guard, `restore_twice_test.rb` fails as it should, since it asserts the hazard, and the restore sends `SAVEPOINT active_record_1` once and keeps both transactions; the six replay tests pass; and `transactions_test.rb`, `adapter_test.rb` and eleven more test files of Active Record give the same counts as without it, with no failure. The other three patches fail in Ruby where the model says.
+
+One case raises with or without these, `bare_savepoint` apart: `begin_transaction(_lazy: false)` that restarts a savepoint which is not materialized. Its `materialize!` is the savepoint's, whose `create_savepoint` materializes that same savepoint first. Nothing in rails/rails begins one, and the model leaves it out.
 
 #### Replayed: a restore whose `BEGIN` is dropped leaves a transaction the server does not have
 
@@ -346,13 +381,13 @@ What the application wrote next was committed at once, and the block ended witho
 3. `create_savepoint` sent the `SAVEPOINT` of the restore with the defaults of `query_command`, so it marked the current transaction, the savepoint's own, dirty. The server drops it.
 4. The retry of `reconnect!` finds a dirty transaction, restores nothing, and returns with no transaction open.
 
-What the application wrote next was committed at once, and a rollback of the blocks did not undo it. [#60319](https://github.com/rails/rails/pull/60319) has `create_savepoint` call `materialize_transactions` and then send `SAVEPOINT` with `materialize_transactions: false`, so it no longer dirties the transaction (`SavepointKeepsClean`). The model had checked a simpler change as a design, `SAVEPOINT` with `materialize_transactions: false` and nothing else, and it held. It is unsafe: a direct `create_savepoint`, or an eager savepoint on a lazy parent, then sends `SAVEPOINT` with no `BEGIN` before it, which PostgreSQL rejects. The model could not see that, as it has neither: every `SAVEPOINT` it sends follows its parent's `BEGIN`. With the fix `three_levels` checks three nested transactions, where a call nests seven frames deep, since the `SAVEPOINT` of a restore materializes first. It replaces `proposed`, and `returns` now has three nested transactions in place of `proposed_returns`.
+What the application wrote next was committed at once, and a rollback of the blocks did not undo it. [#60319](https://github.com/rails/rails/pull/60319) has `create_savepoint` call `materialize_transactions` and then send `SAVEPOINT` with `materialize_transactions: false`, so it no longer dirties the transaction (`SavepointKeepsClean`). The model had checked a simpler change as a design, `SAVEPOINT` with `materialize_transactions: false` and nothing else, and it held. It is unsafe: a direct `create_savepoint`, or an eager savepoint on a lazy parent, then sends `SAVEPOINT` with no `BEGIN` before it, which PostgreSQL rejects. The model could not see that, as it had neither: every `SAVEPOINT` it sent followed its parent's `BEGIN`. It has the eager savepoint since, and `bare_savepoint` fails. With the fix `three_levels` checks three nested transactions, where a call nests seven frames deep, since the `SAVEPOINT` of a restore materializes first. It replaces `proposed`, and `returns` now has three nested transactions in place of `proposed_returns`.
 
 #### Replayed: a query of `configure_connection` reconnects inside `reconnect!`
 
 `before_59567`: the server accepts every connect and drops the first query on the new connection, as a pooler can. That query is sent by `configure_connection`, inside `reconnect!`. It found `reconnect_can_restore_state?` true, so it called `verify!` and `reconnect!` itself, with a retry budget of its own, and the query of that `configure_connection` did the same. No budget ran out, and the call ended in `SystemStackError`. [#59567](https://github.com/rails/rails/pull/59567) makes `reconnect_can_restore_state?` false while `attempt_configure_connection` runs.
 
-Not modelled yet: other threads on the connection's lock and the pool, `@unconfigured_connection`, `raw_connection` handed out (`@raw_connection_dirty`), `reset!`, `COMMIT` and `ROLLBACK` as queries that can fail, the savepoint a `ROLLBACK TO SAVEPOINT` leaves on the server and the restart of the parent when a nested transaction rolls back, the errors a query can be retried for without reconnecting (deadlocks, lock timeouts), exceptions that are not `StandardError` such as a timeout, the statement cache, a direct `create_savepoint` and an eager savepoint on a lazy parent, and what the concrete adapters do differently (`reconnect` on PostgreSQL resets the connection in place). Time is ticks: a failed round trip and a backoff take none or one, and a round trip that succeeds takes none.
+Not modelled yet: other threads on the connection's lock and the pool, `@unconfigured_connection`, `raw_connection` handed out (`@raw_connection_dirty`), `reset!`, `COMMIT` and `ROLLBACK` as queries that can fail, the savepoint a `ROLLBACK TO SAVEPOINT` leaves on the server and the restart of the parent when a nested transaction rolls back, the errors a query can be retried for without reconnecting (deadlocks, lock timeouts), exceptions that are not `StandardError` such as a timeout, the statement cache, a direct `create_savepoint`, an eager transaction that restarts a lazy savepoint, and what the concrete adapters do differently (`reconnect` on PostgreSQL resets the connection in place). Time is ticks: a failed round trip and a backoff take none or one, and a round trip that succeeds takes none.
 
 ### `active_support/parallelization`
 
