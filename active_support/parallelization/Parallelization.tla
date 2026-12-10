@@ -98,7 +98,7 @@ VARIABLES
   early,     \* workers that left for their ensure before pop returned nil, not by an Interrupt
   active,    \* Server @active_workers, before #60331
   pids,      \* the workers Server @worker_pids has a pid for
-  call,      \* the start_worker or stop_worker a worker sent, until the server ran it
+  call,      \* the start_worker, stop_worker or report_worker_error a worker sent, until the server ran it
   rm,        \* the dead workers remove_dead_workers has still to delete from @worker_pids, before #60331
   preg,      \* how far Parallelization#start is with registering each worker
   inflight,  \* Server @in_flight
@@ -211,29 +211,30 @@ Reports(w) == StopEnds \in {"reports", "reports_late", "reports_no_stop"} /\ w \
 \* Worker#run_cleanup returns
 Teardown(w) ==
   /\ ws[w] = "cleanup"
-  /\ ws' = [ws EXCEPT ![w] = IF Reports(w) THEN "reporting" ELSE "stopping"]
+  /\ ws' = [ws EXCEPT ![w] = IF Reports(w) THEN "reporting_early" ELSE "stopping"]
   /\ UNCHANGED <<queue, closed, cur, bad, sx, early, active, pids, call, rm, preg, inflight, res, werr, recorded, reaped, seen, died, ps>>
 
 \* Worker#run_cleanup raises. Before #59730 the process ends there. With it
 \* a StandardError is reported next, and any other exception ends the process
 \* with a non-zero status after the stop_worker of the ensure. The report of
-\* an early stop is in an ensure, and is made in both cases.
+\* an early stop is in an ensure, and is made after both.
 TeardownRaises(w) ==
   /\ ws[w] = "cleanup"
   /\ \E k \in Raises :
        /\ ws' = [ws EXCEPT ![w] = IF ~ReportsTeardown THEN "failed"
-                                  ELSE IF k = "std" \/ Reports(w) THEN "reporting" ELSE "stopping"]
+                                  ELSE IF k = "std" THEN "reporting"
+                                  ELSE IF Reports(w) THEN "reporting_early" ELSE "stopping"]
        /\ bad' = IF ReportsTeardown /\ k = "other" THEN bad \cup {w} ELSE bad
   /\ UNCHANGED <<queue, closed, cur, sx, early, active, pids, call, rm, preg, inflight, res, werr, recorded, reaped, seen, died, ps>>
 
-\* Worker#report_cleanup_error: Server#report_worker_error. With "reports"
-\* the report of an early stop is a second call after it, which adds nothing
-\* to what this one leaves in @worker_errors, a set here.
+\* Worker#report_cleanup_error: the worker sends @queue.report_worker_error,
+\* which ServeReport runs. With the "reports" designs the report of an early
+\* stop is a call of its own, after the one for a teardown error.
 Report(w) ==
-  /\ ws[w] = "reporting"
-  /\ werr' = werr \cup {w}
-  /\ ws' = [ws EXCEPT ![w] = "stopping"]
-  /\ UNCHANGED <<queue, closed, cur, bad, sx, early, active, pids, call, rm, preg, inflight, res, recorded, reaped, seen, died, ps>>
+  /\ ws[w] \in {"reporting", "reporting_early"}
+  /\ call' = [call EXCEPT ![w] = "report"]
+  /\ ws' = [ws EXCEPT ![w] = IF ws[w] = "reporting" /\ Reports(w) THEN "reporting_early" ELSE "stopping"]
+  /\ UNCHANGED <<queue, closed, cur, bad, sx, early, active, pids, rm, preg, inflight, res, werr, recorded, reaped, seen, died, ps>>
 
 \* the worker sends @queue.stop_worker, which Serve runs
 Stop(w) ==
@@ -253,7 +254,7 @@ Exit(w) ==
 
 \* the process dies
 Crash(w) ==
-  /\ ws[w] \in CrashAt
+  /\ ws[w] \in CrashAt \/ (ws[w] = "reporting_early" /\ "reporting" \in CrashAt)
   /\ ws' = [ws EXCEPT ![w] = "failed"]
   /\ UNCHANGED <<queue, closed, cur, bad, sx, early, active, pids, call, rm, preg, inflight, res, werr, recorded, reaped, seen, died, ps>>
 
@@ -289,6 +290,14 @@ Serve(w) ==
             /\ call' = [call EXCEPT ![w] = IF add THEN "start2" ELSE "stop2"]
             /\ UNCHANGED pids
   /\ UNCHANGED <<queue, closed, ws, cur, bad, sx, early, rm, preg, inflight, res, werr, recorded, reaped, seen, died, ps>>
+
+\* A thread of the DRb server runs Server#report_worker_error, also when the
+\* worker has died since it sent the call, and when the parent has reaped it.
+ServeReport(w) ==
+  /\ call[w] = "report"
+  /\ werr' = werr \cup {w}
+  /\ call' = [call EXCEPT ![w] = "none"]
+  /\ UNCHANGED <<queue, closed, ws, cur, bad, sx, early, active, pids, rm, preg, inflight, res, recorded, reaped, seen, died, ps>>
 
 ServeFlag(w) ==
   /\ call[w] \in {"flag", "flag_first"}
@@ -402,13 +411,13 @@ Join ==
 Parent == Sweep \/ Drain \/ FailInFlight \/ Join
           \/ \E w \in Workers : Fork(w) \/ Register(w) \/ Register2(w) \/ Reap(w) \/ Remove2(w)
 
-Next == Parent \/ \E w \in Workers : Step(w) \/ Serve(w) \/ ServeFlag(w) \/ Crash(w)
+Next == Parent \/ \E w \in Workers : Step(w) \/ Serve(w) \/ ServeFlag(w) \/ ServeReport(w) \/ Crash(w)
 
 \* Every process that can take a step takes it. A process is not bound to
 \* die, to be interrupted or to leave its tests: a worker that waits for a
 \* test may wait forever.
 Spec == Init /\ [][Next]_vars /\ WF_vars(Parent)
-        /\ \A w \in Workers : WF_vars(Runs(w)) /\ WF_vars(Serve(w) \/ ServeFlag(w))
+        /\ \A w \in Workers : WF_vars(Runs(w)) /\ WF_vars(Serve(w) \/ ServeFlag(w) \/ ServeReport(w))
 
 (* ----------------------------- properties ------------------------------ *)
 
@@ -436,7 +445,7 @@ SetupReported == ps = "done" => (sx # {} => RunFails)
 
 \* A worker calls stop_worker before the queues are closed only when it left
 \* early: any stop_worker the first loop of Server#shutdown sees is one.
-StopsEarlyOrClosed == \A w \in Workers : ws[w] \in {"cleanup", "reporting", "stopping", "stopped"} => (closed \/ w \in early)
+StopsEarlyOrClosed == \A w \in Workers : ws[w] \in {"cleanup", "reporting", "reporting_early", "stopping", "stopped"} => (closed \/ w \in early)
 
 \* Every test has a result at the end.
 AllReported == ps = "done" => \A t \in Tests : res[t] # "none"

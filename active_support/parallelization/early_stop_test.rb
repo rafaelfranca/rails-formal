@@ -17,12 +17,15 @@
 #
 # The last test is another hazard: a StandardError of a parallelize_setup
 # hook is added to the results of that worker, and with work stealing the
-# worker may record none.
+# worker may record none. Its hook waits until the other worker has run every
+# test.
 #
 # The assertions describe what happens on 922c7b9d65e5: they pass while the
 # hazards exist.
 require_relative "abstract_unit"
 require "timeout"
+require "tmpdir"
+require "fileutils"
 
 class EarlyStopTest < ActiveSupport::TestCase
   class Victim < ActiveSupport::TestCase
@@ -78,15 +81,19 @@ class EarlyStopTest < ActiveSupport::TestCase
   end
 
   test "with work stealing, a run passes when the setup of a worker that ran no test raised" do
+    # the hook of the first worker raises once the second has run both tests
+    stolen = File.join(Dir.mktmpdir, "stolen")
     hook = ->(number) do
       if number == 0
-        sleep 1
+        sleep 0.05 until File.exist?(stolen)
         raise "setup broke"
       end
     end
     ActiveSupport::Testing::Parallelization.after_fork_hooks << hook
 
-    reporter = shutdown(["test_passes", "test_passes"], work_stealing: true) do |parallelization|
+    reporter = shutdown(["test_passes", "test_passes"], work_stealing: true) do |parallelization, reporter|
+      Timeout.timeout(10) { sleep 0.05 until reporter.results.size == 2 }
+      FileUtils.touch(stolen)
       Timeout.timeout(10) { parallelization.shutdown }
     end
 
@@ -104,7 +111,7 @@ class EarlyStopTest < ActiveSupport::TestCase
       # round robin: the first worker gets the first and the third test
       tests.each { |name| parallelization << [Victim, name, reporter] }
 
-      yield parallelization
+      yield parallelization, reporter
       reporter
     ensure
       parallelization.instance_variable_get(:@worker_pool).each do |pid|
