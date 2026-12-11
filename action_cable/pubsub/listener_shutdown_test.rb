@@ -43,6 +43,42 @@ class ListenerShutdownTest < ActionCable::TestCase
     assert_not_predicate listener_thread, :alive?
   end
 
+  # shutdown_while_connecting.cfg: the same error without any drop
+  test "a shutdown while the listener connects ends its thread with NoMethodError" do
+    connect = Queue.new
+    build_listener(gate: connect)
+
+    # stop the listener between `@subscribed_client = pubsub_client` and its
+    # loop over @when_connected, where the SUBSCRIBE of "a" waits
+    at_sentinel, go = Queue.new, Queue.new
+    @pubsub.define_singleton_method(:call) do |*command|
+      if command == ["subscribe", "_action_cable_internal"]
+        at_sentinel << true
+        go.pop
+      end
+      super(*command)
+    end
+
+    @listener.add_subscriber("a", ->(_message) { }, nil)
+    connect << true
+    at_sentinel.pop
+
+    # shutdown finds a client, sends UNSUBSCRIBE and sets @subscribed_client
+    # to nil. The block of "a" then calls it
+    stopping = Thread.new { @listener.shutdown }
+    wait_until("shutdown did not send UNSUBSCRIBE") { @pubsub.commands.include?(["unsubscribe"]) }
+    error = assert_raises(NoMethodError) do
+      go << true
+      sleep 1
+    end
+
+    assert_match(/undefined method 'call' for nil/, error.message)
+    assert_equal 0, subscribes_to("a")
+    assert_not_predicate listener_thread, :alive?
+  ensure
+    stopping&.kill
+  end
+
   test "a shutdown whose UNSUBSCRIBE is lost with the connection never returns" do
     build_listener
     @listener.add_subscriber("a", ->(_message) { }, nil)

@@ -1,0 +1,135 @@
+--- a/actioncable/lib/action_cable/subscription_adapter/redis.rb
++++ b/actioncable/lib/action_cable/subscription_adapter/redis.rb
+@@ -100,28 +100,47 @@
+             @when_connected = []
+ 
+             @thread = nil
++            @stopping = false
+           end
+ 
+           def listen(conn)
+             pubsub_client = conn.pubsub
+ 
+-            @reconnect_attempt = 0
+-            @subscribed_client = pubsub_client
++            # `add_channel`, `remove_channel` and `shutdown` read
++            # `@subscribed_client` and append to `@when_connected` under
++            # `@subscription_lock`, so the client is published and the queue is
++            # emptied under it too. `@sync` comes first, the order of
++            # `add_subscriber` -> `add_channel`, because `resubscribe` reads
++            # `@subscribers`. The internal subscription goes first, so that no
++            # UNSUBSCRIBE can reach Redis ahead of it and leave a count of zero.
++            @sync.synchronize do
++              @subscription_lock.synchronize do
++                return if @stopping
+ 
+-            pubsub_client.call("subscribe", INTERNAL_CHANNEL)
++                @reconnect_attempt = 0
++                pubsub_client.call("subscribe", INTERNAL_CHANNEL)
++                @subscribed_client = pubsub_client
+ 
+-            until @when_connected.empty?
+-              @when_connected.shift.call
++                until @when_connected.empty?
++                  @when_connected.shift.call
++                end
++              end
+             end
+ 
+-            loop do
++            # `next_event` returns nil after 60 seconds without an event, so a
++            # shutdown whose UNSUBSCRIBE Redis never answers ends here.
++            until @stopping
+               type, chan, message = pubsub_client.next_event(60)
+               case type
+               when "subscribe", "psubscribe"
+-                if callbacks = @subscribe_callbacks[chan]
+-                  Array(callbacks.shift).each { |callback| @executor.post(&callback) }
+-                  @subscribe_callbacks.delete(chan) if callbacks.empty?
++                callbacks = @subscription_lock.synchronize do
++                  if pending = @subscribe_callbacks[chan]
++                    acknowledged = pending.shift
++                    @subscribe_callbacks.delete(chan) if pending.empty?
++                    acknowledged
++                  end
+                 end
++                Array(callbacks).each { |callback| @executor.post(&callback) }
+               when "message", "pmessage"
+                 broadcast(chan, message)
+               when "unsubscribe", "punsubscribe"
+@@ -136,16 +155,27 @@
+           end
+ 
+           def shutdown
+-            @subscription_lock.synchronize do
++            thread = @subscription_lock.synchronize do
+               return if @thread.nil?
+ 
+-              when_connected do
+-                @subscribed_client.call("unsubscribe")
++              # The listener reads it before it connects again and before it
++              # publishes a client, so a shutdown that finds no client, or
++              # whose UNSUBSCRIBE is lost with the connection, still ends it.
++              @stopping = true
++
++              if @subscribed_client
++                begin
++                  @subscribed_client.call("unsubscribe")
++                rescue RedisClient::ConnectionError
++                  # The listener's next read raises too, and it finds @stopping.
++                end
+                 @subscribed_client = nil
+               end
++
++              @thread
+             end
+ 
+-            Thread.pass while @thread.alive?
++            thread.join
+           end
+ 
+           def add_channel(channel, on_success)
+@@ -172,6 +202,7 @@
+               # the next subscribe spawns a fresh listener.
+               if @thread && !@thread.alive?
+                 @thread = nil
++                @stopping = false
+                 @reconnect_attempt = 0
+                 @subscribed_client = nil
+                 when_connected { resubscribe }
+@@ -185,11 +216,11 @@
+                   listen conn
+                 rescue RedisClient::ConnectionError => e
+                   reset
+-                  if retry_connecting?
++                  if !@stopping && retry_connecting?
+                     logger&.warn "Redis connection failed: #{e.message}. Trying to reconnect..."
+                     when_connected { resubscribe }
+                     retry
+-                  else
++                  elsif !@stopping
+                     logger&.error "Failed to reconnect to Redis after #{@reconnect_attempt} attempts."
+                   end
+                 end
+@@ -216,10 +247,18 @@
+               true
+             end
+ 
++            # Runs from `@when_connected`, with `@sync` and `@subscription_lock`
++            # held by `listen`.
+             def resubscribe
+-              channels = @sync.synchronize do
+-                @subscribers.keys
+-              end
++              # One SUBSCRIBE is sent per channel still in `@subscribers`, so drop
++              # the confirmations of channels that no longer have subscribers:
++              # they must not consume the acknowledgement of a later subscribe.
++              # Merge each remaining channel's pending confirmations into a
++              # single entry so one resubscribe acknowledgement runs them all.
++              @subscribe_callbacks.select! { |channel, _| @subscribers.key?(channel) }
++              @subscribe_callbacks.transform_values! { |callbacks| [callbacks.flatten.compact] }
++
++              channels = @subscribers.keys
+               @subscribed_client.call("subscribe", *channels) unless channels.empty?
+             end
+ 

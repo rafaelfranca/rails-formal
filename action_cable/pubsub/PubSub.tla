@@ -29,7 +29,7 @@
                         others into one entry, which one acknowledgement
                         runs. "resubscribe" is a design that is not in
                         rails/rails: the same in Listener#resubscribe, where
-                        it reads @subscribers
+                        it reads @subscribers. "both" does it in both places
    ClaimsConfirmation   #59751: transmit_subscription_confirmation claims
                         the confirmation with an AtomicBoolean
 
@@ -44,6 +44,33 @@
                      deletes it from @subscribe_callbacks in three steps
                      without @subscription_lock. Without it, one step
 
+   These are designs for what is open without a pull request, none of them
+   in rails/rails. README.md has the Ruby of each:
+   ConnectsLocked   "no" for the code as it is. "order": Listener#listen
+                    subscribes to INTERNAL_CHANNEL and then writes
+                    @subscribed_client, still without a lock. "lock": it
+                    does that and empties @when_connected under
+                    @subscription_lock, and resubscribe takes @sync inside
+                    it. "sync": under @sync and then @subscription_lock,
+                    and resubscribe takes no lock. With "lock" and "sync"
+                    the "when_connected" window of Races assumes nothing:
+                    the locks decide
+   LocksCallbacks   the listener shifts, tests and deletes under
+                    @subscription_lock, and posts the callbacks once it
+                    has left it
+   Stops            "unsubscribe" for the code as it is. "guard":
+                    resubscribe sends nothing when @subscribed_client is
+                    nil. "flag": Listener#shutdown sets @stopping under
+                    @subscription_lock, sends UNSUBSCRIBE only if there is a
+                    client, rescues ConnectionError, and joins the thread
+                    it read under the lock; the listener reads @stopping
+                    before it waits to reconnect, under @subscription_lock
+                    before it writes @subscribed_client, and before each
+                    next_event
+   ShutdownAnytime  not a design: Listener#shutdown may start while tasks
+                    of the executor are queued or running, and clients may
+                    leave after it
+
    The others choose the environment. Adapter is "redis" or "async". Subs
    are the subscriptions, and SameStream says they stream from the same
    broadcasting. Rejects is how a subscription may be rejected: "before",
@@ -55,19 +82,26 @@
    may then be unreachable until it is restored. GivesUp says the listener
    counts its attempts and ends after Attempts failed ones in a row, as with
    reconnect_attempts; FALSE is a listener that never gives up. Shutdown
-   says that the adapter may be shut down, once no task is left. Msgs is the
+   says that the adapter may be shut down, once no task is left unless
+   ShutdownAnytime. Msgs is the
    number of broadcasts to the first stream. *)
 EXTENDS Naturals, Sequences, FiniteSets
 CONSTANTS Adapter, Subs, SameStream, Rejects, Leavers, LeavesInBackoff, MaxDrops, Outage,
           Attempts, GivesUp, Shutdown, Msgs,
           OrdersMap, RestartResubscribes, MergesCallbacks, ClaimsConfirmation,
-          Races
+          Races, ConnectsLocked, LocksCallbacks, Stops, ShutdownAnytime
 
 ASSUME Adapter \in {"redis", "async"} /\ Subs \subseteq {"s1", "s2"}
-ASSUME MergesCallbacks \in {"no", "reset", "resubscribe"}
+ASSUME MergesCallbacks \in {"no", "reset", "resubscribe", "both"}
 ASSUME Races \subseteq {"when_connected", "callbacks"}
+ASSUME ConnectsLocked \in {"no", "order", "lock", "sync"}
+ASSUME Stops \in {"unsubscribe", "guard", "flag"}
 
 Redis == Adapter = "redis"
+StopsByFlag == Stops = "flag"
+MergesAtReset == MergesCallbacks \in {"reset", "both"}
+MergesAtResubscribe == MergesCallbacks \in {"resubscribe", "both"}
+TakesLock == ConnectsLocked \in {"lock", "sync"}
 Stream(s) == IF s = "s2" /\ ~SameStream THEN "b" ELSE "a"
 Streams == {"a", "b"}
 \* add: SubscriberMap#add_subscriber. remove: #remove_subscriber. confirm:
@@ -107,6 +141,9 @@ VARIABLES
   up,       \* Redis can be reached
   drops,    \* how often the connection has dropped
   spc,      \* where Listener#shutdown is
+  stopping, \* with Stops = "flag", Listener @stopping
+  gen,      \* with it, how often a dead thread was replaced
+  sgen,     \* and the thread Listener#shutdown waits for
   pub,      \* the broadcasts made
   ppost,    \* async adapter: what a broadcast has still to post to the executor
   dl,       \* the invoke_callback tasks of the executor
@@ -116,7 +153,8 @@ chan == <<rej, cnt, sflag, claimed, conf>>
 lis == <<lpc, lcur, lsnap, lpost, lpost, attempt>>
 red == <<rsub, acks, connok, up, drops>>
 pubv == <<pub, ppost, dl, recv>>
-vars == <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lis, red, spc, pubv>>
+sd == <<spc, stopping, gen, sgen>>
+vars == <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lis, red, sd, pubv>>
 
 Init ==
   /\ wpc = [s \in Subs |-> "idle"]
@@ -144,6 +182,9 @@ Init ==
   /\ up = TRUE
   /\ drops = 0
   /\ spc = "off"
+  /\ stopping = FALSE
+  /\ gen = 0
+  /\ sgen = 0
   /\ pub = 0
   /\ ppost = {}
   /\ dl = {}
@@ -164,8 +205,10 @@ Locked == slock # None \/ \E T \in Tasks : task[T] = "lock"
 \* Without the "when_connected" window the two do not overlap: nothing
 \* sets out for @subscription_lock while the listener is there, and the
 \* listener does not get there while something has set out for it
-MayLock == "when_connected" \in Races \/ ~Draining
-MayDrain == "when_connected" \in Races \/ ~Locked
+\* With ConnectsLocked the listener takes the lock, and nothing is assumed
+Window == "when_connected" \in Races \/ TakesLock
+MayLock == Window \/ ~Draining
+MayDrain == Window \/ ~Locked
 
 (* ------------------------------ the channel ----------------------------- *)
 
@@ -179,23 +222,23 @@ Subscribe(s, mode) ==
   /\ task' = [task EXCEPT ![<<"add", s>>] = "queued"]
   /\ serq' = Posted(<<"add", s>>, serq)
   /\ wpc' = [wpc EXCEPT ![s] = IF mode = "plain" THEN "ensure" ELSE IF mode = "before" THEN "reject" ELSE "rejectset"]
-  /\ UNCHANGED <<sflag, claimed, conf, sync, slock, map, cbs, wc, client, lis, red, spc, pubv>>
+  /\ UNCHANGED <<sflag, claimed, conf, sync, slock, map, cbs, wc, client, lis, red, sd, pubv>>
 
 SetReject(s) ==
   /\ wpc[s] = "rejectset"
   /\ rej' = [rej EXCEPT ![s] = TRUE]
   /\ wpc' = [wpc EXCEPT ![s] = "reject"]
-  /\ UNCHANGED <<cnt, sflag, claimed, conf, task, serq, sync, slock, map, cbs, wc, client, lis, red, spc, pubv>>
+  /\ UNCHANGED <<cnt, sflag, claimed, conf, task, serq, sync, slock, map, cbs, wc, client, lis, red, sd, pubv>>
 
 \* stop_all_streams posts the remove_subscriber: in reject_subscription, or
 \* for an unsubscribe command or a closed connection
 Leave(s) ==
   /\ \/ wpc[s] = "reject"
-     \/ wpc[s] = "live" /\ s \in Leavers /\ spc = "off"
+     \/ wpc[s] = "live" /\ s \in Leavers /\ (spc = "off" \/ ShutdownAnytime)
   /\ task' = [task EXCEPT ![<<"remove", s>>] = "queued"]
   /\ serq' = Posted(<<"remove", s>>, serq)
   /\ wpc' = [wpc EXCEPT ![s] = "gone"]
-  /\ UNCHANGED <<chan, sync, slock, map, cbs, wc, client, lis, red, spc, pubv>>
+  /\ UNCHANGED <<chan, sync, slock, map, cbs, wc, client, lis, red, sd, pubv>>
 
 \* ensure_confirmation_sent at the end of subscribe_to_channel: the
 \* decrement, the read of the counter, the test of the flag, and the
@@ -204,12 +247,12 @@ WDec(s) ==
   /\ wpc[s] = "ensure"
   /\ cnt' = [cnt EXCEPT ![s] = @ - 1]
   /\ wpc' = [wpc EXCEPT ![s] = "eread"]
-  /\ UNCHANGED <<rej, sflag, claimed, conf, task, serq, sync, slock, map, cbs, wc, client, lis, red, spc, pubv>>
+  /\ UNCHANGED <<rej, sflag, claimed, conf, task, serq, sync, slock, map, cbs, wc, client, lis, red, sd, pubv>>
 
 WRead(s) ==
   /\ wpc[s] = "eread"
   /\ wpc' = [wpc EXCEPT ![s] = IF cnt[s] > 0 THEN "live" ELSE "echeck"]
-  /\ UNCHANGED <<chan, task, serq, sync, slock, map, cbs, wc, client, lis, red, spc, pubv>>
+  /\ UNCHANGED <<chan, task, serq, sync, slock, map, cbs, wc, client, lis, red, sd, pubv>>
 
 Unsent(s) == IF ClaimsConfirmation THEN ~claimed[s] ELSE ~sflag[s]
 Claim(s) == IF ClaimsConfirmation THEN [claimed EXCEPT ![s] = TRUE] ELSE claimed
@@ -218,14 +261,14 @@ WCheck(s) ==
   /\ wpc[s] = "echeck"
   /\ wpc' = [wpc EXCEPT ![s] = IF Unsent(s) THEN "esend" ELSE "live"]
   /\ claimed' = Claim(s)
-  /\ UNCHANGED <<rej, cnt, sflag, conf, task, serq, sync, slock, map, cbs, wc, client, lis, red, spc, pubv>>
+  /\ UNCHANGED <<rej, cnt, sflag, conf, task, serq, sync, slock, map, cbs, wc, client, lis, red, sd, pubv>>
 
 WSend(s) ==
   /\ wpc[s] = "esend"
   /\ conf' = [conf EXCEPT ![s] = @ + 1]
   /\ sflag' = [sflag EXCEPT ![s] = TRUE]
   /\ wpc' = [wpc EXCEPT ![s] = "live"]
-  /\ UNCHANGED <<rej, cnt, claimed, task, serq, sync, slock, map, cbs, wc, client, lis, red, spc, pubv>>
+  /\ UNCHANGED <<rej, cnt, claimed, task, serq, sync, slock, map, cbs, wc, client, lis, red, sd, pubv>>
 
 (* ------------------------- tasks of the executor ------------------------ *)
 
@@ -245,11 +288,11 @@ Add(s) ==
   /\ map' = [map EXCEPT ![c] = @ \cup {s}]
   /\ sync' = T
   /\ task' = [task EXCEPT ![T] = IF map[c] = {} /\ Redis THEN "lock" ELSE "cdec"]
-  /\ UNCHANGED <<wpc, chan, serq, slock, cbs, wc, client, lis, red, spc, pubv>>
+  /\ UNCHANGED <<wpc, chan, serq, slock, cbs, wc, client, lis, red, sd, pubv>>
 
 \* The listener's thread is between its reset and the read of @subscribers
 \* in resubscribe
-Backoff == lpc \in {"retry", "connect", "drain", "snap"} \/ \E i \in DOMAIN wc : wc[i] = <<"resub">>
+Backoff == lpc \in {"retry", "requeue", "connect", "drain", "snap"} \/ \E i \in DOMAIN wc : wc[i] = <<"resub">>
 
 \* SubscriberMap#remove_subscriber under @sync
 Remove(s) ==
@@ -261,7 +304,7 @@ Remove(s) ==
   /\ IF map[c] = {s} /\ Redis
        THEN sync' = T /\ task' = [task EXCEPT ![T] = "lock"] /\ UNCHANGED <<serq, slock>>
        ELSE Fin(T)
-  /\ UNCHANGED <<wpc, chan, cbs, wc, client, lis, red, spc, pubv>>
+  /\ UNCHANGED <<wpc, chan, cbs, wc, client, lis, red, sd, pubv>>
 
 \* Listener#add_channel and #remove_channel take @subscription_lock.
 \* add_channel: ensure_listener_running, which starts a thread or replaces a
@@ -275,16 +318,18 @@ Lock(T) ==
        THEN /\ lpc' = "connect" /\ attempt' = 0
             /\ wc' = IF dead /\ RestartResubscribes THEN Append(wc, <<"resub">>) ELSE wc
             /\ client' = IF dead /\ RestartResubscribes THEN FALSE ELSE client
-       ELSE UNCHANGED <<lpc, attempt, wc, client>>
+            /\ stopping' = FALSE
+            /\ gen' = IF dead /\ StopsByFlag THEN gen + 1 ELSE gen
+       ELSE UNCHANGED <<lpc, attempt, wc, client, stopping, gen>>
   /\ cbs' = IF add THEN [cbs EXCEPT ![c] = Append(@, {T[2]})] ELSE cbs
   /\ task' = [task EXCEPT ![T] = "wc"]
-  /\ UNCHANGED <<wpc, chan, serq, sync, map, lcur, lsnap, lpost, red, spc, pubv>>
+  /\ UNCHANGED <<wpc, chan, serq, sync, map, lcur, lsnap, lpost, red, spc, sgen, pubv>>
 
 \* when_connected: the read of @subscribed_client
 ReadClient(T) ==
   /\ T[1] \in {"add", "remove"} /\ task[T] = "wc"
   /\ task' = [task EXCEPT ![T] = IF client THEN "send" ELSE "queue"]
-  /\ UNCHANGED <<wpc, chan, serq, sync, slock, map, cbs, wc, client, lis, red, spc, pubv>>
+  /\ UNCHANGED <<wpc, chan, serq, sync, slock, map, cbs, wc, client, lis, red, sd, pubv>>
 
 \* when_connected with a client: SUBSCRIBE or UNSUBSCRIBE is written to the
 \* connection. On one that has dropped it is lost, or raises in the task
@@ -297,14 +342,14 @@ Send(T) ==
               ELSE rsub' = rsub \ {c} /\ acks' = Unsubscribed(rsub \ {c}, acks)
        ELSE UNCHANGED <<rsub, acks>>
   /\ Fin(T)
-  /\ UNCHANGED <<wpc, chan, map, cbs, wc, client, lis, connok, up, drops, spc, pubv>>
+  /\ UNCHANGED <<wpc, chan, map, cbs, wc, client, lis, connok, up, drops, sd, pubv>>
 
 \* when_connected without one: the block is added to @when_connected
 Queue(T) ==
   /\ T[1] \in {"add", "remove"} /\ task[T] = "queue"
   /\ wc' = Append(wc, <<IF T[1] = "add" THEN "sub" ELSE "unsub", Stream(T[2])>>)
   /\ Fin(T)
-  /\ UNCHANGED <<wpc, chan, map, cbs, client, lis, red, spc, pubv>>
+  /\ UNCHANGED <<wpc, chan, map, cbs, client, lis, red, sd, pubv>>
 
 \* The success callback of stream_from, ensure_confirmation_sent: in the
 \* add task under @sync, or in a task the listener posted. The same four
@@ -316,14 +361,14 @@ CDec(T) ==
        ELSE /\ cnt' = [cnt EXCEPT ![T[2]] = @ - 1]
             /\ task' = [task EXCEPT ![T] = "cread"]
             /\ UNCHANGED <<serq, sync, slock>>
-  /\ UNCHANGED <<wpc, rej, sflag, claimed, conf, map, cbs, wc, client, lis, red, spc, pubv>>
+  /\ UNCHANGED <<wpc, rej, sflag, claimed, conf, map, cbs, wc, client, lis, red, sd, pubv>>
 
 CRead(T) ==
   /\ task[T] = "cread"
   /\ IF cnt[T[2]] > 0
        THEN Fin(T)
        ELSE task' = [task EXCEPT ![T] = "ccheck"] /\ UNCHANGED <<serq, sync, slock>>
-  /\ UNCHANGED <<wpc, chan, map, cbs, wc, client, lis, red, spc, pubv>>
+  /\ UNCHANGED <<wpc, chan, map, cbs, wc, client, lis, red, sd, pubv>>
 
 CCheck(T) ==
   /\ task[T] = "ccheck"
@@ -331,14 +376,14 @@ CCheck(T) ==
        THEN task' = [task EXCEPT ![T] = "csend"] /\ UNCHANGED <<serq, sync, slock>>
        ELSE Fin(T)
   /\ claimed' = Claim(T[2])
-  /\ UNCHANGED <<wpc, rej, cnt, sflag, conf, map, cbs, wc, client, lis, red, spc, pubv>>
+  /\ UNCHANGED <<wpc, rej, cnt, sflag, conf, map, cbs, wc, client, lis, red, sd, pubv>>
 
 CSend(T) ==
   /\ task[T] = "csend"
   /\ conf' = [conf EXCEPT ![T[2]] = @ + 1]
   /\ sflag' = [sflag EXCEPT ![T[2]] = TRUE]
   /\ Fin(T)
-  /\ UNCHANGED <<wpc, rej, cnt, claimed, map, cbs, wc, client, lis, red, spc, pubv>>
+  /\ UNCHANGED <<wpc, rej, cnt, claimed, map, cbs, wc, client, lis, red, sd, pubv>>
 
 \* SubscriberMap::Async#invoke_callback: one task for each subscriber and
 \* message, which transmits it
@@ -346,7 +391,7 @@ Deliver(s, m) ==
   /\ <<s, m>> \in dl
   /\ dl' = dl \ {<<s, m>>}
   /\ recv' = [recv EXCEPT ![s] = Append(@, m)]
-  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lis, red, spc, pub, ppost>>
+  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lis, red, sd, pub, ppost>>
 
 (* ------------------------------ the listener ---------------------------- *)
 
@@ -358,20 +403,60 @@ AckSeq(S) == (IF "a" \in S THEN <<<<"sub", "a">>>> ELSE <<>>) \o (IF "b" \in S T
 LConnect ==
   /\ lpc = "connect" /\ MayDrain
   /\ IF up
-       THEN /\ connok' = TRUE /\ client' = TRUE /\ attempt' = 0
-            /\ rsub' = {} /\ acks' = <<>>
-            /\ lpc' = "sentinel"
+       THEN /\ connok' = TRUE /\ rsub' = {} /\ acks' = <<>>
+            /\ IF TakesLock
+                 THEN /\ lpc' = IF ConnectsLocked = "sync" THEN "csync" ELSE "clock"
+                      /\ UNCHANGED <<client, attempt>>
+                 ELSE IF StopsByFlag
+                 THEN lpc' = "cset" /\ UNCHANGED <<client, attempt>>
+                 ELSE /\ client' = IF ConnectsLocked = "no" THEN TRUE ELSE client
+                      /\ attempt' = 0 /\ lpc' = "sentinel"
        ELSE lpc' = "rescue" /\ UNCHANGED <<connok, client, attempt, rsub, acks>>
-  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, lcur, lsnap, lpost, up, drops, spc, pubv>>
+  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, lcur, lsnap, lpost, up, drops, sd, pubv>>
+
+\* With Stops = "flag" and without ConnectsLocked, Listener#listen takes
+\* @subscription_lock for the read of @stopping and the two writes only
+LSetClient ==
+  /\ lpc = "cset" /\ slock = None
+  /\ IF stopping
+       THEN lpc' = "dead" /\ UNCHANGED <<client, attempt>>
+       ELSE /\ client' = IF ConnectsLocked = "no" THEN TRUE ELSE client
+            /\ attempt' = 0
+            /\ lpc' = "sentinel"
+  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, lcur, lsnap, lpost, red, sd, pubv>>
+
+\* With ConnectsLocked, Listener#listen takes @sync when it is "sync", the
+\* order of add_subscriber and add_channel
+LTakeSync ==
+  /\ lpc = "csync" /\ sync = None
+  /\ sync' = LIS
+  /\ lpc' = "clock"
+  /\ UNCHANGED <<wpc, chan, task, serq, slock, map, cbs, wc, client, lcur, lsnap, lpost, attempt, red, sd, pubv>>
+
+\* and then @subscription_lock, which it keeps until @when_connected is
+\* empty or a command raises. With Stops = "flag" it reads @stopping
+\* there, and ends
+LTakeLock ==
+  /\ lpc = "clock" /\ slock = None
+  /\ IF stopping
+       THEN lpc' = "dead" /\ sync' = Released(sync, LIS) /\ UNCHANGED <<slock, attempt>>
+       ELSE slock' = LIS /\ attempt' = 0 /\ lpc' = "sentinel" /\ UNCHANGED sync
+  /\ UNCHANGED <<wpc, chan, task, serq, map, cbs, wc, client, lcur, lsnap, lpost, red, sd, pubv>>
+
+\* the listener's thread leaves the locks it holds
+LLeave == sync' = Released(sync, LIS) /\ slock' = Released(slock, LIS)
 
 \* SUBSCRIBE to INTERNAL_CHANNEL, which keeps the count of subscriptions
-\* above zero. Its acknowledgement has no callback
+\* above zero. Its acknowledgement has no callback. With ConnectsLocked,
+\* @subscribed_client is written after it
 LSentinel ==
   /\ lpc = "sentinel"
   /\ IF connok
-       THEN rsub' = rsub \cup {Internal} /\ lpc' = "drain"
-       ELSE lpc' = "rescue" /\ UNCHANGED rsub
-  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lcur, lsnap, lpost, attempt, acks, connok, up, drops, spc, pubv>>
+       THEN /\ rsub' = rsub \cup {Internal} /\ lpc' = "drain"
+            /\ client' = IF ConnectsLocked = "no" THEN client ELSE TRUE
+            /\ UNCHANGED <<sync, slock>>
+       ELSE lpc' = "rescue" /\ LLeave /\ UNCHANGED <<rsub, client>>
+  /\ UNCHANGED <<wpc, chan, task, serq, map, cbs, wc, lcur, lsnap, lpost, attempt, acks, connok, up, drops, sd, pubv>>
 
 \* `until @when_connected.empty?`: one block, or the end of the loop. A
 \* block that writes to a connection that dropped raises ConnectionError;
@@ -379,66 +464,79 @@ LSentinel ==
 LDrain ==
   /\ lpc = "drain"
   /\ IF wc = <<>>
-       THEN lpc' = "loop" /\ UNCHANGED <<wc, client, rsub, acks>>
+       THEN lpc' = "loop" /\ LLeave /\ UNCHANGED <<wc, client, rsub, acks>>
        ELSE LET b == Head(wc) IN
             /\ wc' = Tail(wc)
             /\ IF b[1] = "resub"
-                 THEN lpc' = "snap" /\ UNCHANGED <<client, rsub, acks>>
+                 THEN lpc' = "snap" /\ UNCHANGED <<client, rsub, acks, sync, slock>>
                  ELSE IF ~client
-                 THEN lpc' = "crashed" /\ UNCHANGED <<client, rsub, acks>>
+                 THEN lpc' = "crashed" /\ LLeave /\ UNCHANGED <<client, rsub, acks>>
                  ELSE IF ~connok
-                 THEN lpc' = "rescue" /\ UNCHANGED <<client, rsub, acks>>
-                 ELSE /\ lpc' = "drain"
+                 THEN lpc' = "rescue" /\ LLeave /\ UNCHANGED <<client, rsub, acks>>
+                 ELSE /\ lpc' = "drain" /\ UNCHANGED <<sync, slock>>
                       /\ rsub' = IF b[1] = "sub" THEN rsub \cup {b[2]} ELSE IF b[1] = "unsub" THEN rsub \ {b[2]} ELSE {}
                       /\ acks' = IF b[1] = "sub" THEN Append(acks, b) ELSE Unsubscribed(rsub', acks)
                       /\ client' = (b[1] # "shutdown")
-  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, lcur, lsnap, lpost, attempt, connok, up, drops, spc, pubv>>
+  /\ UNCHANGED <<wpc, chan, task, serq, map, cbs, lcur, lsnap, lpost, attempt, connok, up, drops, sd, pubv>>
 
 Merged(q) == IF q = <<>> THEN <<>> ELSE <<UNION {q[i] : i \in DOMAIN q}>>
 \* the callbacks of the channels that have subscribers, one entry for each
 Pruned == [c \in Streams |-> IF map[c] = {} THEN <<>> ELSE Merged(cbs[c])]
 
-\* Listener#resubscribe: the channels of @subscribers, read under @sync
+\* Listener#resubscribe: the channels of @subscribers, read under @sync.
+\* With ConnectsLocked = "sync" the thread has both locks, and the design
+\* MergesCallbacks = "resubscribe" needs no step of its own. With "lock" it
+\* waits for @sync with @subscription_lock held
 LSnap ==
-  /\ lpc = "snap" /\ sync = None
+  /\ lpc = "snap"
   /\ lsnap' = {c \in Streams : map[c] # {}}
-  /\ IF MergesCallbacks = "resubscribe"
-       THEN sync' = LIS /\ lpc' = "prune"
-       ELSE lpc' = "resend" /\ UNCHANGED sync
-  /\ UNCHANGED <<wpc, chan, task, serq, slock, map, cbs, wc, client, lcur, lpost, attempt, red, spc, pubv>>
+  /\ IF ConnectsLocked = "sync"
+       THEN /\ cbs' = IF MergesAtResubscribe THEN Pruned ELSE cbs
+            /\ lpc' = "resend" /\ UNCHANGED sync
+       ELSE /\ sync = None
+            /\ IF MergesAtResubscribe
+                 THEN sync' = LIS /\ lpc' = "prune"
+                 ELSE lpc' = "resend" /\ UNCHANGED sync
+            /\ UNCHANGED cbs
+  /\ UNCHANGED <<wpc, chan, task, serq, slock, map, wc, client, lcur, lpost, attempt, red, sd, pubv>>
 
 \* the design: still under @sync, it takes @subscription_lock for the callbacks
 LPrune ==
-  /\ lpc = "prune" /\ slock = None
+  /\ lpc = "prune" /\ slock \in {None, LIS}
   /\ cbs' = Pruned
   /\ sync' = None
   /\ lpc' = "resend"
-  /\ UNCHANGED <<wpc, chan, task, serq, slock, map, wc, client, lcur, lsnap, lpost, attempt, red, spc, pubv>>
+  /\ UNCHANGED <<wpc, chan, task, serq, slock, map, wc, client, lcur, lsnap, lpost, attempt, red, sd, pubv>>
 
 \* and one SUBSCRIBE for all of them
 LResend ==
   /\ lpc = "resend"
   /\ IF lsnap = {}
-       THEN lpc' = "drain" /\ UNCHANGED <<rsub, acks>>
+       THEN lpc' = "drain" /\ UNCHANGED <<rsub, acks, sync, slock>>
        ELSE IF ~client
-       THEN lpc' = "crashed" /\ UNCHANGED <<rsub, acks>>
+       THEN IF Stops = "guard"
+              THEN lpc' = "drain" /\ UNCHANGED <<rsub, acks, sync, slock>>
+              ELSE lpc' = "crashed" /\ LLeave /\ UNCHANGED <<rsub, acks>>
        ELSE IF connok
-       THEN lpc' = "drain" /\ rsub' = rsub \cup lsnap /\ acks' = acks \o AckSeq(lsnap)
-       ELSE lpc' = "rescue" /\ UNCHANGED <<rsub, acks>>
-  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lcur, lsnap, lpost, attempt, connok, up, drops, spc, pubv>>
+       THEN lpc' = "drain" /\ rsub' = rsub \cup lsnap /\ acks' = acks \o AckSeq(lsnap) /\ UNCHANGED <<sync, slock>>
+       ELSE lpc' = "rescue" /\ LLeave /\ UNCHANGED <<rsub, acks>>
+  /\ UNCHANGED <<wpc, chan, task, serq, map, cbs, wc, client, lcur, lsnap, lpost, attempt, connok, up, drops, sd, pubv>>
 
 \* next_event raises ConnectionError
 LFail ==
   /\ lpc = "loop" /\ ~connok
   /\ lpc' = "rescue"
-  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lcur, lsnap, lpost, attempt, red, spc, pubv>>
+  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lcur, lsnap, lpost, attempt, red, sd, pubv>>
 
-AfterAck == IF "callbacks" \in Races THEN "ackempty" ELSE "loop"
+\* With LocksCallbacks the listener shifts, tests and deletes under
+\* @subscription_lock, and posts once it has left it
+AfterAck == IF "callbacks" \in Races /\ ~LocksCallbacks THEN "ackempty" ELSE "loop"
 
 \* next_event returns the acknowledgement of a SUBSCRIBE: the first entry
 \* of the channel's callbacks is shifted and posted
 LAck ==
   /\ lpc = "loop" /\ connok /\ acks # <<>> /\ Head(acks)[1] = "sub"
+  /\ LocksCallbacks => slock = None
   /\ LET c == Head(acks)[2]
          now == IF cbs[c] = <<>> THEN {} ELSE Head(cbs[c])
          rest == IF cbs[c] = <<>> THEN <<>> ELSE Tail(cbs[c]) IN
@@ -447,7 +545,7 @@ LAck ==
      /\ lpost' = {<<"confirm", s>> : s \in now}
      /\ lcur' = c
      /\ lpc' = IF now # {} THEN "ackpost" ELSE AfterAck
-  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, wc, client, lsnap, attempt, rsub, connok, up, drops, spc, pubv>>
+  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, wc, client, lsnap, attempt, rsub, connok, up, drops, sd, pubv>>
 
 \* `@executor.post(&next_callback)`, and with #59023 one post for each
 \* callback of the entry
@@ -456,20 +554,20 @@ LAckPost(T) ==
   /\ lpost' = lpost \ {T}
   /\ task' = [task EXCEPT ![T] = "cdec"]
   /\ lpc' = IF lpost' = {} THEN AfterAck ELSE lpc
-  /\ UNCHANGED <<wpc, chan, serq, sync, slock, map, cbs, wc, client, lcur, lsnap, attempt, red, spc, pubv>>
+  /\ UNCHANGED <<wpc, chan, serq, sync, slock, map, cbs, wc, client, lcur, lsnap, attempt, red, sd, pubv>>
 
 \* `if callbacks.empty?`
 LAckEmpty ==
   /\ lpc = "ackempty"
   /\ lpc' = IF cbs[lcur] = <<>> THEN "ackdel" ELSE "loop"
-  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lcur, lsnap, lpost, attempt, red, spc, pubv>>
+  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lcur, lsnap, lpost, attempt, red, sd, pubv>>
 
 \* `@subscribe_callbacks.delete(chan)`
 LAckDel ==
   /\ lpc = "ackdel"
   /\ cbs' = [cbs EXCEPT ![lcur] = <<>>]
   /\ lpc' = "loop"
-  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, wc, client, lcur, lsnap, lpost, attempt, red, spc, pubv>>
+  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, wc, client, lcur, lsnap, lpost, attempt, red, sd, pubv>>
 
 \* next_event returns a message: SubscriberMap#broadcast copies the
 \* subscribers under @sync
@@ -478,7 +576,7 @@ LMessage ==
   /\ acks' = Tail(acks)
   /\ lpost' = {<<s, Head(acks)[3]>> : s \in map[Head(acks)[2]]}
   /\ lpc' = IF lpost' = {} THEN "loop" ELSE "msgpost"
-  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lcur, lsnap, attempt, rsub, connok, up, drops, spc, pubv>>
+  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lcur, lsnap, attempt, rsub, connok, up, drops, sd, pubv>>
 
 \* and posts an invoke_callback for each, outside the lock
 LMsgPost(x) ==
@@ -486,7 +584,7 @@ LMsgPost(x) ==
   /\ lpost' = lpost \ {x}
   /\ dl' = dl \cup {x}
   /\ lpc' = IF lpost' = {} THEN "loop" ELSE lpc
-  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lcur, lsnap, attempt, red, spc, pub, ppost, recv>>
+  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lcur, lsnap, attempt, red, sd, pub, ppost, recv>>
 
 \* next_event returns an "unsubscribe" that left no subscription, as the
 \* one of a shutdown does: the thread ends
@@ -495,38 +593,53 @@ LZero ==
   /\ acks' = Tail(acks)
   /\ client' = FALSE
   /\ lpc' = "dead"
-  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, lcur, lsnap, lpost, attempt, rsub, connok, up, drops, spc, pubv>>
+  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, lcur, lsnap, lpost, attempt, rsub, connok, up, drops, sd, pubv>>
 
 \* With #59023, Listener#reset takes @sync first
 LResetSync ==
-  /\ lpc = "rescue" /\ MergesCallbacks = "reset" /\ sync = None
+  /\ lpc = "rescue" /\ MergesAtReset /\ sync = None
   /\ sync' = LIS
   /\ lpc' = "reset"
-  /\ UNCHANGED <<wpc, chan, task, serq, slock, map, cbs, wc, client, lcur, lsnap, lpost, attempt, red, spc, pubv>>
+  /\ UNCHANGED <<wpc, chan, task, serq, slock, map, cbs, wc, client, lcur, lsnap, lpost, attempt, red, sd, pubv>>
 
 \* Listener#reset in the rescue of ConnectionError, under @subscription_lock
 LReset ==
   /\ slock = None
-  /\ IF MergesCallbacks = "reset"
+  /\ IF MergesAtReset
        THEN lpc = "reset" /\ cbs' = Pruned /\ sync' = None
        ELSE lpc = "rescue" /\ UNCHANGED <<cbs, sync>>
   /\ client' = FALSE
   /\ wc' = <<>>
   /\ lpc' = "retry"
-  /\ UNCHANGED <<wpc, chan, task, serq, slock, map, lcur, lsnap, lpost, attempt, red, spc, pubv>>
+  /\ UNCHANGED <<wpc, chan, task, serq, slock, map, lcur, lsnap, lpost, attempt, red, sd, pubv>>
 
 \* retry_connecting?, with its sleep, then `when_connected { resubscribe }`
-\* and retry; or the thread ends
+\* and retry; or the thread ends. With Stops = "flag" it first reads
+\* @stopping, and the block is added in a step of its own, after the sleep
 LRetry ==
   /\ lpc = "retry"
-  /\ IF GivesUp /\ attempt >= Attempts
+  /\ IF (GivesUp /\ attempt >= Attempts) \/ stopping
        THEN lpc' = "dead" /\ UNCHANGED <<attempt, wc>>
        ELSE /\ attempt' = IF GivesUp THEN attempt + 1 ELSE attempt
-            /\ wc' = Append(wc, <<"resub">>)
-            /\ lpc' = "connect"
-  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, client, lcur, lsnap, lpost, red, spc, pubv>>
+            /\ IF StopsByFlag
+                 THEN lpc' = "requeue" /\ UNCHANGED wc
+                 ELSE wc' = Append(wc, <<"resub">>) /\ lpc' = "connect"
+  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, client, lcur, lsnap, lpost, red, sd, pubv>>
 
-Listener == LConnect \/ LSentinel \/ LDrain \/ LSnap \/ LPrune \/ LResetSync \/ LResend \/ LFail \/ LAck \/ LAckEmpty \/ LAckDel \/ LMessage \/ LZero \/ LReset \/ LRetry
+LRequeue ==
+  /\ lpc = "requeue"
+  /\ wc' = Append(wc, <<"resub">>)
+  /\ lpc' = "connect"
+  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, client, lcur, lsnap, lpost, attempt, red, sd, pubv>>
+
+\* With Stops = "flag", the loop reads @stopping before each next_event,
+\* which returns after 60 seconds without an event, and ends
+LStop ==
+  /\ lpc = "loop" /\ stopping
+  /\ lpc' = "dead"
+  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lcur, lsnap, lpost, attempt, red, sd, pubv>>
+
+Listener == LConnect \/ LSetClient \/ LTakeSync \/ LTakeLock \/ LSentinel \/ LDrain \/ LSnap \/ LPrune \/ LResetSync \/ LResend \/ LFail \/ LAck \/ LAckEmpty \/ LAckDel \/ LMessage \/ LZero \/ LReset \/ LRetry \/ LRequeue \/ LStop
 
 (* ------------------------------- shutdown ------------------------------- *)
 
@@ -534,43 +647,54 @@ Listener == LConnect \/ LSentinel \/ LDrain \/ LSnap \/ LPrune \/ LResetSync \/ 
 \* was a thread
 SStart ==
   /\ Shutdown /\ spc = "off" /\ slock = None /\ MayLock
-  /\ \A T \in Tasks : task[T] \in {"none", "done"}
-  /\ \A s \in Subs : wpc[s] \in {"idle", "live", "gone"}
+  /\ \/ ShutdownAnytime
+     \/ /\ \A T \in Tasks : task[T] \in {"none", "done"}
+        /\ \A s \in Subs : wpc[s] \in {"idle", "live", "gone"}
   /\ IF lpc = "none"
-       THEN spc' = "done" /\ UNCHANGED slock
-       ELSE spc' = "wc" /\ slock' = SD
-  /\ UNCHANGED <<wpc, chan, task, serq, sync, map, cbs, wc, client, lis, red, pubv>>
+       THEN spc' = "done" /\ UNCHANGED <<slock, stopping>>
+       ELSE spc' = "wc" /\ slock' = SD /\ stopping' = StopsByFlag
+  /\ sgen' = gen
+  /\ UNCHANGED <<wpc, chan, task, serq, sync, map, cbs, wc, client, lis, red, gen, pubv>>
 
 SRead ==
   /\ spc = "wc"
-  /\ spc' = IF client THEN "send" ELSE "queue"
-  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lis, red, pubv>>
+  /\ spc' = IF client THEN "send" ELSE IF StopsByFlag THEN "wait" ELSE "queue"
+  /\ slock' = IF ~client /\ StopsByFlag THEN None ELSE slock
+  /\ UNCHANGED <<wpc, chan, task, serq, sync, map, cbs, wc, client, lis, red, stopping, gen, sgen, pubv>>
 
 \* The block runs at once: UNSUBSCRIBE from everything, and the client is
 \* forgotten. On a connection that has dropped the write raises, and
-\* shutdown with it, or it is lost
+\* shutdown with it, or it is lost. With Stops = "flag" shutdown rescues
+\* that, and the model also has a write that Redis never answers on a
+\* connection that does not fail, which the code as it is waits for forever
 SSend ==
   /\ spc = "send"
   /\ slock' = None
   /\ IF connok
-       THEN rsub' = {} /\ acks' = Append(acks, <<"zero">>) /\ client' = FALSE /\ spc' = "wait"
+       THEN /\ client' = FALSE /\ spc' = "wait"
+            /\ \/ rsub' = {} /\ acks' = Append(acks, <<"zero">>)
+               \/ StopsByFlag /\ UNCHANGED <<rsub, acks>>
        ELSE /\ UNCHANGED <<rsub, acks>>
-            /\ \/ spc' = "raised" /\ UNCHANGED client
-               \/ client' = FALSE /\ spc' = "wait"
-  /\ UNCHANGED <<wpc, chan, task, serq, sync, map, cbs, wc, lis, connok, up, drops, pubv>>
+            /\ IF StopsByFlag
+                 THEN spc' = "wait" /\ client' = FALSE
+                 ELSE \/ spc' = "raised" /\ UNCHANGED client
+                      \/ client' = FALSE /\ spc' = "wait"
+  /\ UNCHANGED <<wpc, chan, task, serq, sync, map, cbs, wc, lis, connok, up, drops, stopping, gen, sgen, pubv>>
 
 SQueue ==
   /\ spc = "queue"
   /\ wc' = Append(wc, <<"shutdown">>)
   /\ slock' = None
   /\ spc' = "wait"
-  /\ UNCHANGED <<wpc, chan, task, serq, sync, map, cbs, client, lis, red, pubv>>
+  /\ UNCHANGED <<wpc, chan, task, serq, sync, map, cbs, client, lis, red, stopping, gen, sgen, pubv>>
 
-\* `Thread.pass while @thread.alive?`
+\* `Thread.pass while @thread.alive?` reads @thread each time. With
+\* StopsByFlag, shutdown joins the thread it read under the lock
+CanReturn == lpc \in {"dead", "crashed"} \/ (StopsByFlag /\ gen # sgen)
 SWait ==
-  /\ spc = "wait" /\ lpc \in {"dead", "crashed"}
+  /\ spc = "wait" /\ CanReturn
   /\ spc' = "done"
-  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lis, red, pubv>>
+  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lis, red, stopping, gen, sgen, pubv>>
 
 Stop == SStart \/ SRead \/ SSend \/ SQueue \/ SWait
 
@@ -584,12 +708,12 @@ Drop(o) ==
   /\ drops' = drops + 1
   /\ connok' = FALSE /\ rsub' = {} /\ acks' = <<>>
   /\ up' = (up /\ ~o)
-  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lis, spc, pubv>>
+  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lis, sd, pubv>>
 
 Restore ==
   /\ ~up
   /\ up' = TRUE
-  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lis, rsub, acks, connok, drops, spc, pubv>>
+  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lis, rsub, acks, connok, drops, sd, pubv>>
 
 \* Server#broadcast to the first stream, by one thread, one after the
 \* other. Redis sends it to a connection that is subscribed; the async
@@ -604,14 +728,14 @@ Publish ==
        ELSE /\ sync = None
             /\ ppost' = {<<s, pub + 1>> : s \in map["a"]}
             /\ UNCHANGED acks
-  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lis, rsub, connok, up, drops, spc, dl, recv>>
+  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lis, rsub, connok, up, drops, sd, dl, recv>>
 
 \* and posts an invoke_callback for each, outside the lock
 PubPost(x) ==
   /\ x \in ppost
   /\ ppost' = ppost \ {x}
   /\ dl' = dl \cup {x}
-  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lis, red, spc, pub, recv>>
+  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lis, red, sd, pub, recv>>
 
 \* every step of Action Cable and of its clients
 Sys ==
@@ -639,9 +763,9 @@ Quiet ==
   /\ \A T \in Tasks : task[T] \in {"none", "done"}
   /\ \A s \in Subs : wpc[s] \in {"idle", "live", "gone"}
   /\ dl = {} /\ ppost = {}
-  /\ lpc \in {"none", "dead", "crashed"} \/ (lpc = "loop" /\ connok /\ acks = <<>>)
+  /\ lpc \in {"none", "dead", "crashed"} \/ (lpc = "loop" /\ connok /\ acks = <<>> /\ ~stopping)
   /\ spc \in {"off", "wait", "done", "raised"}
-  /\ spc = "wait" => lpc \notin {"dead", "crashed"}
+  /\ spc = "wait" => ~CanReturn
 
 Live(s) == wpc[s] = "live"
 \* the listener's thread waits for events on an open connection, or the

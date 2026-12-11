@@ -678,7 +678,7 @@ The pub/sub of Action Cable with the Redis and the async subscription adapters, 
 
 One step of the model is one critical section, or one read or write that the Ruby does outside any lock. Every `add_subscriber`, `remove_subscriber` and confirmation callback is a task of the "streamer" executor, a pool of up to ten threads that keeps no order between its tasks: posting a task is one step, and each critical section of the task is another. A task that waits for `@subscription_lock` keeps `@sync`, as in Ruby. `ensure_confirmation_sent` is four steps: the decrement, the read of the counter, the test of the flag, and the transmit with the write of the flag. Redis is the set of channels the listener's connection is subscribed to and the queue of what it has still to read from it, with one acknowledgement for each `SUBSCRIBE`, and one for an `UNSUBSCRIBE` that leaves no subscription.
 
-Four open pull requests are constants of the model, `FALSE` for the code as it is: `OrdersMap` is [#59969](https://github.com/rails/rails/pull/59969), `RestartResubscribes` is [#59043](https://github.com/rails/rails/pull/59043), `MergesCallbacks = "reset"` is [#59023](https://github.com/rails/rails/pull/59023) and `ClaimsConfirmation` is [#59751](https://github.com/rails/rails/pull/59751). `Races` is the set of unlocked windows of the listener's thread that other threads may enter. The code as it is has both, and the configurations name the ones they allow, so that each finding has a configuration with nothing else in it.
+Four open pull requests are constants of the model, `FALSE` for the code as it is: `OrdersMap` is [#59969](https://github.com/rails/rails/pull/59969), `RestartResubscribes` is [#59043](https://github.com/rails/rails/pull/59043), `MergesCallbacks = "reset"` is [#59023](https://github.com/rails/rails/pull/59023) and `ClaimsConfirmation` is [#59751](https://github.com/rails/rails/pull/59751). `Races` is the set of unlocked windows of the listener's thread that other threads may enter. The code as it is has both, and the configurations name the ones they allow, so that each finding has a configuration with nothing else in it. `ConnectsLocked`, `LocksCallbacks` and `Stops` are designs that are not in rails/rails, off in every configuration but those of "Listener fixes: designs checked", and `ShutdownAnytime` lets a shutdown start while tasks are queued or running.
 
 | Model action | Ruby |
 |---|---|
@@ -695,6 +695,7 @@ Four open pull requests are constants of the model, `FALSE` for the code as it i
 | `LFail`, `LResetSync`, `LReset`, `LRetry` | `next_event` or a command raises `ConnectionError`; `Listener#reset`, with #59023 under `@sync` too; `retry_connecting?`, then `when_connected { resubscribe }` and `retry`, or the thread ends |
 | `LZero` | the listener reads an `unsubscribe` that left no subscription, as the one of a shutdown does, and its thread ends |
 | `LPrune` | only with the design `MergesCallbacks = "resubscribe"`, which is not in rails/rails |
+| `LTakeSync`, `LTakeLock`, `LSetClient`, `LRequeue`, `LStop` | only with the designs of "Listener fixes: designs checked" below: the locks `listen` takes, its reads of `@stopping`, and `when_connected { resubscribe }` as a step after the sleep |
 | `SStart`, `SRead`, `SSend`, `SQueue`, `SWait` | `Listener#shutdown`: `@subscription_lock`, `when_connected`, the `UNSUBSCRIBE` and `@subscribed_client = nil`, and `Thread.pass while @thread.alive?` |
 | `Drop`, `Restore`, `Publish` | the listener's connection drops, with or without Redis becoming unreachable; Redis is back; `Server#broadcast` |
 | `map`, `sync` | `SubscriberMap` `@subscribers`, and who holds `@sync` |
@@ -768,7 +769,7 @@ Each was looked for in the open issues and pull requests of rails/rails on 2026-
 | `callbacks_race` | `Races = {"callbacks"}`, unsubscribes, #59969: `Confirmed` | violated in 35 states |
 | `shutdown_during_reconnect` | one subscription, a drop and a shutdown: `NoCrash` | violated in 22 states |
 | `shutdown_after_drop` | the same: `ShutdownEnds` | violated in 28 states |
-| `broadcast_order`, `async_broadcast_order` | one subscription and two broadcasts, Redis and async: `InOrder` | violated in 20 and 11 states |
+| `shutdown_while_connecting` | one subscription, `Races = {"when_connected"}` and a shutdown, no drop: `NoCrash` | violated in 14 states |
 
 #### Open: #59023 keeps the callback of a channel removed while the listener waits to reconnect
 
@@ -794,11 +795,17 @@ Each was looked for in the open issues and pull requests of rails/rails on 2026-
 
 `shutdown_after_drop`: the `UNSUBSCRIBE` of a shutdown is written to a connection that drops before Redis answers it. The listener connects again and resubscribes, and nothing tells it to stop: `Thread.pass while @thread.alive?` spins forever. The model also has that write raising in `shutdown`, which then does not wait.
 
-`listener_shutdown_test.rb` replays both, the second with a stand-in for Redis that takes the `UNSUBSCRIBE` and then drops.
+`shutdown_while_connecting`: the same error without any drop. The listener has written `@subscribed_client` and not yet emptied `@when_connected`, where the `SUBSCRIBE` of the first channel waits. `Listener#shutdown` finds a client, sends `UNSUBSCRIBE` and sets `@subscribed_client` to `nil`, and the block of that channel then calls it. It is the window of `when_connected_race`, at the first subscribe of a process and after any reconnect. The designs below were being checked when the model gave it.
 
-#### Open: broadcasts to one subscriber may arrive out of order
+`listener_shutdown_test.rb` replays the three, the second with a stand-in for Redis that takes the `UNSUBSCRIBE` and then drops.
 
-`broadcast_order`, `async_broadcast_order`: `SubscriberMap::Async#invoke_callback` posts one task for each subscriber and message to the executor, so two broadcasts to one stream may be transmitted to one client in either order, with both adapters. Nothing in the code or its documentation promises an order, so this is here as what the model says, not as a bug. `broadcast_order_test.rb` shows it with an executor that runs the newest task first, and counts it on the server's own executor: one of 20,000 broadcasts arrived before an earlier one in each of three runs, on Ruby 3.4.13. The serial executor of a connection orders only what goes through `perform_work`, which a stream with a callback of its own does and the default one does not. 8-1-stable posts `invoke_callback` to a pool of ten threads too. #59969 serializes `add_subscriber` and `remove_subscriber` and leaves `invoke_callback` as it is (`all_prs_broadcast_order`).
+#### Documented behaviour: broadcasts to one subscriber may arrive out of order
+
+| Configuration | Meaning | Result |
+|---|---|---|
+| `broadcast_order`, `async_broadcast_order` | one subscription and two broadcasts, Redis and async: `InOrder` | violated in 20 and 11 states |
+
+Action Cable makes no promise about the order of the broadcasts to one stream, and rails/rails is documenting that they can arrive out of order. This is not a finding: the configurations stay as what the model says about it. `SubscriberMap::Async#invoke_callback` posts one task for each subscriber and message to the executor, so two broadcasts to one stream may be transmitted to one client in either order, with both adapters. `broadcast_order_test.rb` shows it with an executor that runs the newest task first, and counts it on the server's own executor: one of 20,000 broadcasts arrived before an earlier one in each of three runs, on Ruby 3.4.13. The serial executor of a connection orders only what goes through `perform_work`, which a stream with a callback of its own does and the default one does not. 8-1-stable posts `invoke_callback` to a pool of ten threads too. #59969 serializes `add_subscriber` and `remove_subscriber` and leaves `invoke_callback` as it is (`all_prs_broadcast_order`).
 
 #### The four pull requests together
 
@@ -809,10 +816,65 @@ Each was looked for in the open issues and pull requests of rails/rails on 2026-
 | `all_prs_settle` | the four changes, rejections, unsubscribes at any time, two drops, an outage and a shutdown: `Settles` | holds, 1,196,201 states |
 | `all_prs_races`, `all_prs_callbacks_race` | the four changes with the windows of `Races` | `Listening` and `Confirmed` violated |
 | `all_prs_shutdown`, `all_prs_shutdown_crash` | the four changes, a drop and a shutdown | `ShutdownEnds` and `NoCrash` violated |
+| `all_prs_shutdown_while_connecting` | the four changes, a shutdown while the listener connects | `NoCrash` violated |
 | `all_prs_broadcast_order` | the four changes, two broadcasts | `InOrder` violated |
 
 The four compose. Each closes what it says it closes, none reopens what another closes, and together they add no wait that does not end: #59023 has `reset` take `@sync` and then `@subscription_lock`, the order of `add_subscriber`, and #59969's serial execution holds neither lock while it waits (`all_prs_settle`). In Ruby, the changes of the four to `actioncable/lib` apply to `799ca3a1988` together, and the tests of each pull request pass on that tree and fail on `799ca3a1988`. What stays open with all four is the section above: the windows of the listener, the two shutdowns, the callback of a channel removed while the listener waits to reconnect, and a listener that gave up.
 
-The Ruby tests were run against `799ca3a1988` with Ruby 3.4.13, through `ruby -Itest`, not `bin/test`. All five pass there; each asserts a hazard, so it passes while that exists. `listener_gives_up_test.rb` needs a Redis server; the others use stand-ins for it (`listener_fakes.rb`), after the ones of `ListenerReconnection` in rails/rails. No test here is for the double confirmation or the leak, which have tests in #59751 and #59969.
+#### Listener fixes: designs checked
+
+Four designs for what is open without a pull request, none of them in rails/rails. Each is a constant of the model, off by default, and the findings above stay open. They were designed against `799ca3a1988` with the four pull requests applied, and `listener_fixes.diff` is the Ruby of the four together on that tree. Every new step is an action of its own: each lock the listener takes, each command it sends, each read of `@stopping`, and each post.
+
+| Design | Constant | Ruby | Closes |
+|---|---|---|---|
+| the connect under the locks | `ConnectsLocked = "sync"` | `Listener#listen` takes `@sync` and then `@subscription_lock`, subscribes to `INTERNAL_CHANNEL`, writes `@subscribed_client` and empties `@when_connected`, and leaves both. `resubscribe` takes no lock | `when_connected_race`, `when_connected_race_unsubscribe`, `sentinel_race`, `shutdown_while_connecting` |
+| the callbacks under the lock | `LocksCallbacks` | the listener shifts, tests and deletes under `@subscription_lock`, and posts the callbacks once it has left it | `callbacks_race` |
+| shutdown by a flag | `Stops = "flag"` | `Listener#shutdown` sets `@stopping` under `@subscription_lock`, sends `UNSUBSCRIBE` only if there is a client, rescues `ConnectionError`, and joins the thread it read under the lock. The listener reads `@stopping` before it waits to reconnect, under `@subscription_lock` before it writes `@subscribed_client`, and before each `next_event`. `ensure_listener_running` clears it when it replaces a dead thread | `shutdown_during_reconnect`, `shutdown_after_drop` |
+| the callbacks merged at the resubscribe | `MergesCallbacks = "both"` | `resubscribe` drops and merges the callbacks as #59023's `reset` does, under the locks `listen` holds | `stale_confirmation_in_backoff` |
+
+The lock order is `@sync` and then `@subscription_lock`, in `add_subscriber` and `remove_subscriber`, in #59023's `reset`, and now in `listen`. The listener takes `@subscription_lock` alone for a callback, and `shutdown` takes it alone and joins outside it. Nothing takes `@sync` while it holds `@subscription_lock`.
+
+| Configuration | Meaning | Result |
+|---|---|---|
+| `fix_connect`, `fix_connect_unsubscribe`, `fix_connect_sentinel` | the first design with the four pull requests and both windows of `Races`, in the settings of `when_connected_race`, `when_connected_race_unsubscribe` and `sentinel_race` | hold, 115, 255 and 14,247 states |
+| `fix_connect_settle` | the same with unsubscribes and a drop: `Settles` | holds, 96,176 states |
+| `fix_connect_without_prs` | the first design alone on the code as it is, two streams, unsubscribes and a drop: `Listening`, `NoIdleChannel`, `StaysListening`, `NoCrash` | holds, 285,905 states |
+| `fix_order`, `fix_order_sentinel` | not chosen: only the internal subscription before the write of `@subscribed_client`, without a lock | `Listening` violated; `StaysListening` holds, 19,859 states |
+| `fix_lock_settle` | not chosen: `@subscription_lock` alone around the connect, and `resubscribe` takes `@sync` inside it | `Settles` violated |
+| `fix_callbacks`, `fix_callbacks_without_prs` | the second design in the setting of `callbacks_race`, with the four pull requests and without | hold, 6,720 and 10,875 states |
+| `fix_flag`, `fix_flag_without_prs` | the third design in the setting of the two shutdowns, with the four pull requests and without: `NoCrash`, `ShutdownEnds` | hold, 739 and 799 states |
+| `fix_flag_while_connecting` | the third design without the first, a shutdown while the listener connects | `NoCrash` violated |
+| `fix_flag_connect` | the first and the third, a drop, and a shutdown at any moment | holds, 3,485 states |
+| `fix_guard_crash`, `fix_guard` | not chosen: `resubscribe` sends nothing when `@subscribed_client` is `nil` | `NoCrash` holds, 723 states; `ShutdownEnds` violated |
+| `fix_connect_backoff` | the first two designs, unsubscribes while the listener waits to reconnect | `Confirmed` violated |
+| `fix_merge_backoff` | the same with the fourth | holds, 62,800 states |
+| `fix_merge_without_connect` | the fourth without the first | `NoIdleChannel` violated |
+| `fixes`, `fixes_two_streams` | the four designs and the four pull requests, both windows, rejections, unsubscribes at any time, a drop and an outage, one stream and two: every property but `StaysListening` and `InOrder` | hold, 368,759 and 1,037,801 states |
+| `fixes_drops` | the same with two drops, no rejection and no outage | holds, 195,706 states |
+| `fixes_shutdown` | the same with one drop and a shutdown at any moment, tasks queued or running | holds, 499,546 states |
+| `fixes_settle` | the same with an outage: `Settles` | holds, 932,170 states |
+| `fixes_merge_at_resubscribe` | as `fixes`, with the callbacks merged in `resubscribe` only | holds, 340,585 states |
+| `fixes_without_prs` | the designs on the code as it is, unsubscribes, a drop and a shutdown at any moment: every property of `main`, `Confirmed` and `StaysListening` | holds, 795,798 states |
+| `fixes_never_give_up` | as `fixes` without rejections, a listener that retries forever, and `StaysListening` | holds, 120,305 states |
+| `fixes_gives_up` | as `gives_up` with the four designs | `StaysListening` violated |
+
+- **The connect under the locks** closes three findings because `add_channel`, `remove_channel` and `shutdown` read `@subscribed_client` and add to `@when_connected` under `@subscription_lock`, and the listener now writes the one and empties the other under it too. A command is either in `@when_connected` before the listener empties it, or finds the client after the internal subscription was sent. `@sync` is taken first because `resubscribe`, which runs from `@when_connected`, reads `@subscribers`: with `@subscription_lock` alone, `resubscribe` waits for `@sync` while a `remove_subscriber` that holds it waits for `@subscription_lock`, and neither ends (`fix_lock_settle`). Moving the internal subscription before the write of `@subscribed_client`, without a lock, closes `sentinel_race` and nothing else (`fix_order`). The design needs none of the four pull requests. With #59043, the `resubscribe` that `ensure_listener_running` queues runs in the listener under both locks, as the one of a reconnect does.
+- **The callbacks under the lock** needs none of them either. The posts stay outside the lock, so a callback that runs in the listener's thread, as with an executor that runs its tasks inline, cannot wait for a lock the listener holds.
+- **Shutdown by a flag.** A guard in `resubscribe` closes the `NoMethodError` and leaves the shutdown that never returns (`fix_guard`): nothing tells a listener that reconnects to stop. The flag does, and `shutdown` no longer queues a block, so no block of `@when_connected` runs after the client was forgotten. It needs the first design: without it, a shutdown between the listener's write of `@subscribed_client` and the end of its loop over `@when_connected` still ends the thread with `NoMethodError` (`fix_flag_while_connecting`). That is `shutdown_while_connecting`, which this work found: the error of `shutdown_during_reconnect` without any drop, on the code as it is and with the four pull requests. The first design alone leaves `shutdown_during_reconnect` open. `shutdown` waits for a listener that sleeps before it reconnects until that sleep ends, and for one whose `UNSUBSCRIBE` Redis does not answer until `next_event` returns, which it does after 60 seconds.
+- **The callbacks merged at the resubscribe** is `merges_at_resubscribe` with the window shut by the first design, which that design was waiting for. #59023's `reset` may stay as it is (`fixes`) or go back to what it was (`fixes_merge_at_resubscribe`).
+- **A listener that gave up** stays open (`fixes_gives_up`): none of the designs restarts it. `fixes_never_give_up` is the listener #58939 asks about.
+
+`fixes_settle` with rejections too holds in 2,243,438 states, and `fixes_two_streams` with a shutdown at any moment in 7,951,385. Both were checked once with manyan and are not in `bin/check`.
+
+In Ruby, `listener_fixes.diff` applies to `799ca3a1988` with the changes of the four pull requests to `actioncable/lib`. On that tree:
+
+- `listener_fixes_test.rb`, nine tests with the stand-ins for Redis, passes. Each test holds the listener or a task where the finding it is for needs it, and each fails without the diff.
+- `listener_fixes_redis_test.rb`, five tests against a Redis server (8.10) with the server's own executor, passed in each of six runs: a shutdown while the listener waits to reconnect, forty shutdowns at moments after the first subscribe, twenty shutdowns as the connection is killed, channels added and removed while the listener waits to reconnect, and 360 subscribes and unsubscribes from six threads while the connection is killed every 50 ms, after which every subscription that stays is confirmed and gets a broadcast. Without the diff the first fails with the `NoMethodError` and the others pass: they do not reach the windows, which the stand-ins do.
+- The tests of rails/rails pass: `subscription_adapter/redis_test.rb` and the versions of it in #59023 and #59043 against that server, `subscriber_map_test.rb` and #59969's, `async_test.rb`, the stream, rejection, base and broadcasting tests of `test/channel` with the versions of #59751 and #59969, and `server/base_test.rb` and `server/broadcasting_test.rb`. `client_test.rb` was not run.
+- `listener_races_test.rb`, `listener_shutdown_test.rb` and `stale_confirmation_test.rb` no longer pass, as they should not. Where one holds `add_channel` or the listener and waits for the other to go on, the other now waits for the lock, and the test stops there. `listener_gives_up_test.rb` gives what it gives with the four pull requests.
+
+What the designs were not checked for, besides what is not modelled below: `Server#restart` shuts the executor down before the adapter, so a listener that posts a callback in between posts to an executor that is shut down. `Thread#join` raises in `shutdown` what ended the thread, which `Thread.pass while @thread.alive?` did not. A listener's thread that is killed, or that ends with an error other than `ConnectionError`, leaves its locks, and is replaced by the next new channel as before. The listener now holds `@sync` while it writes to Redis after a connect, so `broadcast`, `add_subscriber` and `remove_subscriber` wait for those writes; `add_channel` already writes under both locks. A subscriber added after `shutdown` set `@stopping` and before the thread ends is tracked by a listener that then stops, which `Server#restart` discards. Two shutdowns at once, and the PostgreSQL adapter, whose listener these do not touch.
+
+The Ruby tests were run against `799ca3a1988` with Ruby 3.4.13, through `ruby -Itest`, not `bin/test`. The five that replay a finding pass there; each asserts a hazard, so it passes while that exists. `listener_fixes_test.rb` and `listener_fixes_redis_test.rb` are for the designs above and fail there. `listener_gives_up_test.rb` needs a Redis server; the others use stand-ins for it (`listener_fakes.rb`), after the ones of `ListenerReconnection` in rails/rails. No test here is for the double confirmation or the leak, which have tests in #59751 and #59969.
 
 Not modelled: the PostgreSQL adapter; NIO, the WebSocket driver, the heartbeat, and `Server#restart` beyond `Listener#shutdown`: the executor and the worker pool are never shut down here, and a shutdown starts only once no task is left; a channel that streams more than once, or that calls `stream_from` or `stop_stream_from` in an action, where the confirmation and the streams of one subscription race in more ways; a subscription that subscribes again after it left, and more than two subscriptions; a connection that closes while `subscribe_to_channel` runs, which the serial executor of the socket orders; `transmit` on a closed socket, and the order of a confirmation among the other frames of a client; the internal channel of a connection (`subscribe_to_internal_channel`), which goes through the same map; a `SUBSCRIBE` or `UNSUBSCRIBE` that raises in a task of the executor, beyond its being lost; exceptions in callbacks; Redis itself beyond one connection that drops: a command it rejects, a slow acknowledgement, `next_event`'s timeout, sentinels; `@reconnect_attempt` written by `listen` and by `ensure_listener_running` at once; a listener thread that is killed; the window in which a thread that gave up is still `alive?`; a broadcast from two threads at once; and memory visibility on Rubies without a GVL, where the unlocked reads of the listener may see older values than the model allows.
