@@ -55,9 +55,10 @@
                     and resubscribe takes no lock. With "lock" and "sync"
                     the "when_connected" window of Races assumes nothing:
                     the locks decide
-   LocksCallbacks   the listener shifts, tests and deletes under
-                    @subscription_lock, and posts the callbacks once it
-                    has left it
+   LocksCallbacks   the listener, once next_event has returned an
+                    acknowledgement, takes @subscription_lock, shifts,
+                    tests and deletes under it, and posts the callbacks
+                    once it has left it
    Stops            "unsubscribe" for the code as it is. "guard":
                     resubscribe sends nothing when @subscribed_client is
                     nil. "flag": Listener#shutdown sets @stopping under
@@ -102,6 +103,9 @@ StopsByFlag == Stops = "flag"
 MergesAtReset == MergesCallbacks \in {"reset", "both"}
 MergesAtResubscribe == MergesCallbacks \in {"resubscribe", "both"}
 TakesLock == ConnectsLocked \in {"lock", "sync"}
+\* Where the listener's thread is while it waits in next_event. With
+\* Stops = "flag" it gets there from "loop" by a read of @stopping
+Waiting == IF StopsByFlag THEN "next" ELSE "loop"
 Stream(s) == IF s = "s2" /\ ~SameStream THEN "b" ELSE "a"
 Streams == {"a", "b"}
 \* add: SubscriberMap#add_subscriber. remove: #remove_subscriber. confirm:
@@ -524,7 +528,7 @@ LResend ==
 
 \* next_event raises ConnectionError
 LFail ==
-  /\ lpc = "loop" /\ ~connok
+  /\ lpc = Waiting /\ ~connok
   /\ lpc' = "rescue"
   /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lcur, lsnap, lpost, attempt, red, sd, pubv>>
 
@@ -534,18 +538,32 @@ AfterAck == IF "callbacks" \in Races /\ ~LocksCallbacks THEN "ackempty" ELSE "lo
 
 \* next_event returns the acknowledgement of a SUBSCRIBE: the first entry
 \* of the channel's callbacks is shifted and posted
+\* With LocksCallbacks, next_event only returns it here: the listener
+\* has the event whatever becomes of the connection, and LAckLock follows
 LAck ==
-  /\ lpc = "loop" /\ connok /\ acks # <<>> /\ Head(acks)[1] = "sub"
-  /\ LocksCallbacks => slock = None
+  /\ lpc = Waiting /\ connok /\ acks # <<>> /\ Head(acks)[1] = "sub"
   /\ LET c == Head(acks)[2]
          now == IF cbs[c] = <<>> THEN {} ELSE Head(cbs[c])
          rest == IF cbs[c] = <<>> THEN <<>> ELSE Tail(cbs[c]) IN
      /\ acks' = Tail(acks)
-     /\ cbs' = [cbs EXCEPT ![c] = rest]
-     /\ lpost' = {<<"confirm", s>> : s \in now}
      /\ lcur' = c
-     /\ lpc' = IF now # {} THEN "ackpost" ELSE AfterAck
+     /\ IF LocksCallbacks
+          THEN lpc' = "acklock" /\ UNCHANGED <<cbs, lpost>>
+          ELSE /\ cbs' = [cbs EXCEPT ![c] = rest]
+               /\ lpost' = {<<"confirm", s>> : s \in now}
+               /\ lpc' = IF now # {} THEN "ackpost" ELSE AfterAck
   /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, wc, client, lsnap, attempt, rsub, connok, up, drops, sd, pubv>>
+
+\* With LocksCallbacks: under @subscription_lock, the shift, the test and
+\* the delete
+LAckLock ==
+  /\ lpc = "acklock" /\ slock = None
+  /\ LET now == IF cbs[lcur] = <<>> THEN {} ELSE Head(cbs[lcur])
+         rest == IF cbs[lcur] = <<>> THEN <<>> ELSE Tail(cbs[lcur]) IN
+     /\ cbs' = [cbs EXCEPT ![lcur] = rest]
+     /\ lpost' = {<<"confirm", s>> : s \in now}
+     /\ lpc' = IF now # {} THEN "ackpost" ELSE "loop"
+  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, wc, client, lcur, lsnap, attempt, red, sd, pubv>>
 
 \* `@executor.post(&next_callback)`, and with #59023 one post for each
 \* callback of the entry
@@ -572,7 +590,7 @@ LAckDel ==
 \* next_event returns a message: SubscriberMap#broadcast copies the
 \* subscribers under @sync
 LMessage ==
-  /\ lpc = "loop" /\ connok /\ acks # <<>> /\ Head(acks)[1] = "msg" /\ sync = None
+  /\ lpc = Waiting /\ connok /\ acks # <<>> /\ Head(acks)[1] = "msg" /\ sync = None
   /\ acks' = Tail(acks)
   /\ lpost' = {<<s, Head(acks)[3]>> : s \in map[Head(acks)[2]]}
   /\ lpc' = IF lpost' = {} THEN "loop" ELSE "msgpost"
@@ -589,7 +607,7 @@ LMsgPost(x) ==
 \* next_event returns an "unsubscribe" that left no subscription, as the
 \* one of a shutdown does: the thread ends
 LZero ==
-  /\ lpc = "loop" /\ connok /\ acks # <<>> /\ Head(acks)[1] = "zero" /\ slock = None
+  /\ lpc = Waiting /\ connok /\ acks # <<>> /\ Head(acks)[1] = "zero" /\ slock = None
   /\ acks' = Tail(acks)
   /\ client' = FALSE
   /\ lpc' = "dead"
@@ -632,14 +650,21 @@ LRequeue ==
   /\ lpc' = "connect"
   /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, client, lcur, lsnap, lpost, attempt, red, sd, pubv>>
 
-\* With Stops = "flag", the loop reads @stopping before each next_event,
-\* which returns after 60 seconds without an event, and ends
+\* With Stops = "flag", `until @stopping`: the read before each
+\* next_event. The thread ends, or goes on to wait for an event
 LStop ==
-  /\ lpc = "loop" /\ stopping
-  /\ lpc' = "dead"
+  /\ lpc = "loop" /\ StopsByFlag
+  /\ lpc' = IF stopping THEN "dead" ELSE "next"
   /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lcur, lsnap, lpost, attempt, red, sd, pubv>>
 
-Listener == LConnect \/ LSetClient \/ LTakeSync \/ LTakeLock \/ LSentinel \/ LDrain \/ LSnap \/ LPrune \/ LResetSync \/ LResend \/ LFail \/ LAck \/ LAckEmpty \/ LAckDel \/ LMessage \/ LZero \/ LReset \/ LRetry \/ LRequeue \/ LStop
+\* and next_event returns nil after 60 seconds without an event. Only a
+\* shutdown makes that a step: otherwise the thread is back where it was
+LTimeout ==
+  /\ lpc = "next" /\ stopping
+  /\ lpc' = "loop"
+  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lcur, lsnap, lpost, attempt, red, sd, pubv>>
+
+Listener == LConnect \/ LSetClient \/ LTakeSync \/ LTakeLock \/ LSentinel \/ LDrain \/ LSnap \/ LPrune \/ LResetSync \/ LResend \/ LFail \/ LAck \/ LAckLock \/ LAckEmpty \/ LAckDel \/ LMessage \/ LZero \/ LReset \/ LRetry \/ LRequeue \/ LStop \/ LTimeout
 
 (* ------------------------------- shutdown ------------------------------- *)
 
@@ -763,14 +788,14 @@ Quiet ==
   /\ \A T \in Tasks : task[T] \in {"none", "done"}
   /\ \A s \in Subs : wpc[s] \in {"idle", "live", "gone"}
   /\ dl = {} /\ ppost = {}
-  /\ lpc \in {"none", "dead", "crashed"} \/ (lpc = "loop" /\ connok /\ acks = <<>> /\ ~stopping)
+  /\ lpc \in {"none", "dead", "crashed"} \/ (lpc = Waiting /\ connok /\ acks = <<>> /\ ~stopping)
   /\ spc \in {"off", "wait", "done", "raised"}
   /\ spc = "wait" => ~CanReturn
 
 Live(s) == wpc[s] = "live"
 \* the listener's thread waits for events on an open connection, or the
 \* adapter has no listener
-Listens == IF Redis THEN lpc = "loop" ELSE TRUE
+Listens == IF Redis THEN lpc = Waiting ELSE TRUE
 Running == Quiet /\ spc = "off" /\ Listens
 
 \* No subscription is sent confirm_subscription twice
