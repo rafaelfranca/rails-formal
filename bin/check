@@ -196,21 +196,21 @@ check action_cable/pubsub PubSub async                           pass
 check action_cable/pubsub PubSub settles                         pass
 check action_cable/pubsub PubSub confirmed_once                  pass
 check action_cable/pubsub PubSub async_confirmed_once            pass
+check action_cable/pubsub PubSub no_leak                         pass
+check action_cable/pubsub PubSub async_no_leak                   pass
+check action_cable/pubsub PubSub confirmed_after_drops           pass
 # fixed bugs, replayed
 check action_cable/pubsub PubSub before_59751                    violation ConfirmedOnce
-# what is open in it, and the pull request that closes each
-check action_cable/pubsub PubSub rejected_keeps_stream           violation NoLeak
-check action_cable/pubsub PubSub unsubscribed_keeps_stream       violation NoLeak
-check action_cable/pubsub PubSub async_rejected_keeps_stream     violation NoLeak
-check action_cable/pubsub PubSub with_59969                      pass
-check action_cable/pubsub PubSub async_with_59969                pass
-check action_cable/pubsub PubSub stale_confirmation              violation Confirmed
-check action_cable/pubsub PubSub with_59023                      pass
+check action_cable/pubsub PubSub before_59969                    violation NoLeak
+check action_cable/pubsub PubSub before_59969_unsubscribe        violation NoLeak
+check action_cable/pubsub PubSub before_59969_async              violation NoLeak
+check action_cable/pubsub PubSub before_59023                    violation Confirmed
+check action_cable/pubsub PubSub before_59023_in_backoff         violation Confirmed
+# what is open in it, and the pull request that closes it
 check action_cable/pubsub PubSub restart_forgets_channels        violation Listening
 check action_cable/pubsub PubSub with_59043                      pass
 check action_cable/pubsub PubSub gives_up                        violation StaysListening
 # what is open and has no pull request
-check action_cable/pubsub PubSub stale_confirmation_in_backoff   violation Confirmed
 check action_cable/pubsub PubSub when_connected_race             violation Listening
 check action_cable/pubsub PubSub when_connected_race_unsubscribe violation NoIdleChannel
 check action_cable/pubsub PubSub sentinel_race                   violation StaysListening
@@ -218,27 +218,27 @@ check action_cable/pubsub PubSub callbacks_race                  violation Confi
 check action_cable/pubsub PubSub shutdown_during_reconnect       violation NoCrash
 check action_cable/pubsub PubSub shutdown_after_drop             violation ShutdownEnds
 check action_cable/pubsub PubSub shutdown_while_connecting       violation NoCrash
-# the three open pull requests together
-check action_cable/pubsub PubSub all_prs                         pass
-check action_cable/pubsub PubSub all_prs_two_streams             pass
-check action_cable/pubsub PubSub all_prs_async                   pass
-check action_cable/pubsub PubSub all_prs_settle                  pass
-check action_cable/pubsub PubSub all_prs_races                   violation Listening
-check action_cable/pubsub PubSub all_prs_callbacks_race          violation Confirmed
-check action_cable/pubsub PubSub all_prs_shutdown                violation ShutdownEnds
-check action_cable/pubsub PubSub all_prs_shutdown_crash          violation NoCrash
-check action_cable/pubsub PubSub all_prs_shutdown_while_connecting violation NoCrash
+# the open pull request with the rest of the code as it is
+check action_cable/pubsub PubSub with_59043_leaves               pass
+check action_cable/pubsub PubSub with_59043_two_streams          pass
+check action_cable/pubsub PubSub with_59043_drops                pass
+check action_cable/pubsub PubSub with_59043_async                pass
+check action_cable/pubsub PubSub with_59043_settle               pass
+check action_cable/pubsub PubSub with_59043_races                violation Listening
+check action_cable/pubsub PubSub with_59043_callbacks_race       violation Confirmed
+check action_cable/pubsub PubSub with_59043_shutdown             violation ShutdownEnds
+check action_cable/pubsub PubSub with_59043_shutdown_crash       violation NoCrash
+check action_cable/pubsub PubSub with_59043_shutdown_while_connecting violation NoCrash
 # documented behaviour: no order between the broadcasts of a stream
 check action_cable/pubsub PubSub broadcast_order                 violation InOrder
 check action_cable/pubsub PubSub async_broadcast_order           violation InOrder
-check action_cable/pubsub PubSub all_prs_broadcast_order         violation InOrder
-# designs that are not in rails/rails
-check action_cable/pubsub PubSub merges_at_resubscribe           pass
-# the listener connects under @sync and @subscription_lock, and what does not do
+check action_cable/pubsub PubSub with_59043_broadcast_order      violation InOrder
+# designs that are not in rails/rails: the listener connects under @sync and @subscription_lock, and what does not do
 check action_cable/pubsub PubSub fix_connect                     pass
 check action_cable/pubsub PubSub fix_connect_unsubscribe         pass
 check action_cable/pubsub PubSub fix_connect_sentinel            pass
 check action_cable/pubsub PubSub fix_connect_settle              pass
+check action_cable/pubsub PubSub fix_connect_backoff             pass
 check action_cable/pubsub PubSub fix_connect_without_prs         pass
 check action_cable/pubsub PubSub fix_order                       violation Listening
 check action_cable/pubsub PubSub fix_order_sentinel              pass
@@ -253,17 +253,12 @@ check action_cable/pubsub PubSub fix_flag_connect                pass
 check action_cable/pubsub PubSub fix_flag_while_connecting       violation NoCrash
 check action_cable/pubsub PubSub fix_guard_crash                 pass
 check action_cable/pubsub PubSub fix_guard                       violation ShutdownEnds
-# resubscribe drops and merges the callbacks
-check action_cable/pubsub PubSub fix_connect_backoff             violation Confirmed
-check action_cable/pubsub PubSub fix_merge_backoff               pass
-check action_cable/pubsub PubSub fix_merge_without_connect       violation NoIdleChannel
-# the four designs together, with the three open pull requests
+# the three designs together, with the open pull request
 check action_cable/pubsub PubSub fixes                           pass
 check action_cable/pubsub PubSub fixes_two_streams               pass
 check action_cable/pubsub PubSub fixes_drops                     pass
 check action_cable/pubsub PubSub fixes_shutdown                  pass
 check action_cable/pubsub PubSub fixes_settle                    pass
-check action_cable/pubsub PubSub fixes_merge_at_resubscribe      pass
 check action_cable/pubsub PubSub fixes_without_prs               pass
 check action_cable/pubsub PubSub fixes_never_give_up             pass
 check action_cable/pubsub PubSub fixes_gives_up                  violation StaysListening

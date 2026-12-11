@@ -111,24 +111,39 @@
                      logger&.error "Failed to reconnect to Redis after #{@reconnect_attempt} attempts."
                    end
                  end
-@@ -216,10 +247,18 @@
+@@ -216,24 +247,20 @@
                true
              end
  
 +            # Runs from `@when_connected`, with `@sync` and `@subscription_lock`
 +            # held by `listen`.
              def resubscribe
+-              # Lock order matches `add_subscriber` -> `add_channel`: `@sync`
+-              # first, then `@subscription_lock`.
 -              channels = @sync.synchronize do
--                @subscribers.keys
--              end
-+              # One SUBSCRIBE is sent per channel still in `@subscribers`, so drop
-+              # the confirmations of channels that no longer have subscribers:
-+              # they must not consume the acknowledgement of a later subscribe.
-+              # Merge each remaining channel's pending confirmations into a
-+              # single entry so one resubscribe acknowledgement runs them all.
+-                @subscription_lock.synchronize do
+-                  # This runs once the listener is connected again, so it sees
+-                  # every subscriber that left or came while it was away. Only
+-                  # one SUBSCRIBE is sent per channel still in `@subscribers`:
+-                  # drop the confirmations of the other channels, so they can't
+-                  # consume the acknowledgement of a later subscribe, and merge
+-                  # each channel's pending confirmations into one entry, which
+-                  # that single acknowledgement runs.
+-                  @subscribe_callbacks.select! { |channel, _| @subscribers.key?(channel) }
+-                  @subscribe_callbacks.transform_values! { |callbacks| [callbacks.flatten.compact] }
+-                end
++              # This runs once the listener is connected again, so it sees
++              # every subscriber that left or came while it was away. Only
++              # one SUBSCRIBE is sent per channel still in `@subscribers`:
++              # drop the confirmations of the other channels, so they can't
++              # consume the acknowledgement of a later subscribe, and merge
++              # each channel's pending confirmations into one entry, which
++              # that single acknowledgement runs.
 +              @subscribe_callbacks.select! { |channel, _| @subscribers.key?(channel) }
 +              @subscribe_callbacks.transform_values! { |callbacks| [callbacks.flatten.compact] }
-+
+ 
+-                @subscribers.keys
+-              end
 +              channels = @subscribers.keys
                @subscribed_client.call("subscribe", *channels) unless channels.empty?
              end
