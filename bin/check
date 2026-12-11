@@ -186,4 +186,49 @@ check active_support/parallelization Parallelization before_60363_early_stop    
 check active_support/parallelization Parallelization before_60363_early_stop_stealing     violation temporal
 check active_support/parallelization Parallelization before_60363_silent                  violation NoSilentSkip
 check active_support/parallelization Parallelization before_60363_silent_stealing         violation NoSilentSkip
+# the code as it is, without what is open below
+check action_cable/pubsub PubSub main                            pass
+check action_cable/pubsub PubSub two_streams                     pass
+check action_cable/pubsub PubSub drop                            pass
+check action_cable/pubsub PubSub never_gives_up                  pass
+check action_cable/pubsub PubSub shutdown                        pass
+check action_cable/pubsub PubSub async                           pass
+check action_cable/pubsub PubSub settles                         pass
+# what is open in it, and the pull request that closes each
+check action_cable/pubsub PubSub double_confirmation             violation ConfirmedOnce
+check action_cable/pubsub PubSub with_59751                      pass
+check action_cable/pubsub PubSub async_with_59751                pass
+check action_cable/pubsub PubSub rejected_keeps_stream           violation NoLeak
+check action_cable/pubsub PubSub unsubscribed_keeps_stream       violation NoLeak
+check action_cable/pubsub PubSub async_rejected_keeps_stream     violation NoLeak
+check action_cable/pubsub PubSub with_59969                      pass
+check action_cable/pubsub PubSub async_with_59969                pass
+check action_cable/pubsub PubSub stale_confirmation              violation Confirmed
+check action_cable/pubsub PubSub with_59023                      pass
+check action_cable/pubsub PubSub restart_forgets_channels        violation Listening
+check action_cable/pubsub PubSub with_59043                      pass
+check action_cable/pubsub PubSub gives_up                        violation StaysListening
+# what is open and has no pull request
+check action_cable/pubsub PubSub stale_confirmation_in_backoff   violation Confirmed
+check action_cable/pubsub PubSub when_connected_race             violation Listening
+check action_cable/pubsub PubSub when_connected_race_unsubscribe violation NoIdleChannel
+check action_cable/pubsub PubSub sentinel_race                   violation StaysListening
+check action_cable/pubsub PubSub callbacks_race                  violation Confirmed
+check action_cable/pubsub PubSub shutdown_during_reconnect       violation NoCrash
+check action_cable/pubsub PubSub shutdown_after_drop             violation ShutdownEnds
+check action_cable/pubsub PubSub broadcast_order                 violation InOrder
+check action_cable/pubsub PubSub async_broadcast_order           violation InOrder
+# the four pull requests together
+check action_cable/pubsub PubSub all_prs                         pass
+check action_cable/pubsub PubSub all_prs_two_streams             pass
+check action_cable/pubsub PubSub all_prs_async                   pass
+check action_cable/pubsub PubSub all_prs_settle                  pass
+check action_cable/pubsub PubSub all_prs_races                   violation Listening
+check action_cable/pubsub PubSub all_prs_callbacks_race          violation Confirmed
+check action_cable/pubsub PubSub all_prs_shutdown                violation ShutdownEnds
+check action_cable/pubsub PubSub all_prs_shutdown_crash          violation NoCrash
+check action_cable/pubsub PubSub all_prs_broadcast_order         violation InOrder
+# a design that is not in rails/rails
+check action_cable/pubsub PubSub merges_at_resubscribe           pass
+
 exit $status
