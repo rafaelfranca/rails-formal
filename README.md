@@ -648,3 +648,143 @@ What this check leaves out, beyond the list at the end of this section: an excep
 The Ruby tests were run against `e98e4d81f5f6` and `a157e4977455`, with a stand-in for `abstract_unit`, not through `bin/test`. All six pass on `e98e4d81f5f6`. Five assert the fixes: `teardown_silent_test.rb` fails on `a086b0e5cda8`, `dead_worker_pending_test.rb` on `2a50fce994f9`, where the shutdown waits forever, `unregistered_worker_test.rb` on `170f00632f82`, and `after_fork_raises_test.rb` and `early_stop_test.rb` on `a157e4977455`. `setup_unreported_test.rb` asserts a hazard, so it passes while that exists. The replays of #57052, #59730, #60320, #60331 and #60363 also have tests in rails/rails, in `activesupport/test/parallelization_test.rb`.
 
 Not modelled yet: an `Interrupt` in the parent, in `Parallelization#start` between a fork and its registration or in `Server#shutdown` (its `rescue Interrupt` path), one in a worker's teardown, and one while a worker waits for the answer of a DRb call (a worker takes its next step only once the server has run its `start_worker` or `stop_worker`); a DRb call other than `report_worker_error` that fails (a result that cannot be marshalled, a connection that is lost, a `start_worker` or `stop_worker` that never reaches the server), beyond the exception it raises in the worker, which is an early stop; a `fork` that raises; tests that arrive while workers run (every test is queued before the first step here, and the shutdown starts once `Parallelization#start` has returned); what `record_worker_errors` does in a run in which no result was recorded, where it has no reporter and raises: the model has such a run as one that fails; the parent's own teardown hooks and `DRb.stop_service`; the thread executor, which has no server and no registration; and a worker that hangs without dying.
+
+### `action_cable/pubsub`
+
+The pub/sub of Action Cable with the Redis and the async subscription adapters, as of rails/rails `799ca3a1988`: `SubscriberMap::Async`, the Redis adapter's `Listener`, and the confirmation of a channel that streams. "Current main" below means that commit. Two subscriptions, each on a connection of its own, subscribe to a channel that calls `stream_from` once; they may be rejected or unsubscribe. The listener's connection to Redis may drop, Redis may be unreachable for a while, and the adapter may be shut down.
+
+One step of the model is one critical section, or one read or write that the Ruby does outside any lock. Every `add_subscriber`, `remove_subscriber` and confirmation callback is a task of the "streamer" executor, a pool of up to ten threads that keeps no order between its tasks: posting a task is one step, and each critical section of the task is another. A task that waits for `@subscription_lock` keeps `@sync`, as in Ruby. `ensure_confirmation_sent` is four steps: the decrement, the read of the counter, the test of the flag, and the transmit with the write of the flag. Redis is the set of channels the listener's connection is subscribed to and the queue of what it has still to read from it, with one acknowledgement for each `SUBSCRIBE`.
+
+Four open pull requests are constants of the model, `FALSE` for the code as it is: `OrdersMap` is [#59969](https://github.com/rails/rails/pull/59969), `RestartResubscribes` is [#59043](https://github.com/rails/rails/pull/59043), `MergesCallbacks = "reset"` is [#59023](https://github.com/rails/rails/pull/59023) and `ClaimsConfirmation` is [#59751](https://github.com/rails/rails/pull/59751). `Races` is the set of unlocked windows of the listener's thread that other threads may enter. The code as it is has both, and the configurations name the ones they allow, so that each finding has a configuration with nothing else in it.
+
+| Model action | Ruby |
+|---|---|
+| `Subscribe`, `SetReject` | the start of `Channel::Base#subscribe_to_channel`, in the connection's serial executor: `subscribed`, which may call `reject` before or after `stream_from`; `Streams#stream_from` with `defer_subscription_confirmation!`, and `pubsub.subscribe`, which posts the `add_subscriber` |
+| `Leave` | `Streams#stop_all_streams`, which posts the `remove_subscriber`: in `reject_subscription`, for an `unsubscribe` command, or in `handle_close` |
+| `WDec`, `WRead`, `WCheck`, `WSend` | `ensure_confirmation_sent` at the end of `subscribe_to_channel`, and `transmit_subscription_confirmation` |
+| `Add`, `Remove` | `SubscriberMap#add_subscriber` and `#remove_subscriber` under `@sync`, as tasks of `SubscriberMap::Async`; with #59969 through a `Concurrent::SerializedExecution` |
+| `Lock`, `ReadClient`, `Send`, `Queue` | `Listener#add_channel` and `#remove_channel` under `@subscription_lock`: `ensure_listener_running` and the write of `@subscribe_callbacks`, then `when_connected`, which reads `@subscribed_client` and sends the command or adds the block to `@when_connected` |
+| `CDec`, `CRead`, `CCheck`, `CSend` | the success callback of `stream_from`, `ensure_confirmation_sent`: in the task of `add_subscriber` under `@sync` for a channel that has subscribers and for the async adapter, or in a task the listener posts |
+| `LConnect`, `LDrain` | the thread of `ensure_listener_running`: `redis_connection_for_subscriptions`, and the start of `Listener#listen`, which writes `@subscribed_client` and empties `@when_connected`, one block for each step |
+| `LSnap`, `LResend` | `Listener#resubscribe`: the channels of `@subscribers` read under `@sync`, then one `SUBSCRIBE` for all of them |
+| `LAck`, `LAckEmpty`, `LAckDel` | the listener reads the acknowledgement of a `SUBSCRIBE`: `callbacks.shift` and the post, `callbacks.empty?`, `@subscribe_callbacks.delete(chan)` |
+| `LMessage`, `Deliver` | the listener reads a message: `SubscriberMap#broadcast`, and the `invoke_callback` task of each subscriber |
+| `LFail`, `LResetSync`, `LReset`, `LRetry` | `next_event` or a command raises `ConnectionError`; `Listener#reset`, with #59023 under `@sync` too; `retry_connecting?`, then `when_connected { resubscribe }` and `retry`, or the thread ends |
+| `LZero` | the listener reads the last `unsubscribe` of a shutdown, and its thread ends |
+| `LPrune` | only with the design `MergesCallbacks = "resubscribe"`, which is not in rails/rails |
+| `SStart`, `SRead`, `SSend`, `SQueue`, `SWait` | `Listener#shutdown`: `@subscription_lock`, `when_connected`, the `UNSUBSCRIBE` and `@subscribed_client = nil`, and `Thread.pass while @thread.alive?` |
+| `Drop`, `Restore`, `Publish` | the listener's connection drops, with or without Redis becoming unreachable; Redis is back; `Server#broadcast` |
+| `map`, `sync` | `SubscriberMap` `@subscribers`, and who holds `@sync` |
+| `cbs`, `wc`, `client`, `slock`, `attempt` | `Listener` `@subscribe_callbacks`, `@when_connected`, whether `@subscribed_client` is set, who holds `@subscription_lock`, `@reconnect_attempt` |
+| `cnt`, `sflag`, `claimed`, `rej` | `Channel::Base` `@defer_subscription_confirmation_counter`, `@subscription_confirmation_sent`, with #59751 `@subscription_confirmation_claimed`, `@reject_subscription` |
+| `rsub`, `acks`, `connok`, `up` | Redis: the channels the listener's connection is subscribed to, what it has still to read, whether it is open, whether Redis can be reached |
+| `conf`, `recv` | what each client was sent: the number of `confirm_subscription`, and the broadcasts in order |
+
+What must happen in the end is checked as an invariant of the states in which nothing is left to run (`Quiet`), and `Settles` says that such a state is reached.
+
+| Property | Meaning |
+|---|---|
+| `NoLeak` | a subscription that was rejected or has unsubscribed is not left in `@subscribers` |
+| `Tracked` | a subscription that stays is in `@subscribers` |
+| `Confirmed` | a subscription that stays is sent `confirm_subscription`, while the listener listens |
+| `ConfirmedOnce` | no subscription is sent `confirm_subscription` twice |
+| `Listening` | Redis has the listener subscribed to every channel that has subscribers, while the listener listens |
+| `NoIdleChannel` | and to no other channel |
+| `StaysListening` | while Redis can be reached, the listener has not given up |
+| `NoCrash` | the listener's thread does not end with an exception it does not rescue |
+| `ShutdownEnds` | `Listener#shutdown` does not wait forever |
+| `InOrder` | a subscription is sent the broadcasts of its stream in their order |
+| `Settles` | a temporal property: every task and thread comes to rest, so no lock is waited for forever. It assumes that whatever can take a step takes it |
+
+#### Current main
+
+Without the windows of `Races`, with no rejection and no unsubscribe, and without `ConfirmedOnce`: each of those is open below.
+
+| Configuration | Meaning | Result |
+|---|---|---|
+| `main`, `two_streams` | two subscriptions to one stream, and to two: every property but `ConfirmedOnce`, `StaysListening` and `InOrder` | holds, 2,648 and 2,062 states |
+| `drop` | the connection may drop twice, the same and `StaysListening` | holds, 50,264 states |
+| `never_gives_up` | two streams, Redis may be unreachable, and the listener retries forever: the same | holds, 39,045 states |
+| `shutdown` | the adapter may be shut down, no drop | holds, 2,883 states |
+| `async` | the async adapter: `Tracked` and `Confirmed` | holds, 672 states |
+| `settles` | every window, rejections, unsubscribes, a drop, an outage and a shutdown: `Settles` only | holds, 942,940 states |
+
+#### Open on current main, with a pull request
+
+| Configuration | Meaning | Result |
+|---|---|---|
+| `double_confirmation` | one subscription, nothing else: `ConfirmedOnce` | violated in 18 states |
+| `with_59751`, `async_with_59751` | #59751, with rejections, unsubscribes and a drop: `ConfirmedOnce` | holds, 150,094 and 2,688 states |
+| `rejected_keeps_stream`, `async_rejected_keeps_stream` | one subscription that rejects and then streams, Redis and async: `NoLeak` | violated in 13 and 6 states |
+| `unsubscribed_keeps_stream` | one subscription that unsubscribes: `NoLeak` | violated in 18 states |
+| `with_59969`, `async_with_59969` | #59969, with rejections and unsubscribes: every property of `main` | holds, 17,300 and 2,983 states |
+| `stale_confirmation` | unsubscribes and a drop, none while the listener waits to reconnect: `Confirmed` | violated in 35 states |
+| `with_59023` | #59023, the same with two drops | holds, 200,588 states |
+| `restart_forgets_channels` | two streams, Redis may be unreachable: `Listening` | violated in 31 states |
+| `with_59043` | #59043, the same with two drops: every property of `main` | holds, 167,128 states |
+| `gives_up` | #59043, Redis may be unreachable: `StaysListening` | violated in 16 states |
+
+- **`double_confirmation`** is what #59751 describes: the worker and the callback of `stream_from` both read the counter at zero and both pass the test of the flag before either writes it. The test of #59751 fails on `799ca3a1988` and passes with its change.
+- **`rejected_keeps_stream`, `unsubscribed_keeps_stream`** are what #59969 describes: the `remove_subscriber` task runs before the `add_subscriber` task it follows, finds nothing, and the subscriber is added afterwards and stays. The description of #59969 says the Redis adapter adds subscribers in the calling thread and was not run. On `799ca3a1988` its `Listener` is a `SubscriberMap::Async`, so it has the same leak, and #59969 closes it there too: with an executor that runs the newest task first, the listener keeps a subscriber that was added and removed, and does not with the change. The tests of #59969 fail on `799ca3a1988` and pass with it.
+- **`stale_confirmation`** is the second case of [#58940](https://github.com/rails/rails/issues/58940): a callback kept across the reconnect for a channel that `resubscribe` skips takes the acknowledgement of the next subscriber. The tests of #59023 fail on `799ca3a1988` and pass with it.
+- **`restart_forgets_channels`** is [#58939](https://github.com/rails/rails/issues/58939): the listener gives up, a new channel starts another thread, and the channels it had are never sent to Redis.
+- **`gives_up`** is what the review of #59043 found: with #59043 too, a listener that gave up stays dead until a channel that has no subscriber yet is subscribed. Until then no broadcast arrives, and a subscriber of a channel the listener tracks is confirmed all the same. `never_gives_up` above is the listener that #58939 asks about, one that repeats its last delay: it holds.
+
+`listener_gives_up_test.rb` replays the last two against a real Redis server (8.10), after the script of #59043's review: it kills the listener's connection with `reconnect_attempts: 0`. It passes on `799ca3a1988`. With #59043 its second test fails, as it should, and its first still passes.
+
+#### Open on current main, without a pull request
+
+Each was looked for in the open issues and pull requests of rails/rails on 2026-12-10, and not found.
+
+| Configuration | Meaning | Result |
+|---|---|---|
+| `stale_confirmation_in_backoff` | #59023, an unsubscribe may run while the listener waits to reconnect: `Confirmed` | violated in 37 states |
+| `when_connected_race` | one subscription, `Races = {"when_connected"}`: `Listening` | violated in 10 states |
+| `when_connected_race_unsubscribe` | the same with an unsubscribe and #59969: `NoIdleChannel` | violated in 21 states |
+| `callbacks_race` | `Races = {"callbacks"}`, unsubscribes, #59969: `Confirmed` | violated in 33 states |
+| `shutdown_during_reconnect` | one subscription, a drop and a shutdown: `NoCrash` | violated in 21 states |
+| `shutdown_after_drop` | the same: `ShutdownEnds` | violated in 26 states |
+| `broadcast_order`, `async_broadcast_order` | one subscription and two broadcasts, Redis and async: `InOrder` | violated in 16 and 9 states |
+
+#### Open: #59023 keeps the callback of a channel removed while the listener waits to reconnect
+
+`stale_confirmation_in_backoff`: #59023 drops the callbacks of channels without subscribers in `Listener#reset`. The listener then sleeps in `retry_connecting?`, for as long as `reconnect_attempts` says, and connects. A subscriber that leaves in between removes the channel after the callbacks were pruned: its callback stays, `resubscribe` skips the channel, and the callback takes the acknowledgement of the next subscriber, which is never confirmed. That is the second case of #58940 again, in the window where a client is most likely to leave, since its stream is silent. `stale_confirmation_test.rb` replays it: it passes on `799ca3a1988`, and on `799ca3a1988` with the change of #59023.
+
+`merges_at_resubscribe` is a design that is not in rails/rails: prune and merge in `resubscribe`, where it reads `@subscribers`, under `@sync` and then `@subscription_lock`. A channel removed later than that finds a client and sends its `UNSUBSCRIBE` at once, and a channel added later gets its own acknowledgement. With the other three pull requests, unsubscribes at any time, two drops and an outage, every property of `main` holds in 352,931 states. It was checked in the model only, at these steps: the read of `@subscribers` and the write of `@subscribe_callbacks` are two steps under one `@sync`. No Ruby was written for it.
+
+#### Open: a channel added while the listener connects is never subscribed in Redis
+
+`when_connected_race`: `Listener#listen` writes `@subscribed_client` and empties `@when_connected` without `@subscription_lock`. `add_channel`, under that lock, reads `@subscribed_client` as `nil`; the listener sets it, finds `@when_connected` empty and goes on to wait for events; `add_channel` then adds its `SUBSCRIBE` to `@when_connected`, where nothing looks until the connection drops. The channel is in `@subscribers`, so `add_subscriber` has it as subscribed: no broadcast arrives, the first subscriber is never confirmed, and later ones are confirmed at once. It takes one subscription and no fault, at the first subscribe of a process or after any reconnect. With an `UNSUBSCRIBE` in that place the listener stays subscribed to a channel nobody has (`when_connected_race_unsubscribe`), and the next subscriber of that channel gets broadcasts before its `SUBSCRIBE`. `listener_races_test.rb` replays the first by holding `add_channel` between the read and the append.
+
+#### Open: a confirmation added while the listener deletes the channel's callbacks is lost
+
+`callbacks_race`: the listener shifts a callback, tests `callbacks.empty?` and deletes the channel from `@subscribe_callbacks`, in three steps without `@subscription_lock`. Between the test and the delete, the last subscriber leaves and another comes: `add_channel` adds its callback to the array the listener then deletes. The acknowledgement of the second `SUBSCRIBE` finds no callback, and the subscription is never confirmed, though it gets broadcasts. `listener_races_test.rb` replays it by holding the delete.
+
+#### Open: a shutdown while the listener reconnects
+
+`shutdown_during_reconnect`: the connection dropped and `reset` cleared `@subscribed_client`. `Listener#shutdown` finds no client and adds its block to `@when_connected`; the listener adds `resubscribe` behind it and connects. The block of the shutdown sends `UNSUBSCRIBE` and sets `@subscribed_client` to `nil`, and `resubscribe` then calls it: `NoMethodError`, in a thread with `abort_on_exception`, so it is raised in the main thread. `Server#restart` calls `shutdown` on every code reload in development.
+
+`shutdown_after_drop`: the `UNSUBSCRIBE` of a shutdown is written to a connection that drops before Redis answers it. The listener connects again and resubscribes, and nothing tells it to stop: `Thread.pass while @thread.alive?` spins forever. The model also has that write raising in `shutdown`, which then does not wait.
+
+`listener_shutdown_test.rb` replays both, the second with a stand-in for Redis that takes the `UNSUBSCRIBE` and then drops.
+
+#### Open: broadcasts to one subscriber may arrive out of order
+
+`broadcast_order`, `async_broadcast_order`: `SubscriberMap::Async#invoke_callback` posts one task for each subscriber and message to the executor, so two broadcasts to one stream may be transmitted to one client in either order, with both adapters. Nothing in the code or its documentation promises an order, so this is here as what the model says, not as a bug. `broadcast_order_test.rb` shows it with an executor that runs the newest task first, and counts it on the server's own executor: one of 20,000 broadcasts arrived before an earlier one in each of three runs, on Ruby 3.4.13. The serial executor of a connection orders only what goes through `perform_work`, which a stream with a callback of its own does and the default one does not. 8-1-stable posts `invoke_callback` to a pool of ten threads too. #59969 serializes `add_subscriber` and `remove_subscriber` and leaves `invoke_callback` as it is (`all_prs_broadcast_order`).
+
+#### The four pull requests together
+
+| Configuration | Meaning | Result |
+|---|---|---|
+| `all_prs`, `all_prs_two_streams` | the four changes, rejections, unsubscribes other than while the listener waits to reconnect, a drop and an outage, one stream and two: every property but `StaysListening` and `InOrder` | holds, 240,447 and 345,280 states |
+| `all_prs_async` | the same with the async adapter and a shutdown | holds, 2,333 states |
+| `all_prs_settle` | the four changes, rejections, unsubscribes at any time, two drops, an outage and a shutdown: `Settles` | holds, 1,048,371 states |
+| `all_prs_races`, `all_prs_callbacks_race` | the four changes with the windows of `Races` | `Listening` and `Confirmed` violated |
+| `all_prs_shutdown`, `all_prs_shutdown_crash` | the four changes, a drop and a shutdown | `ShutdownEnds` and `NoCrash` violated |
+| `all_prs_broadcast_order` | the four changes, two broadcasts | `InOrder` violated |
+
+The four compose. Each closes what it says it closes, none reopens what another closes, and together they add no wait that does not end: #59023 has `reset` take `@sync` and then `@subscription_lock`, the order of `add_subscriber`, and #59969's serial execution holds neither lock while it waits (`all_prs_settle`). In Ruby, the changes of the four to `actioncable/lib` apply to `799ca3a1988` together, and the tests of each pull request pass on that tree and fail on `799ca3a1988`. What stays open with all four is the section above: the two windows of the listener, the two shutdowns, the callback of a channel removed while the listener waits to reconnect, and a listener that gave up.
+
+The Ruby tests were run against `799ca3a1988` with Ruby 3.4.13, through `ruby -Itest`, not `bin/test`. All five pass there; each asserts a hazard, so it passes while that exists. `listener_gives_up_test.rb` needs a Redis server; the others use stand-ins for it (`listener_fakes.rb`), after the ones of `ListenerReconnection` in rails/rails. No test here is for the double confirmation or the leak, which have tests in #59751 and #59969.
+
+Not modelled: the PostgreSQL adapter; NIO, the WebSocket driver, the heartbeat, and `Server#restart` beyond `Listener#shutdown`: the executor and the worker pool are never shut down here, and a shutdown starts only once no task is left; a channel that streams more than once, or that calls `stream_from` or `stop_stream_from` in an action, where the confirmation and the streams of one subscription race in more ways; a subscription that subscribes again after it left, and more than two subscriptions; a connection that closes while `subscribe_to_channel` runs, which the serial executor of the socket orders; `transmit` on a closed socket, and the order of a confirmation among the other frames of a client; the internal channel of a connection (`subscribe_to_internal_channel`), which goes through the same map; a `SUBSCRIBE` or `UNSUBSCRIBE` that raises in a task of the executor, beyond its being lost; exceptions in callbacks; Redis itself beyond one connection that drops: a command it rejects, a slow acknowledgement, `next_event`'s timeout, sentinels; `@reconnect_attempt` written by `listen` and by `ensure_listener_running` at once; a listener thread that is killed; the window in which a thread that gave up is still `alive?`; and memory visibility on Rubies without a GVL, where the unlocked reads of the listener may see older values than the model allows.
