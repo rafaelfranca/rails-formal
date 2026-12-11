@@ -6,13 +6,24 @@ set -u
 TLC_BIN=${TLC_BIN:-tlc}
 cd "$(dirname "$0")/.."
 status=0
+beat= meta=
+# stop the heartbeat and remove TLC's directory however the script ends, Ctrl-C included
+trap '[ -n "$beat" ] && kill "$beat" 2>/dev/null; [ -n "$meta" ] && rm -rf "$meta"' EXIT
+trap 'exit 130' INT TERM
 
 check() { # <dir> <module> <config> <pass|violation> [violated invariant or action property, or "temporal"]
-  local out meta
+  local out
   # TLC names its directory after the second it starts in, which two runs may share
   meta=$(mktemp -d)
+  # a line every minute, so a long configuration does not look like a stall
+  (
+    trap 'kill $s 2>/dev/null; exit' TERM
+    while :; do sleep 60 & s=$!; wait $s; echo "...   $1/$3: still running"; done
+  ) &
+  beat=$!
   out=$(cd "$1" && "$TLC_BIN" -workers auto -metadir "$meta/states" -config "$3.cfg" "$2.tla" 2>&1)
-  rm -rf "$meta"
+  kill "$beat"; wait "$beat" 2>/dev/null; beat=
+  rm -rf "$meta"; meta=
   local got=pass
   if [ "${5:-}" = temporal ]; then
     grep -Eq "Temporal propert(y [^ ]+ was|ies were) violated" <<<"$out" && got=violation
