@@ -216,8 +216,7 @@ check action_cable/pubsub PubSub sentinel_race                   violation Stays
 check action_cable/pubsub PubSub callbacks_race                  violation Confirmed
 check action_cable/pubsub PubSub shutdown_during_reconnect       violation NoCrash
 check action_cable/pubsub PubSub shutdown_after_drop             violation ShutdownEnds
-check action_cable/pubsub PubSub broadcast_order                 violation InOrder
-check action_cable/pubsub PubSub async_broadcast_order           violation InOrder
+check action_cable/pubsub PubSub shutdown_while_connecting       violation NoCrash
 # the four pull requests together
 check action_cable/pubsub PubSub all_prs                         pass
 check action_cable/pubsub PubSub all_prs_two_streams             pass
@@ -227,8 +226,45 @@ check action_cable/pubsub PubSub all_prs_races                   violation Liste
 check action_cable/pubsub PubSub all_prs_callbacks_race          violation Confirmed
 check action_cable/pubsub PubSub all_prs_shutdown                violation ShutdownEnds
 check action_cable/pubsub PubSub all_prs_shutdown_crash          violation NoCrash
+check action_cable/pubsub PubSub all_prs_shutdown_while_connecting violation NoCrash
+# documented behaviour: no order between the broadcasts of a stream
+check action_cable/pubsub PubSub broadcast_order                 violation InOrder
+check action_cable/pubsub PubSub async_broadcast_order           violation InOrder
 check action_cable/pubsub PubSub all_prs_broadcast_order         violation InOrder
-# a design that is not in rails/rails
+# designs that are not in rails/rails
 check action_cable/pubsub PubSub merges_at_resubscribe           pass
+# the listener connects under @sync and @subscription_lock, and what does not do
+check action_cable/pubsub PubSub fix_connect                     pass
+check action_cable/pubsub PubSub fix_connect_unsubscribe         pass
+check action_cable/pubsub PubSub fix_connect_sentinel            pass
+check action_cable/pubsub PubSub fix_connect_settle              pass
+check action_cable/pubsub PubSub fix_connect_without_prs         pass
+check action_cable/pubsub PubSub fix_order                       violation Listening
+check action_cable/pubsub PubSub fix_order_sentinel              pass
+check action_cable/pubsub PubSub fix_lock_settle                 violation temporal
+# the listener takes a callback under @subscription_lock
+check action_cable/pubsub PubSub fix_callbacks                   pass
+check action_cable/pubsub PubSub fix_callbacks_without_prs       pass
+# shutdown sets a flag and joins the thread, and what does not do
+check action_cable/pubsub PubSub fix_flag                        pass
+check action_cable/pubsub PubSub fix_flag_without_prs            pass
+check action_cable/pubsub PubSub fix_flag_connect                pass
+check action_cable/pubsub PubSub fix_flag_while_connecting       violation NoCrash
+check action_cable/pubsub PubSub fix_guard_crash                 pass
+check action_cable/pubsub PubSub fix_guard                       violation ShutdownEnds
+# resubscribe drops and merges the callbacks
+check action_cable/pubsub PubSub fix_connect_backoff             violation Confirmed
+check action_cable/pubsub PubSub fix_merge_backoff               pass
+check action_cable/pubsub PubSub fix_merge_without_connect       violation NoIdleChannel
+# the four designs together
+check action_cable/pubsub PubSub fixes                           pass
+check action_cable/pubsub PubSub fixes_two_streams               pass
+check action_cable/pubsub PubSub fixes_drops                     pass
+check action_cable/pubsub PubSub fixes_shutdown                  pass
+check action_cable/pubsub PubSub fixes_settle                    pass
+check action_cable/pubsub PubSub fixes_merge_at_resubscribe      pass
+check action_cable/pubsub PubSub fixes_without_prs               pass
+check action_cable/pubsub PubSub fixes_never_give_up             pass
+check action_cable/pubsub PubSub fixes_gives_up                  violation StaysListening
 
 exit $status
