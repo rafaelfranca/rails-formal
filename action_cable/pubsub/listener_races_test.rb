@@ -109,7 +109,8 @@ class ListenerSentinelRaceTest < ActionCable::TestCase
   teardown { listener_thread&.kill }
 
   test "a channel removed before the listener's internal subscription ends the listener" do
-    build_listener
+    connect = Queue.new
+    build_listener(gate: connect)
 
     # stop the listener between `@subscribed_client = pubsub_client` and
     # `pubsub_client.call("subscribe", INTERNAL_CHANNEL)`
@@ -126,6 +127,7 @@ class ListenerSentinelRaceTest < ActionCable::TestCase
     # @when_connected. Once the client is set, commands are sent at once
     first, second = ->(_message) { }, ->(_message) { }
     @listener.add_subscriber("a", first, nil)
+    connect << true
     at_sentinel.pop
     @listener.remove_subscriber("a", first)
     @listener.add_subscriber("b", second, nil)
