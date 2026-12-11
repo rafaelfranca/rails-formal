@@ -57,6 +57,9 @@ check active_record/pool Pool pinned_unpin_in_flight    violation HolderOwns
 check active_record/pool Pool fibers_abandoned          violation temporal
 check active_record/pool Pool discard_during_connect    violation CheckoutReturnsLeased
 check active_record/pool Pool faults_maintenance        violation NoStrandedWaiter
+check active_record/pool Pool repin                   violation NoLockCycle
+# open pull requests, checked
+check active_record/pool Pool repin_58490             pass
 # fixed bugs, replayed
 check active_record/pool Pool before_4992df6            violation LeaseRecorded
 check active_record/pool Pool before_fb13445            violation NoLeak

@@ -19,6 +19,7 @@
     - A unit of work in flight at unpin keeps a connection another thread can check out ([#60250](https://github.com/rails/rails/pull/60250), merged, closes the system test case that reaches it; the pool still allows it).
     - Under fiber isolation an abandoned fiber's connection is never reaped, which may be a known limit.
     - A checkout that was connecting when the pool is discarded by hand returns a connection nobody owns.
+- **A deadlock a user reported, open** ([#58478](https://github.com/rails/rails/issues/58478)): a checkout that reads the pinned connection's lock just before an unpin and a new pin holds the old pin's lock and the monitor, and waits for the new pin's lock, held by a thread that waits for the monitor. The model sees it once each pin has its own lock, and a Ruby test reproduces it. The open fix, [#58490](https://github.com/rails/rails/pull/58490), holds in the model and passes the test.
 - **In the adapter, eight more**, each reproduced by a Ruby test. There the model has one thread, and explores which round trip to the server fails.
   - **Fixed, all eight.** The first three as the model proposed.
     - A restore whose `BEGIN` is dropped left a transaction the server did not have, so a rolled back block was committed. A regression of [#59567](https://github.com/rails/rails/pull/59567), merged the day the model was written ([#60298](https://github.com/rails/rails/pull/60298)).
