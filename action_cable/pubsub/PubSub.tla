@@ -1,6 +1,6 @@
 ------------------------------- MODULE PubSub -------------------------------
 (* The pub/sub of Action Cable with the Redis and the async subscription
-   adapters, as of rails/rails 81294c50497: SubscriberMap::Async, the Redis
+   adapters, as of rails/rails 00014aad7de: SubscriberMap::Async, the Redis
    adapter's Listener, and the confirmation of a channel that streams.
    README.md maps actions to methods.
 
@@ -16,25 +16,56 @@
    that the Ruby does outside any lock. A task that waits for a lock while
    it holds another keeps the first.
 
-   These are TRUE for the code as it is, and FALSE replays the code before
-   the pull request that merged them:
+   These are the pull requests merged since the model was written. TRUE is
+   the code as it is, and FALSE replays the code before the pull request:
    ClaimsConfirmation   #59751: transmit_subscription_confirmation claims
                         the confirmation with an AtomicBoolean before it
                         sends it
    OrdersMap            #59969: SubscriberMap::Async runs add_subscriber
                         and remove_subscriber in the order they were posted
-   MergesCallbacks      #59023: Listener#resubscribe, under @sync and then
-                        @subscription_lock, drops the callbacks of channels
-                        without subscribers and merges the others into one
-                        entry, which one acknowledgement runs
+   MergesCallbacks      #59023: Listener#resubscribe drops the callbacks of
+                        channels without subscribers and merges the others
+                        into one entry, which one acknowledgement runs
+   RestartResubscribes  #59043, its first commit: ensure_listener_running,
+                        when it replaces a dead thread, clears
+                        @subscribed_client and queues a resubscribe
+   KeepsReconnecting    #59043, its second commit: retry_connecting? never
+                        gives up. Listener#shutdown sets @stopping under
+                        @subscription_lock and broadcasts @stopped;
+                        retry_connecting? reads @stopping, waits on @stopped
+                        under @subscription_lock unless it is set, and
+                        reads it again. ensure_listener_running clears it
+                        when it replaces a dead thread. FALSE has the
+                        listener end after Attempts failed attempts in a
+                        row, as with reconnect_attempts
 
-   RestartResubscribes is FALSE for the code as it is, and TRUE has the
-   change of an open pull request, #59043: ensure_listener_running, when it
-   replaces a dead thread, clears @subscribed_client and queues a
-   resubscribe
+   #60422 is three constants, and its values for the code as it is are
+   ConnectsLocked = "sync", LocksCallbacks = TRUE and Stops = "flag". The
+   other values are the code before it, "no", FALSE and "unsubscribe", and
+   the designs it was chosen from:
+   ConnectsLocked   "sync": Listener#listen, under @sync and then
+                    @subscription_lock, reads @stopping, subscribes to
+                    INTERNAL_CHANNEL, writes @subscribed_client and empties
+                    @when_connected, where resubscribe takes no lock.
+                    "order": it subscribes to INTERNAL_CHANNEL and then
+                    writes @subscribed_client, without a lock. "lock": it
+                    does that and empties @when_connected under
+                    @subscription_lock alone, and resubscribe takes @sync
+                    inside it
+   LocksCallbacks   the listener, once next_event has returned an
+                    acknowledgement, takes @subscription_lock, shifts,
+                    tests and deletes under it, and posts the callbacks
+                    once it has left it
+   Stops            "flag": Listener#shutdown, under @subscription_lock,
+                    sends UNSUBSCRIBE only if there is a client, rescues
+                    ConnectionError, and joins the thread it read there;
+                    the listener reads @stopping before each next_event,
+                    which returns after 60 seconds without an event. It
+                    needs KeepsReconnecting. "guard": resubscribe sends
+                    nothing when @subscribed_client is nil
 
    Races is the set of unlocked windows of the listener's thread that other
-   threads may enter. The code as it is has both:
+   threads may enter, which the code before #60422 has both of:
    "when_connected"  Listener#listen writes @subscribed_client, subscribes
                      to INTERNAL_CHANNEL and empties @when_connected
                      without @subscription_lock. Without it, no
@@ -43,34 +74,11 @@
    "callbacks"       the listener shifts a callback, tests the array and
                      deletes it from @subscribe_callbacks in three steps
                      without @subscription_lock. Without it, one step
+   With ConnectsLocked = "lock" or "sync" the first assumes nothing, and
+   with LocksCallbacks the second: the locks decide
 
-   These are designs for what is open without a pull request, none of them
-   in rails/rails. README.md has the Ruby of each:
-   ConnectsLocked   "no" for the code as it is. "order": Listener#listen
-                    subscribes to INTERNAL_CHANNEL and then writes
-                    @subscribed_client, still without a lock. "lock": it
-                    does that and empties @when_connected under
-                    @subscription_lock, and resubscribe takes @sync inside
-                    it. "sync": under @sync and then @subscription_lock,
-                    and resubscribe takes no lock. With "lock" and "sync"
-                    the "when_connected" window of Races assumes nothing:
-                    the locks decide
-   LocksCallbacks   the listener, once next_event has returned an
-                    acknowledgement, takes @subscription_lock, shifts,
-                    tests and deletes under it, and posts the callbacks
-                    once it has left it
-   Stops            "unsubscribe" for the code as it is. "guard":
-                    resubscribe sends nothing when @subscribed_client is
-                    nil. "flag": Listener#shutdown sets @stopping under
-                    @subscription_lock, sends UNSUBSCRIBE only if there is a
-                    client, rescues ConnectionError, and joins the thread
-                    it read under the lock; the listener reads @stopping
-                    before it waits to reconnect, under @subscription_lock
-                    before it writes @subscribed_client, and before each
-                    next_event
-   ShutdownAnytime  not a design: Listener#shutdown may start while tasks
-                    of the executor are queued or running, and clients may
-                    leave after it
+   ShutdownAnytime is not a design: Listener#shutdown may start while tasks
+   of the executor are queued or running, and clients may leave after it.
 
    The others choose the environment. Adapter is "redis" or "async". Subs
    are the subscriptions, and SameStream says they stream from the same
@@ -80,22 +88,20 @@
    LeavesInBackoff says that a remove_subscriber may run between the
    listener's reset and its resubscribe, which is when it sleeps. MaxDrops is
    how often the listener's connection may drop, and Outage says that Redis
-   may then be unreachable until it is restored. GivesUp says the listener
-   counts its attempts and ends after Attempts failed ones in a row, as with
-   reconnect_attempts; FALSE is a listener that never gives up. Shutdown
-   says that the adapter may be shut down, once no task is left unless
-   ShutdownAnytime. Msgs is the
-   number of broadcasts to the first stream. *)
+   may then be unreachable until it is restored. Shutdown says that the
+   adapter may be shut down, once no task is left unless ShutdownAnytime.
+   Msgs is the number of broadcasts to the first stream. *)
 EXTENDS Naturals, Sequences, FiniteSets
 CONSTANTS Adapter, Subs, SameStream, Rejects, Leavers, LeavesInBackoff, MaxDrops, Outage,
-          Attempts, GivesUp, Shutdown, Msgs,
-          OrdersMap, RestartResubscribes, MergesCallbacks, ClaimsConfirmation,
+          Attempts, Shutdown, Msgs,
+          OrdersMap, RestartResubscribes, KeepsReconnecting, MergesCallbacks, ClaimsConfirmation,
           Races, ConnectsLocked, LocksCallbacks, Stops, ShutdownAnytime
 
 ASSUME Adapter \in {"redis", "async"} /\ Subs \subseteq {"s1", "s2"}
 ASSUME Races \subseteq {"when_connected", "callbacks"}
 ASSUME ConnectsLocked \in {"no", "order", "lock", "sync"}
 ASSUME Stops \in {"unsubscribe", "guard", "flag"}
+ASSUME Stops = "flag" => KeepsReconnecting
 
 Redis == Adapter = "redis"
 StopsByFlag == Stops = "flag"
@@ -142,7 +148,8 @@ VARIABLES
   up,       \* Redis can be reached
   drops,    \* how often the connection has dropped
   spc,      \* where Listener#shutdown is
-  stopping, \* with Stops = "flag", Listener @stopping
+  stopping, \* Listener @stopping, since #59043
+  woken,    \* the listener waits on @stopped, and a broadcast has woken it
   gen,      \* with it, how often a dead thread was replaced
   sgen,     \* and the thread Listener#shutdown waits for
   pub,      \* the broadcasts made
@@ -154,7 +161,7 @@ chan == <<rej, cnt, sflag, claimed, conf>>
 lis == <<lpc, lcur, lsnap, lpost, lpost, attempt>>
 red == <<rsub, acks, connok, up, drops>>
 pubv == <<pub, ppost, dl, recv>>
-sd == <<spc, stopping, gen, sgen>>
+sd == <<spc, stopping, woken, gen, sgen>>
 vars == <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lis, red, sd, pubv>>
 
 Init ==
@@ -184,6 +191,7 @@ Init ==
   /\ drops = 0
   /\ spc = "off"
   /\ stopping = FALSE
+  /\ woken = FALSE
   /\ gen = 0
   /\ sgen = 0
   /\ pub = 0
@@ -293,7 +301,7 @@ Add(s) ==
 
 \* The listener's thread is between its reset and the read of @subscribers
 \* in resubscribe
-Backoff == lpc \in {"retry", "requeue", "connect", "drain", "snap"} \/ \E i \in DOMAIN wc : wc[i] = <<"resub">>
+Backoff == lpc \in {"retry", "wlock", "cvwait", "cvlock", "recheck", "requeue", "connect", "drain", "snap"} \/ \E i \in DOMAIN wc : wc[i] = <<"resub">>
 
 \* SubscriberMap#remove_subscriber under @sync
 Remove(s) ==
@@ -324,7 +332,7 @@ Lock(T) ==
        ELSE UNCHANGED <<lpc, attempt, wc, client, stopping, gen>>
   /\ cbs' = IF add THEN [cbs EXCEPT ![c] = Append(@, {T[2]})] ELSE cbs
   /\ task' = [task EXCEPT ![T] = "wc"]
-  /\ UNCHANGED <<wpc, chan, serq, sync, map, lcur, lsnap, lpost, red, spc, sgen, pubv>>
+  /\ UNCHANGED <<wpc, chan, serq, sync, map, lcur, lsnap, lpost, red, spc, woken, sgen, pubv>>
 
 \* when_connected: the read of @subscribed_client
 ReadClient(T) ==
@@ -618,19 +626,54 @@ LReset ==
   /\ lpc' = "retry"
   /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, lcur, lsnap, lpost, attempt, red, sd, pubv>>
 
-\* retry_connecting?, with its sleep, then `when_connected { resubscribe }`
-\* and retry; or the thread ends. With Stops = "flag" it first reads
-\* @stopping, and the block is added in a step of its own, after the sleep
+\* retry_connecting?. Since #59043: `return false if @stopping`, then
+\* wait_to_reconnect, which a delay of 0 skips, as the first of the default
+\* schedule is. Before it: the thread ends after Attempts failed attempts in
+\* a row, or it sleeps, then `when_connected { resubscribe }` and retry
 LRetry ==
   /\ lpc = "retry"
-  /\ IF (GivesUp /\ attempt >= Attempts) \/ stopping
+  /\ IF KeepsReconnecting
+       THEN /\ \E next \in {"wlock", "recheck"} : lpc' = IF stopping THEN "dead" ELSE next
+            /\ UNCHANGED <<attempt, wc>>
+       ELSE IF attempt >= Attempts
        THEN lpc' = "dead" /\ UNCHANGED <<attempt, wc>>
-       ELSE /\ attempt' = IF GivesUp THEN attempt + 1 ELSE attempt
-            /\ IF StopsByFlag
-                 THEN lpc' = "requeue" /\ UNCHANGED wc
-                 ELSE wc' = Append(wc, <<"resub">>) /\ lpc' = "connect"
+       ELSE /\ attempt' = attempt + 1
+            /\ wc' = Append(wc, <<"resub">>) /\ lpc' = "connect"
   /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, client, lcur, lsnap, lpost, red, sd, pubv>>
 
+\* wait_to_reconnect: under @subscription_lock,
+\* `@stopped.wait(@subscription_lock, delay) unless @stopping`. The wait
+\* leaves the lock as it starts, in the same step as the read: a broadcast
+\* that comes once the lock is free finds the thread waiting
+LWaitLock ==
+  /\ lpc = "wlock" /\ slock = None
+  /\ lpc' = IF stopping THEN "recheck" ELSE "cvwait"
+  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lcur, lsnap, lpost, attempt, red, sd, pubv>>
+
+\* The wait ends: a broadcast of @stopped woke it, its delay ran out, or it
+\* woke for no reason, as a ConditionVariable may. The model has no time,
+\* so it may end at any step
+LWake ==
+  /\ lpc = "cvwait"
+  /\ lpc' = "cvlock"
+  /\ woken' = FALSE
+  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lcur, lsnap, lpost, attempt, red, spc, stopping, gen, sgen, pubv>>
+
+\* and takes @subscription_lock back before it leaves it
+LWakeLock ==
+  /\ lpc = "cvlock" /\ slock = None
+  /\ lpc' = "recheck"
+  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lcur, lsnap, lpost, attempt, red, sd, pubv>>
+
+\* `!@stopping`, the end of retry_connecting?: the thread ends, or goes on
+\* to `when_connected { resubscribe }`
+LRecheck ==
+  /\ lpc = "recheck"
+  /\ lpc' = IF stopping THEN "dead" ELSE "requeue"
+  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lcur, lsnap, lpost, attempt, red, sd, pubv>>
+
+\* `when_connected { resubscribe }` and retry. @subscribed_client is nil
+\* there: only this thread sets it, in listen
 LRequeue ==
   /\ lpc = "requeue"
   /\ wc' = Append(wc, <<"resub">>)
@@ -651,12 +694,13 @@ LTimeout ==
   /\ lpc' = "loop"
   /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lcur, lsnap, lpost, attempt, red, sd, pubv>>
 
-Listener == LConnect \/ LSetClient \/ LTakeSync \/ LTakeLock \/ LSentinel \/ LDrain \/ LSnap \/ LPrune \/ LResend \/ LFail \/ LAck \/ LAckLock \/ LAckEmpty \/ LAckDel \/ LMessage \/ LZero \/ LReset \/ LRetry \/ LRequeue \/ LStop \/ LTimeout
+Listener == LConnect \/ LSetClient \/ LTakeSync \/ LTakeLock \/ LSentinel \/ LDrain \/ LSnap \/ LPrune \/ LResend \/ LFail \/ LAck \/ LAckLock \/ LAckEmpty \/ LAckDel \/ LMessage \/ LZero \/ LReset \/ LRetry \/ LWaitLock \/ LWake \/ LWakeLock \/ LRecheck \/ LRequeue \/ LStop \/ LTimeout
 
 (* ------------------------------- shutdown ------------------------------- *)
 
 \* Listener#shutdown takes @subscription_lock, and returns if there never
-\* was a thread
+\* was a thread. Since #59043 it sets @stopping there and broadcasts
+\* @stopped, which wakes the listener if it waits on it
 SStart ==
   /\ Shutdown /\ spc = "off" /\ slock = None /\ MayLock
   /\ \/ ShutdownAnytime
@@ -664,21 +708,24 @@ SStart ==
         /\ \A s \in Subs : wpc[s] \in {"idle", "live", "gone"}
   /\ IF lpc = "none"
        THEN spc' = "done" /\ UNCHANGED <<slock, stopping>>
-       ELSE spc' = "wc" /\ slock' = SD /\ stopping' = StopsByFlag
+       ELSE spc' = "wc" /\ slock' = SD /\ stopping' = KeepsReconnecting
+  /\ woken' = (lpc = "cvwait")
   /\ sgen' = gen
   /\ UNCHANGED <<wpc, chan, task, serq, sync, map, cbs, wc, client, lis, red, gen, pubv>>
 
+\* the read of @subscribed_client. Before #60422 through when_connected,
+\* which queues the block without a client
 SRead ==
   /\ spc = "wc"
   /\ spc' = IF client THEN "send" ELSE IF StopsByFlag THEN "wait" ELSE "queue"
   /\ slock' = IF ~client /\ StopsByFlag THEN None ELSE slock
-  /\ UNCHANGED <<wpc, chan, task, serq, sync, map, cbs, wc, client, lis, red, stopping, gen, sgen, pubv>>
+  /\ UNCHANGED <<wpc, chan, task, serq, sync, map, cbs, wc, client, lis, red, stopping, woken, gen, sgen, pubv>>
 
-\* The block runs at once: UNSUBSCRIBE from everything, and the client is
-\* forgotten. On a connection that has dropped the write raises, and
-\* shutdown with it, or it is lost. With Stops = "flag" shutdown rescues
-\* that, and the model also has a write that Redis never answers on a
-\* connection that does not fail, which the code as it is waits for forever
+\* With a client, UNSUBSCRIBE from everything, and the client is forgotten.
+\* On a connection that has dropped the write raises, and shutdown with it,
+\* or it is lost. Since #60422 shutdown rescues that, and the model also has
+\* a write that Redis never answers on a connection that does not fail,
+\* which the code before it waits for forever
 SSend ==
   /\ spc = "send"
   /\ slock' = None
@@ -691,22 +738,22 @@ SSend ==
                  THEN spc' = "wait" /\ client' = FALSE
                  ELSE \/ spc' = "raised" /\ UNCHANGED client
                       \/ client' = FALSE /\ spc' = "wait"
-  /\ UNCHANGED <<wpc, chan, task, serq, sync, map, cbs, wc, lis, connok, up, drops, stopping, gen, sgen, pubv>>
+  /\ UNCHANGED <<wpc, chan, task, serq, sync, map, cbs, wc, lis, connok, up, drops, stopping, woken, gen, sgen, pubv>>
 
 SQueue ==
   /\ spc = "queue"
   /\ wc' = Append(wc, <<"shutdown">>)
   /\ slock' = None
   /\ spc' = "wait"
-  /\ UNCHANGED <<wpc, chan, task, serq, sync, map, cbs, client, lis, red, stopping, gen, sgen, pubv>>
+  /\ UNCHANGED <<wpc, chan, task, serq, sync, map, cbs, client, lis, red, stopping, woken, gen, sgen, pubv>>
 
-\* `Thread.pass while @thread.alive?` reads @thread each time. With
-\* StopsByFlag, shutdown joins the thread it read under the lock
+\* Since #60422 shutdown joins the thread it read under the lock. Before it,
+\* `Thread.pass while @thread.alive?` read @thread each time
 CanReturn == lpc \in {"dead", "crashed"} \/ (StopsByFlag /\ gen # sgen)
 SWait ==
   /\ spc = "wait" /\ CanReturn
   /\ spc' = "done"
-  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lis, red, stopping, gen, sgen, pubv>>
+  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lis, red, stopping, woken, gen, sgen, pubv>>
 
 Stop == SStart \/ SRead \/ SSend \/ SQueue \/ SWait
 
@@ -766,6 +813,8 @@ Spec == Init /\ [][Next]_vars
 \* one that may leave does, and Redis comes back. The connection is not
 \* bound to drop
 FairSpec == Spec /\ WF_vars(Sys) /\ WF_vars(Restore) /\ WF_vars(Publish)
+\* The same, but Redis may stay unreachable
+DownSpec == Spec /\ WF_vars(Sys) /\ WF_vars(Publish)
 
 (* ------------------------------ properties ------------------------------ *)
 
@@ -775,7 +824,7 @@ Quiet ==
   /\ \A T \in Tasks : task[T] \in {"none", "done"}
   /\ \A s \in Subs : wpc[s] \in {"idle", "live", "gone"}
   /\ dl = {} /\ ppost = {}
-  /\ lpc \in {"none", "dead", "crashed"} \/ (lpc = Waiting /\ connok /\ acks = <<>> /\ ~stopping)
+  /\ lpc \in {"none", "dead", "crashed"} \/ (lpc = Waiting /\ connok /\ acks = <<>> /\ ~(StopsByFlag /\ stopping))
   /\ spc \in {"off", "wait", "done", "raised"}
   /\ spc = "wait" => ~CanReturn
 
@@ -802,11 +851,16 @@ NoIdleChannel == Running /\ Redis => \A c \in rsub \cap Streams : map[c] # {}
 StaysListening == Quiet /\ spc = "off" /\ Redis /\ up => lpc # "dead"
 \* Listener#shutdown returns
 ShutdownEnds == Quiet => spc # "wait"
+\* A listener that waits to reconnect once a shutdown has set @stopping was
+\* woken by its broadcast: the shutdown does not wait for its delay
+ShutdownWakes == lpc = "cvwait" /\ stopping => woken
 \* The listener's thread does not end with an exception it does not rescue
 NoCrash == lpc # "crashed"
 \* A temporal property, for FairSpec: every task and thread comes to rest.
 \* No lock is waited for forever
 Settles == <>[]Quiet
+\* A temporal property: Listener#shutdown returns, even if Redis stays unreachable
+ShutdownReturns == spc = "wait" ~> spc = "done"
 \* A subscription is sent the broadcasts of its stream in their order
 InOrder == \A s \in Subs : \A i, j \in DOMAIN recv[s] : i < j => recv[s][i] < recv[s][j]
 =============================================================================
