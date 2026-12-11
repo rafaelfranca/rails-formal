@@ -1,7 +1,7 @@
 -------------------------------- MODULE Pool --------------------------------
 (* Checkout, checkin, the reaper and the group operations of
    ActiveRecord::ConnectionAdapters::ConnectionPool, as of rails/rails
-   992a6c1165e. One step of the model is one critical section of the pool's
+   49ed62d584f. One step of the model is one critical section of the pool's
    monitor (`synchronize`); what Ruby does between two critical sections is
    where other threads' steps interleave. README.md maps actions to methods.
 
@@ -32,11 +32,9 @@
    WakeOnFailedConnect #60268: a connect that fails wakes the waiting
                    threads when that leaves room, and a woken thread that
                    finds room establishes its own connection
-
-   RecheckPin is the change of #58490, not merged: checkout uses the pinned
-   connection whose lock it holds only while that pin lasts, and otherwise
-   releases both locks and reads @pinned_connection again. It is FALSE for
-   the code as it is.
+   RecheckPin      #58490: checkout uses the pinned connection whose lock it
+                   holds only while that pin lasts, and otherwise releases
+                   both locks and reads @pinned_connection again
 
    The others choose what the environment does.
    ConnectMayFail lets establishing a connection raise.
