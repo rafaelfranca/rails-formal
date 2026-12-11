@@ -99,3 +99,46 @@ class ListenerRacesTest < ActionCable::TestCase
     assert_empty callbacks
   end
 end
+
+# Replays the trace TLC finds for StaysListening in sentinel_race.cfg.
+# Listener#listen writes @subscribed_client before it subscribes to
+# INTERNAL_CHANNEL, the subscription that keeps Redis's count above zero.
+class ListenerSentinelRaceTest < ActionCable::TestCase
+  include ListenerFakes
+
+  teardown { listener_thread&.kill }
+
+  test "a channel removed before the listener's internal subscription ends the listener" do
+    build_listener
+
+    # stop the listener between `@subscribed_client = pubsub_client` and
+    # `pubsub_client.call("subscribe", INTERNAL_CHANNEL)`
+    at_sentinel, go = Queue.new, Queue.new
+    @pubsub.define_singleton_method(:call) do |*command|
+      if command == ["subscribe", "_action_cable_internal"]
+        at_sentinel << true
+        go.pop
+      end
+      super(*command)
+    end
+
+    # the listener starts with the first channel, whose SUBSCRIBE waits in
+    # @when_connected. Once the client is set, commands are sent at once
+    first, second = ->(_message) { }, ->(_message) { }
+    @listener.add_subscriber("a", first, nil)
+    at_sentinel.pop
+    @listener.remove_subscriber("a", first)
+    @listener.add_subscriber("b", second, nil)
+    assert_equal [["unsubscribe", "a"], ["subscribe", "b"]], @pubsub.commands
+
+    # what Redis answers to UNSUBSCRIBE a, SUBSCRIBE b, SUBSCRIBE internal,
+    # SUBSCRIBE a: the first leaves no subscription
+    go << true
+    @events << ["unsubscribe", "a", 0]
+    @events << ["subscribe", "b", 1]
+
+    assert listener_thread.join(2), "the listener's loop ended on the count of zero"
+    assert @listener.instance_variable_get(:@subscribers).key?("b"), "with a channel that has a subscriber"
+    assert_nil @listener.instance_variable_get(:@subscribed_client)
+  end
+end

@@ -212,6 +212,7 @@ check action_cable/pubsub PubSub gives_up                        violation Stays
 check action_cable/pubsub PubSub stale_confirmation_in_backoff   violation Confirmed
 check action_cable/pubsub PubSub when_connected_race             violation Listening
 check action_cable/pubsub PubSub when_connected_race_unsubscribe violation NoIdleChannel
+check action_cable/pubsub PubSub sentinel_race                   violation StaysListening
 check action_cable/pubsub PubSub callbacks_race                  violation Confirmed
 check action_cable/pubsub PubSub shutdown_during_reconnect       violation NoCrash
 check action_cable/pubsub PubSub shutdown_after_drop             violation ShutdownEnds
