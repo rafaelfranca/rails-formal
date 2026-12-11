@@ -1,15 +1,16 @@
 # frozen_string_literal: true
 
-# Reproduces on the real pool the trace TLC finds for NoLockCycle
-# (repin.cfg), the deadlock of https://github.com/rails/rails/issues/58478.
-# Copy into activerecord/test/cases/ of a rails/rails checkout and run:
+# Replays on the real pool the trace TLC finds for NoLockCycle
+# (before_58490.cfg), the deadlock of
+# https://github.com/rails/rails/issues/58478. Copy into
+# activerecord/test/cases/ of a rails/rails checkout and run:
 #
 #   cd activerecord && bin/test test/cases/repin_deadlock_test.rb
 #
-# The assertions describe the behaviour of
-# https://github.com/rails/rails/pull/58490, which is not merged: the test
-# fails on main (799ca3a1988) after its timeout, and passes with that pull
-# request applied.
+# The assertions describe the fixed behaviour. The deadlock was fixed by
+# https://github.com/rails/rails/pull/58490: the test fails on its parent
+# commit (5a046ace6cf, the first parent of its merge 49ed62d584f) after its
+# timeout.
 require "cases/helper"
 
 class RepinDeadlockTest < ActiveRecord::TestCase
