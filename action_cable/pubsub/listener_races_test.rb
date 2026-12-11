@@ -11,7 +11,7 @@
 # shifts and deletes from @subscribe_callbacks, without @subscription_lock,
 # which add_channel and remove_channel hold for the same variables.
 #
-# The assertions describe what happens today, on 799ca3a1988.
+# The assertions describe what happens today, on 5a046ace6cf.
 require_relative "listener_fakes"
 
 class ListenerRacesTest < ActionCable::TestCase

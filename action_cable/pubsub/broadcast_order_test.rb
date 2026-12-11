@@ -10,7 +10,7 @@
 # message to the server's executor, a pool of up to ten threads that keeps no
 # order between its tasks. The Redis adapter's listener is such a map too.
 #
-# The assertions describe what happens today, on 799ca3a1988. The second test
+# The assertions describe what happens today, on 5a046ace6cf. The second test
 # depends on how the threads are scheduled: it reports what it saw.
 require "test_helper"
 

@@ -11,8 +11,8 @@
 # sleeps in retry_connecting?. rails/rails#59023 drops the callbacks of
 # channels without subscribers in reset, which is before this removal.
 #
-# The assertions describe what happens today: they pass on 799ca3a1988, and
-# on 799ca3a1988 with the change of #59023.
+# The assertions describe what happens today: they pass on 5a046ace6cf, and
+# on 5a046ace6cf with the change of #59023.
 require_relative "listener_fakes"
 
 class StaleConfirmationTest < ActionCable::TestCase
