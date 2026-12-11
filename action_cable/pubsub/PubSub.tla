@@ -1,6 +1,6 @@
 ------------------------------- MODULE PubSub -------------------------------
 (* The pub/sub of Action Cable with the Redis and the async subscription
-   adapters, as of rails/rails 5a046ace6cf: SubscriberMap::Async, the Redis
+   adapters, as of rails/rails 81294c50497: SubscriberMap::Async, the Redis
    adapter's Listener, and the confirmation of a channel that streams.
    README.md maps actions to methods.
 
@@ -16,24 +16,22 @@
    that the Ruby does outside any lock. A task that waits for a lock while
    it holds another keeps the first.
 
-   ClaimsConfirmation is TRUE for the code as it is: #59751,
-   transmit_subscription_confirmation claims the confirmation with an
-   AtomicBoolean before it sends it. FALSE replays the code before it.
-
-   These are FALSE for the code as it is, and TRUE has the change of an open
-   pull request:
+   These are TRUE for the code as it is, and FALSE replays the code before
+   the pull request that merged them:
+   ClaimsConfirmation   #59751: transmit_subscription_confirmation claims
+                        the confirmation with an AtomicBoolean before it
+                        sends it
    OrdersMap            #59969: SubscriberMap::Async runs add_subscriber
                         and remove_subscriber in the order they were posted
-   RestartResubscribes  #59043: ensure_listener_running, when it replaces a
-                        dead thread, clears @subscribed_client and queues a
-                        resubscribe
-   MergesCallbacks      "no" for the code as it is. "reset" is #59023:
-                        Listener#reset, under @sync too, drops the callbacks
-                        of channels without subscribers and merges the
-                        others into one entry, which one acknowledgement
-                        runs. "resubscribe" is a design that is not in
-                        rails/rails: the same in Listener#resubscribe, where
-                        it reads @subscribers. "both" does it in both places
+   MergesCallbacks      #59023: Listener#resubscribe, under @sync and then
+                        @subscription_lock, drops the callbacks of channels
+                        without subscribers and merges the others into one
+                        entry, which one acknowledgement runs
+
+   RestartResubscribes is FALSE for the code as it is, and TRUE has the
+   change of an open pull request, #59043: ensure_listener_running, when it
+   replaces a dead thread, clears @subscribed_client and queues a
+   resubscribe
 
    Races is the set of unlocked windows of the listener's thread that other
    threads may enter. The code as it is has both:
@@ -95,15 +93,12 @@ CONSTANTS Adapter, Subs, SameStream, Rejects, Leavers, LeavesInBackoff, MaxDrops
           Races, ConnectsLocked, LocksCallbacks, Stops, ShutdownAnytime
 
 ASSUME Adapter \in {"redis", "async"} /\ Subs \subseteq {"s1", "s2"}
-ASSUME MergesCallbacks \in {"no", "reset", "resubscribe", "both"}
 ASSUME Races \subseteq {"when_connected", "callbacks"}
 ASSUME ConnectsLocked \in {"no", "order", "lock", "sync"}
 ASSUME Stops \in {"unsubscribe", "guard", "flag"}
 
 Redis == Adapter = "redis"
 StopsByFlag == Stops = "flag"
-MergesAtReset == MergesCallbacks \in {"reset", "both"}
-MergesAtResubscribe == MergesCallbacks \in {"resubscribe", "both"}
 TakesLock == ConnectsLocked \in {"lock", "sync"}
 \* Where the listener's thread is while it waits in next_event. With
 \* Stops = "flag" it gets there from "loop" by a read of @stopping
@@ -129,7 +124,7 @@ VARIABLES
   claimed,  \* Channel @subscription_confirmation_claimed, since #59751
   conf,     \* how many confirm_subscription each subscription was sent
   task,     \* where each task of the executor is
-  serq,     \* with #59969, the tasks of the SerializedExecution, in order
+  serq,     \* since #59969, the tasks of the SerializedExecution, in order
   sync,     \* who holds SubscriberMap @sync
   slock,    \* who holds Listener @subscription_lock
   map,      \* SubscriberMap @subscribers
@@ -490,23 +485,23 @@ Merged(q) == IF q = <<>> THEN <<>> ELSE <<UNION {q[i] : i \in DOMAIN q}>>
 Pruned == [c \in Streams |-> IF map[c] = {} THEN <<>> ELSE Merged(cbs[c])]
 
 \* Listener#resubscribe: the channels of @subscribers, read under @sync.
-\* With ConnectsLocked = "sync" the thread has both locks, and the design
-\* MergesCallbacks = "resubscribe" needs no step of its own. With "lock" it
-\* waits for @sync with @subscription_lock held
+\* With ConnectsLocked = "sync" the thread has both locks, and #59023 needs
+\* no step of its own. With "lock" it waits for @sync with
+\* @subscription_lock held
 LSnap ==
   /\ lpc = "snap"
   /\ lsnap' = {c \in Streams : map[c] # {}}
   /\ IF ConnectsLocked = "sync"
-       THEN /\ cbs' = IF MergesAtResubscribe THEN Pruned ELSE cbs
+       THEN /\ cbs' = IF MergesCallbacks THEN Pruned ELSE cbs
             /\ lpc' = "resend" /\ UNCHANGED sync
        ELSE /\ sync = None
-            /\ IF MergesAtResubscribe
+            /\ IF MergesCallbacks
                  THEN sync' = LIS /\ lpc' = "prune"
                  ELSE lpc' = "resend" /\ UNCHANGED sync
             /\ UNCHANGED cbs
   /\ UNCHANGED <<wpc, chan, task, serq, slock, map, wc, client, lcur, lpost, attempt, red, sd, pubv>>
 
-\* the design: still under @sync, it takes @subscription_lock for the callbacks
+\* #59023: still under @sync, it takes @subscription_lock for the callbacks
 LPrune ==
   /\ lpc = "prune" /\ slock \in {None, LIS}
   /\ cbs' = Pruned
@@ -567,8 +562,8 @@ LAckLock ==
      /\ lpc' = IF now # {} THEN "ackpost" ELSE "loop"
   /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, wc, client, lcur, lsnap, attempt, red, sd, pubv>>
 
-\* `@executor.post(&next_callback)`, and with #59023 one post for each
-\* callback of the entry
+\* one post for each callback of the entry, since #59023; before it
+\* `@executor.post(&next_callback)`, as each entry was one callback
 LAckPost(T) ==
   /\ lpc = "ackpost" /\ T \in lpost
   /\ lpost' = lpost \ {T}
@@ -615,23 +610,13 @@ LZero ==
   /\ lpc' = "dead"
   /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, lcur, lsnap, lpost, attempt, rsub, connok, up, drops, sd, pubv>>
 
-\* With #59023, Listener#reset takes @sync first
-LResetSync ==
-  /\ lpc = "rescue" /\ MergesAtReset /\ sync = None
-  /\ sync' = LIS
-  /\ lpc' = "reset"
-  /\ UNCHANGED <<wpc, chan, task, serq, slock, map, cbs, wc, client, lcur, lsnap, lpost, attempt, red, sd, pubv>>
-
 \* Listener#reset in the rescue of ConnectionError, under @subscription_lock
 LReset ==
-  /\ slock = None
-  /\ IF MergesAtReset
-       THEN lpc = "reset" /\ cbs' = Pruned /\ sync' = None
-       ELSE lpc = "rescue" /\ UNCHANGED <<cbs, sync>>
+  /\ lpc = "rescue" /\ slock = None
   /\ client' = FALSE
   /\ wc' = <<>>
   /\ lpc' = "retry"
-  /\ UNCHANGED <<wpc, chan, task, serq, slock, map, lcur, lsnap, lpost, attempt, red, sd, pubv>>
+  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, lcur, lsnap, lpost, attempt, red, sd, pubv>>
 
 \* retry_connecting?, with its sleep, then `when_connected { resubscribe }`
 \* and retry; or the thread ends. With Stops = "flag" it first reads
@@ -666,7 +651,7 @@ LTimeout ==
   /\ lpc' = "loop"
   /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lcur, lsnap, lpost, attempt, red, sd, pubv>>
 
-Listener == LConnect \/ LSetClient \/ LTakeSync \/ LTakeLock \/ LSentinel \/ LDrain \/ LSnap \/ LPrune \/ LResetSync \/ LResend \/ LFail \/ LAck \/ LAckLock \/ LAckEmpty \/ LAckDel \/ LMessage \/ LZero \/ LReset \/ LRetry \/ LRequeue \/ LStop \/ LTimeout
+Listener == LConnect \/ LSetClient \/ LTakeSync \/ LTakeLock \/ LSentinel \/ LDrain \/ LSnap \/ LPrune \/ LResend \/ LFail \/ LAck \/ LAckLock \/ LAckEmpty \/ LAckDel \/ LMessage \/ LZero \/ LReset \/ LRetry \/ LRequeue \/ LStop \/ LTimeout
 
 (* ------------------------------- shutdown ------------------------------- *)
 

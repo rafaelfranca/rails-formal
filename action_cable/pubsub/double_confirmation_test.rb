@@ -13,8 +13,9 @@
 # subscription_confirmation_sent? before either has set it. rails/rails#59751
 # claims the confirmation with an AtomicBoolean before it is sent.
 #
-# The assertions describe the fixed behaviour: they pass on 5a046ace6cf, and
-# fail on 2f95bdff2db1, the parent of #59751, with two confirmations.
+# The assertions describe the fixed behaviour: they pass on 5a046ace6cf and
+# 81294c50497, and fail on 2f95bdff2db1, the parent of #59751, with two
+# confirmations.
 require "test_helper"
 require "stubs/test_socket"
 

@@ -11,7 +11,7 @@
 # client and waits for the thread to end. Server#restart calls it, on every
 # code reload in development.
 #
-# The assertions describe what happens today, on 5a046ace6cf.
+# The assertions describe what happens today, on 81294c50497.
 require_relative "listener_fakes"
 
 class ListenerShutdownTest < ActionCable::TestCase

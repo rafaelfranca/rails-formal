@@ -1,10 +1,10 @@
 # frozen_string_literal: true
 
 # What the designs of "Listener fixes: designs checked" (README.md) do in the
-# places where listener_races_test.rb, listener_shutdown_test.rb and
-# stale_confirmation_test.rb show a hazard. It passes on 5a046ace6cf with
-# #59969, #59023 and #59043 and listener_fixes.diff applied, and
-# fails without the diff.
+# places where listener_races_test.rb and listener_shutdown_test.rb show a
+# hazard, and where stale_confirmation_test.rb showed one before #59023. It
+# passes on 81294c50497 with #59043 and listener_fixes.diff applied. Without
+# the diff each test fails but the last, which #59023 passes.
 require_relative "listener_fakes"
 
 class ListenerFixesTest < ActionCable::TestCase

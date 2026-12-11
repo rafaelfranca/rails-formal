@@ -11,7 +11,7 @@
 # With reconnect_attempts: 0 the listener ends when its connection is killed,
 # while Redis stays up.
 #
-# The assertions describe what happens today, on 5a046ace6cf. With the change
+# The assertions describe what happens today, on 81294c50497. With the change
 # of rails/rails#59043 the last assertion of the second test fails: the
 # channel is restored once a new channel restarts the listener. The first
 # test passes with it too.
