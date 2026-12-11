@@ -1,6 +1,6 @@
 ------------------------------- MODULE PubSub -------------------------------
 (* The pub/sub of Action Cable with the Redis and the async subscription
-   adapters, as of rails/rails 799ca3a1988: SubscriberMap::Async, the Redis
+   adapters, as of rails/rails 5a046ace6cf: SubscriberMap::Async, the Redis
    adapter's Listener, and the confirmation of a channel that streams.
    README.md maps actions to methods.
 
@@ -16,6 +16,10 @@
    that the Ruby does outside any lock. A task that waits for a lock while
    it holds another keeps the first.
 
+   ClaimsConfirmation is TRUE for the code as it is: #59751,
+   transmit_subscription_confirmation claims the confirmation with an
+   AtomicBoolean before it sends it. FALSE replays the code before it.
+
    These are FALSE for the code as it is, and TRUE has the change of an open
    pull request:
    OrdersMap            #59969: SubscriberMap::Async runs add_subscriber
@@ -30,8 +34,6 @@
                         runs. "resubscribe" is a design that is not in
                         rails/rails: the same in Listener#resubscribe, where
                         it reads @subscribers. "both" does it in both places
-   ClaimsConfirmation   #59751: transmit_subscription_confirmation claims
-                        the confirmation with an AtomicBoolean
 
    Races is the set of unlocked windows of the listener's thread that other
    threads may enter. The code as it is has both:
@@ -124,7 +126,7 @@ VARIABLES
   rej,      \* Channel @reject_subscription
   cnt,      \* Channel @defer_subscription_confirmation_counter
   sflag,    \* Channel @subscription_confirmation_sent
-  claimed,  \* with #59751, Channel @subscription_confirmation_claimed
+  claimed,  \* Channel @subscription_confirmation_claimed, since #59751
   conf,     \* how many confirm_subscription each subscription was sent
   task,     \* where each task of the executor is
   serq,     \* with #59969, the tasks of the SerializedExecution, in order

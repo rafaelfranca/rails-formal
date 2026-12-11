@@ -194,10 +194,11 @@ check action_cable/pubsub PubSub never_gives_up                  pass
 check action_cable/pubsub PubSub shutdown                        pass
 check action_cable/pubsub PubSub async                           pass
 check action_cable/pubsub PubSub settles                         pass
+check action_cable/pubsub PubSub confirmed_once                  pass
+check action_cable/pubsub PubSub async_confirmed_once            pass
+# fixed bugs, replayed
+check action_cable/pubsub PubSub before_59751                    violation ConfirmedOnce
 # what is open in it, and the pull request that closes each
-check action_cable/pubsub PubSub double_confirmation             violation ConfirmedOnce
-check action_cable/pubsub PubSub with_59751                      pass
-check action_cable/pubsub PubSub async_with_59751                pass
 check action_cable/pubsub PubSub rejected_keeps_stream           violation NoLeak
 check action_cable/pubsub PubSub unsubscribed_keeps_stream       violation NoLeak
 check action_cable/pubsub PubSub async_rejected_keeps_stream     violation NoLeak
@@ -217,7 +218,7 @@ check action_cable/pubsub PubSub callbacks_race                  violation Confi
 check action_cable/pubsub PubSub shutdown_during_reconnect       violation NoCrash
 check action_cable/pubsub PubSub shutdown_after_drop             violation ShutdownEnds
 check action_cable/pubsub PubSub shutdown_while_connecting       violation NoCrash
-# the four pull requests together
+# the three open pull requests together
 check action_cable/pubsub PubSub all_prs                         pass
 check action_cable/pubsub PubSub all_prs_two_streams             pass
 check action_cable/pubsub PubSub all_prs_async                   pass
@@ -256,7 +257,7 @@ check action_cable/pubsub PubSub fix_guard                       violation Shutd
 check action_cable/pubsub PubSub fix_connect_backoff             violation Confirmed
 check action_cable/pubsub PubSub fix_merge_backoff               pass
 check action_cable/pubsub PubSub fix_merge_without_connect       violation NoIdleChannel
-# the four designs together
+# the four designs together, with the three open pull requests
 check action_cable/pubsub PubSub fixes                           pass
 check action_cable/pubsub PubSub fixes_two_streams               pass
 check action_cable/pubsub PubSub fixes_drops                     pass

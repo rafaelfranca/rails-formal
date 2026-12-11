@@ -2,8 +2,8 @@
 
 # What the designs of "Listener fixes: designs checked" (README.md) do in the
 # places where listener_races_test.rb, listener_shutdown_test.rb and
-# stale_confirmation_test.rb show a hazard. It passes on 799ca3a1988 with
-# #59969, #59751, #59023 and #59043 and listener_fixes.diff applied, and
+# stale_confirmation_test.rb show a hazard. It passes on 5a046ace6cf with
+# #59969, #59023 and #59043 and listener_fixes.diff applied, and
 # fails without the diff.
 require_relative "listener_fakes"
 
