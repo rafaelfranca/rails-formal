@@ -207,6 +207,7 @@ check action_cable/pubsub PubSub shutdown_drop                   pass
 check action_cable/pubsub PubSub shutdown_outage                 pass
 check action_cable/pubsub PubSub shutdown_returns                pass
 check action_cable/pubsub PubSub shutdown_anytime                pass
+check action_cable/pubsub PubSub shutdown_anytime_returns        pass
 check action_cable/pubsub PubSub shutdown_then_subscribe         pass
 check action_cable/pubsub PubSub async                           pass
 check action_cable/pubsub PubSub settles                         pass
@@ -223,10 +224,7 @@ check action_cable/pubsub PubSub leaves_two_streams              pass
 check action_cable/pubsub PubSub leaves_drops                    pass
 check action_cable/pubsub PubSub leaves_shutdown                 pass
 # what is still open in it
-check action_cable/pubsub PubSub listener_after_shutdown         violation StaysShutDown
-check action_cable/pubsub PubSub subscription_after_shutdown     violation NoSubscriptionLeft
-check action_cable/pubsub PubSub subscribe_after_shutdown        violation NoSubscribeAfterShutdown
-check action_cable/pubsub PubSub restart_rejects_post            violation NoCrash
+check action_cable/pubsub PubSub confirmation_after_shutdown     violation NoConfirmationAfterShutdown
 # fixed bugs, replayed
 check action_cable/pubsub PubSub before_59751                    violation ConfirmedOnce
 check action_cable/pubsub PubSub before_59969                    violation NoLeak
@@ -244,6 +242,12 @@ check action_cable/pubsub PubSub before_60422_callbacks          violation Confi
 check action_cable/pubsub PubSub before_60422_shutdown_during_reconnect violation NoCrash
 check action_cable/pubsub PubSub before_60422_shutdown_while_connecting violation NoCrash
 check action_cable/pubsub PubSub before_60422_shutdown_then_subscribe violation ShutdownEnds
+check action_cable/pubsub PubSub before_60441                    violation StaysShutDown
+check action_cable/pubsub PubSub before_60441_subscription       violation NoSubscriptionLeft
+check action_cable/pubsub PubSub before_60441_subscribe          violation NoSubscribeAfterShutdown
+check action_cable/pubsub PubSub before_60441_restart            violation NoCrash
+check action_cable/pubsub PubSub before_60442                    violation NoCrash
+check action_cable/pubsub PubSub before_60442_shutdown_anytime   violation NoCrash
 # documented behaviour: no order between the broadcasts of a stream
 check action_cable/pubsub PubSub broadcast_order                 violation InOrder
 check action_cable/pubsub PubSub async_broadcast_order           violation InOrder
@@ -253,27 +257,30 @@ check action_cable/pubsub PubSub fix_order_sentinel              pass
 check action_cable/pubsub PubSub fix_lock_settle                 violation temporal
 check action_cable/pubsub PubSub fix_guard                       pass
 check action_cable/pubsub PubSub fix_flag_while_connecting       violation NoCrash
-# designs for the listener that outlives a shutdown and for the post that
-# Server#restart rejects, which are not in rails/rails
-check action_cable/pubsub PubSub fix_restart_order               pass
-check action_cable/pubsub PubSub fix_restart_order_alone         violation NoCrash
-check action_cable/pubsub PubSub fix_stopped_channel_alone       violation NoCrash
-check action_cable/pubsub PubSub fix_stopped_channel_restart     pass
-check action_cable/pubsub PubSub fix_stopped_channel_restart_leaves pass
-check action_cable/pubsub PubSub fix_stopped_listener_restart    pass
-check action_cable/pubsub PubSub fix_stopped_listener_restart_leaves pass
-check action_cable/pubsub PubSub fix_stopped_channel             pass
-check action_cable/pubsub PubSub fix_stopped_channel_drop        pass
-check action_cable/pubsub PubSub fix_stopped_channel_leaves      pass
-check action_cable/pubsub PubSub fix_stopped_channel_quiet       pass
-check action_cable/pubsub PubSub fix_stopped_channel_returns     pass
-check action_cable/pubsub PubSub fix_stopped_channel_settles     pass
+# the design rails/rails#60441 was not, which is not in rails/rails
 check action_cable/pubsub PubSub fix_stopped_listener            pass
 check action_cable/pubsub PubSub fix_stopped_listener_drop       pass
 check action_cable/pubsub PubSub fix_stopped_listener_leaves     pass
 check action_cable/pubsub PubSub fix_stopped_listener_quiet      pass
 check action_cable/pubsub PubSub fix_stopped_listener_returns    pass
 check action_cable/pubsub PubSub fix_stopped_listener_settles    pass
+check action_cable/pubsub PubSub fix_stopped_listener_restart    pass
+check action_cable/pubsub PubSub fix_stopped_listener_restart_leaves pass
+# two designs for the confirmation after a shutdown, which are not in
+# rails/rails: the guard, and the one that forgets with each of its halves alone
+check action_cable/pubsub PubSub fix_guards                      pass
+check action_cable/pubsub PubSub fix_guards_main                 pass
+check action_cable/pubsub PubSub fix_guards_leaves               pass
+check action_cable/pubsub PubSub fix_guards_settles              pass
+check action_cable/pubsub PubSub fix_forgets                     pass
+check action_cable/pubsub PubSub fix_forgets_two_streams         pass
+check action_cable/pubsub PubSub fix_forgets_drop                pass
+check action_cable/pubsub PubSub fix_forgets_leaves              pass
+check action_cable/pubsub PubSub fix_forgets_quiet               pass
+check action_cable/pubsub PubSub fix_forgets_returns             pass
+check action_cable/pubsub PubSub fix_forgets_settles             pass
+check action_cable/pubsub PubSub fix_forgets_drop_alone          violation NoConfirmationAfterShutdown
+check action_cable/pubsub PubSub fix_forgets_clear_alone         violation NoConfirmationAfterShutdown
 
 if [ ${#failed[@]} -eq 0 ]; then
   echo "$total of $total configurations as expected"

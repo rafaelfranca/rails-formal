@@ -1,6 +1,6 @@
 ------------------------------- MODULE PubSub -------------------------------
 (* The pub/sub of Action Cable with the Redis and the async subscription
-   adapters, as of rails/rails 00014aad7de: SubscriberMap::Async, the Redis
+   adapters, as of rails/rails bd3f8d6842d: SubscriberMap::Async, the Redis
    adapter's Listener, and the confirmation of a channel that streams.
    README.md maps actions to methods.
 
@@ -77,20 +77,34 @@
    With ConnectsLocked = "lock" or "sync" the first assumes nothing, and
    with LocksCallbacks the second: the locks decide
 
-   StaysStopped is a design for a finding that is open, and "no" is the code
-  as it is. Both have Listener#shutdown set @stopping whether or not there
-  is a thread, Redis#shutdown call it on a listener it creates if it has
-  none, and ensure_listener_running leave @stopping as it is:
-  "listener"  ensure_listener_running starts no thread once @stopping is
-              set. add_channel still adds the callback and queues its block
-  "channel"   add_channel and remove_channel return once @stopping is set
+   #60441 is StaysStopped = "channel": Listener#shutdown sets @stopping
+   whether or not there is a thread, Redis#shutdown calls it on a listener
+   it creates if it has none, ensure_listener_running leaves @stopping as
+   it is, and add_channel and remove_channel return once @stopping is set.
+   "no" is the code before it, and "listener" the design it was chosen
+   from: the same shutdown, and ensure_listener_running starts no thread
+   once @stopping is set, while add_channel still adds the callback and
+   queues its block
 
-  Restart says that the shutdown is the one of Server#restart, which shuts
-  the executor down too: "executor" before the adapter, as the code does,
-  and "adapter" after it, which is a design. "no" is Listener#shutdown
-  alone, and no post is rejected
+   #60442 is Restart = "adapter". Restart says that the shutdown is the one
+   of Server#restart, which shuts the executor down too: after the adapter
+   with "adapter", as the code does, and before it with "executor", the
+   code before #60442. "no" is Listener#shutdown alone, and no post is
+   rejected
 
-  ShutdownAnytime is not a design: Listener#shutdown may start while tasks
+   Forgets is the designs for a finding that is open, and {} is the code
+   as it is. With "drop" and "clear" together, or with "guard", no
+   subscriber is confirmed once the listener was shut down:
+   "drop"   add_channel, when it returns because @stopping is set, deletes
+            the channel from @subscribers, which its caller holds @sync for
+   "clear"  Listener#shutdown, once it has joined the thread, takes @sync
+            and clears @subscribers. A shutdown that found no thread
+            returns before that
+   "guard"  Listener#add_subscriber wraps the success callback in one that
+            reads @stopping, without a lock as the listener's loop does,
+            and returns if it is set. @subscribers is left as it is
+
+   ShutdownAnytime is not a design: Listener#shutdown may start while tasks
    of the executor are queued or running, and clients may subscribe and leave after it.
 
    The others choose the environment. Adapter is "redis" or "async". Subs
@@ -108,7 +122,8 @@ EXTENDS Naturals, Sequences, FiniteSets
 CONSTANTS Adapter, Subs, SameStream, Rejects, Leavers, LeavesInBackoff, MaxDrops, Outage,
           Attempts, Shutdown, Msgs,
           OrdersMap, RestartResubscribes, KeepsReconnecting, MergesCallbacks, ClaimsConfirmation,
-          Races, ConnectsLocked, LocksCallbacks, Stops, ShutdownAnytime, StaysStopped, Restart
+          Races, ConnectsLocked, LocksCallbacks, Stops, ShutdownAnytime, StaysStopped, Restart,
+          Forgets
 
 ASSUME Adapter \in {"redis", "async"} /\ Subs \subseteq {"s1", "s2"}
 ASSUME Races \subseteq {"when_connected", "callbacks"}
@@ -119,6 +134,8 @@ ASSUME StaysStopped \in {"no", "listener", "channel"}
 ASSUME StaysStopped # "no" => Stops = "flag"
 ASSUME Restart \in {"no", "executor", "adapter"}
 ASSUME Restart # "no" => Adapter = "redis"
+ASSUME Forgets \subseteq {"drop", "clear", "guard"}
+ASSUME Forgets # {} => StaysStopped = "channel"
 
 Redis == Adapter = "redis"
 StopsByFlag == Stops = "flag"
@@ -317,8 +334,18 @@ Add(s) ==
   /\ map[c] = {} /\ Redis => MayLock
   /\ map' = [map EXCEPT ![c] = @ \cup {s}]
   /\ sync' = T
-  /\ task' = [task EXCEPT ![T] = IF map[c] = {} /\ Redis THEN "lock" ELSE "cdec"]
+  /\ task' = [task EXCEPT ![T] = IF map[c] = {} /\ Redis THEN "lock" ELSE IF "guard" \in Forgets THEN "guard" ELSE "cdec"]
   /\ UNCHANGED <<wpc, chan, serq, slock, cbs, wc, client, lis, red, sd, pubv>>
+
+\* With "guard" in Forgets, the success callback reads @stopping, without
+\* a lock, and returns if it is set: in the add task under @sync, or in a
+\* task the listener posted
+Guard(T) ==
+  /\ task[T] = "guard"
+  /\ IF stopping
+       THEN Fin(T)
+       ELSE task' = [task EXCEPT ![T] = "cdec"] /\ UNCHANGED <<serq, sync, slock>>
+  /\ UNCHANGED <<wpc, chan, map, cbs, wc, client, lis, red, sd, pubv>>
 
 \* The listener's thread is between its reset and the read of @subscribers
 \* in resubscribe
@@ -340,7 +367,7 @@ Remove(s) ==
 \* add_channel: ensure_listener_running, which starts a thread or replaces a
 \* dead one, and the callback is added to @subscribe_callbacks. With
 \* StaysStopped = "listener", ensure_listener_running returns when it reads
-\* @stopping, and neither design clears it
+\* @stopping, and since #60441 nothing clears it
 Lock(T) ==
   LET c == Stream(T[2])  add == T[1] = "add"  dead == lpc \in {"dead", "crashed"} IN
   /\ T[1] \in {"add", "remove"} /\ task[T] = "lock"
@@ -358,15 +385,17 @@ Lock(T) ==
   /\ task' = [task EXCEPT ![T] = "wc"]
   /\ UNCHANGED <<wpc, chan, serq, sync, map, lcur, lsnap, lpost, red, spc, woken, sgen, lost, xdown, pubv>>
 
-\* With StaysStopped = "channel", add_channel and remove_channel return
-\* when they read @stopping under @subscription_lock: no thread, no
-\* callback and no block
+\* Since #60441, add_channel and remove_channel return when they read
+\* @stopping under @subscription_lock: no thread, no callback and no
+\* block. With "drop" in Forgets, add_channel first deletes
+\* the channel from @subscribers, under the @sync of add_subscriber
 LockStopped(T) ==
   /\ T[1] \in {"add", "remove"} /\ task[T] = "lock"
   /\ slock = None
   /\ StaysStopped = "channel" /\ stopping
+  /\ map' = IF "drop" \in Forgets /\ T[1] = "add" THEN [map EXCEPT ![Stream(T[2])] = {}] ELSE map
   /\ Fin(T)
-  /\ UNCHANGED <<wpc, chan, map, cbs, wc, client, lis, red, sd, pubv>>
+  /\ UNCHANGED <<wpc, chan, cbs, wc, client, lis, red, sd, pubv>>
 
 \* when_connected: the read of @subscribed_client
 ReadClient(T) ==
@@ -613,7 +642,7 @@ LAckPost(T) ==
   /\ IF xdown
        THEN lpost' = {} /\ lpc' = "crashed" /\ UNCHANGED task
        ELSE /\ lpost' = lpost \ {T}
-            /\ task' = [task EXCEPT ![T] = "cdec"]
+            /\ task' = [task EXCEPT ![T] = IF "guard" \in Forgets THEN "guard" ELSE "cdec"]
             /\ lpc' = IF lpost' = {} THEN AfterAck ELSE lpc
   /\ UNCHANGED <<wpc, chan, serq, sync, slock, map, cbs, wc, client, lcur, lsnap, attempt, red, sd, pubv>>
 
@@ -745,8 +774,8 @@ MayStop ==
      /\ \A s \in Subs : wpc[s] \in {"idle", "live", "gone"}
 
 \* With Restart, the shutdown is the one of Server#restart, which also
-\* shuts the executor down: before the adapter with "executor", as the code
-\* does, and after it with "adapter". The executor still runs the tasks it
+\* shuts the executor down: after the adapter with "adapter", as the code
+\* does since #60442, and before it with "executor". The executor still runs the tasks it
 \* has, and rejects a post: SerializedExecution then runs an add_subscriber
 \* or a remove_subscriber in the caller, which is a task here all the same,
 \* and a post of the listener raises
@@ -759,9 +788,9 @@ XShutdown ==
 
 \* Listener#shutdown takes @subscription_lock, and returns if there never
 \* was a thread. Since #59043 it sets @stopping there and broadcasts
-\* @stopped, which wakes the listener if it waits on it. With StaysStopped
-\* it sets @stopping before it looks for a thread, and Redis#shutdown calls
-\* it on a listener it creates if it has none
+\* @stopped, which wakes the listener if it waits on it. Since #60441 it
+\* sets @stopping before it looks for a thread, and Redis#shutdown calls it
+\* on a listener it creates if it has none
 SStart ==
   /\ Shutdown /\ spc = "off" /\ slock = None /\ MayLock
   /\ MayStop
@@ -812,10 +841,18 @@ SQueue ==
 CanReturn == lpc \in {"dead", "crashed"} \/ (StopsByFlag /\ gen # sgen)
 SWait ==
   /\ spc = "wait" /\ CanReturn
-  /\ spc' = "done"
+  /\ spc' = IF "clear" \in Forgets THEN "clear" ELSE "done"
   /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lis, red, stopping, woken, gen, sgen, lost, xdown, pubv>>
 
-Stop == XShutdown \/ SStart \/ SRead \/ SSend \/ SQueue \/ SWait
+\* With "clear" in Forgets, shutdown then takes @sync, with no
+\* other lock, and clears @subscribers
+SClear ==
+  /\ spc = "clear" /\ sync = None
+  /\ map' = [c \in Streams |-> {}]
+  /\ spc' = "done"
+  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, cbs, wc, client, lis, red, stopping, woken, gen, sgen, lost, xdown, pubv>>
+
+Stop == XShutdown \/ SStart \/ SRead \/ SSend \/ SQueue \/ SWait \/ SClear
 
 (* ---------------------------- the environment --------------------------- *)
 
@@ -862,7 +899,7 @@ Sys ==
                      \/ SetReject(s) \/ Leave(s) \/ WDec(s) \/ WRead(s) \/ WCheck(s) \/ WSend(s)
                      \/ Add(s) \/ Remove(s)
                      \/ \E m \in 1..Msgs : Deliver(s, m) \/ LMsgPost(<<s, m>>) \/ PubPost(<<s, m>>)
-  \/ \E T \in Tasks : LAckPost(T) \/ Lock(T) \/ LockStopped(T) \/ ReadClient(T) \/ Send(T) \/ Queue(T) \/ CDec(T) \/ CRead(T) \/ CCheck(T) \/ CSend(T)
+  \/ \E T \in Tasks : LAckPost(T) \/ Lock(T) \/ LockStopped(T) \/ ReadClient(T) \/ Send(T) \/ Queue(T) \/ Guard(T) \/ CDec(T) \/ CRead(T) \/ CCheck(T) \/ CSend(T)
   \/ Listener \/ Stop
 
 Next == Sys \/ Restore \/ Publish \/ \E o \in BOOLEAN : Drop(o)
@@ -885,7 +922,7 @@ Quiet ==
   /\ \A s \in Subs : wpc[s] \in {"idle", "live", "gone"}
   /\ dl = {} /\ ppost = {}
   /\ lpc \in {"none", "dead", "crashed"} \/ (lpc = Waiting /\ connok /\ acks = <<>> /\ ~(StopsByFlag /\ stopping))
-  /\ spc \in {"off", "wait", "done", "raised"}
+  /\ spc \in {"off", "wait", "done", "raised"}  \* "clear" waits for @sync only
   /\ spc = "wait" => ~CanReturn
 
 Live(s) == wpc[s] = "live"
@@ -899,8 +936,8 @@ ConfirmedOnce == \A s \in Subs : conf[s] <= 1
 \* A subscription that was rejected or has unsubscribed is not left in
 \* @subscribers
 NoLeak == Quiet => \A s \in Subs : wpc[s] = "gone" => s \notin map[Stream(s)]
-\* and one that stays is in it
-Tracked == Quiet => \A s \in Subs : Live(s) => s \in map[Stream(s)]
+\* and one that stays is in it. "drop" and "clear" have a shutdown forget them
+Tracked == Quiet /\ ~(Forgets \cap {"drop", "clear"} # {} /\ stopping) => \A s \in Subs : Live(s) => s \in map[Stream(s)]
 \* A subscription that stays is confirmed
 Confirmed == Running => \A s \in Subs : Live(s) => conf[s] >= 1
 \* Redis has the listener subscribed to every channel that has subscribers
@@ -928,6 +965,12 @@ Subscribes ==
   \/ lpc = "resend" /\ lpc' = "drain" /\ lsnap # {} /\ client /\ connok
 \* An action property: and Redis is sent no SUBSCRIBE
 NoSubscribeAfterShutdown == [][spc = "done" => ~Subscribes]_vars
+\* An action property: and the adapter calls no success callback, so no
+\* subscriber is confirmed. A task gets to "cdec" when add_subscriber finds
+\* the channel in @subscribers, or when the listener posts the callback,
+\* and with "guard" in Forgets once the callback has read @stopping
+NoConfirmationAfterShutdown ==
+  [][spc = "done" /\ Redis => \A T \in Tasks : task'[T] = "cdec" => task[T] = "cdec"]_vars
 \* The listener's thread does not end with an exception it does not rescue
 NoCrash == lpc # "crashed"
 \* A temporal property, for FairSpec: every task and thread comes to rest.

@@ -1,12 +1,14 @@
 # frozen_string_literal: true
 
-# An open finding of the model, listener_after_shutdown: a channel added once Listener#shutdown has returned
-# starts a listener that nothing ends. Stand-ins for Redis. Copy this file
+# Replays rails/rails#60441, the configuration before_60441: a channel added
+# once Listener#shutdown has returned started a listener that nothing ended.
+# Stand-ins for Redis. Copy this file
 # and listener_fakes.rb into actioncable/test/subscription_adapter/ and run:
 #
 #   cd actioncable && bin/test test/subscription_adapter/listener_after_shutdown_test.rb
 #
-# Both fail on 00014aad7de.
+# Both pass on 2f43647cb57, the merge of #60441, and fail on c3e5b4626f0, its
+# first parent.
 require_relative "listener_fakes"
 
 class ListenerAfterShutdownTest < ActionCable::TestCase

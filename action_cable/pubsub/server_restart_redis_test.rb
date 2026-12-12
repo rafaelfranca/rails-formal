@@ -1,17 +1,18 @@
 # frozen_string_literal: true
 
-# The open finding of listener_after_shutdown_test.rb through Server#restart,
-# against a real Redis server that nothing else uses: a stream_from still
+# Replays rails/rails#60441 and #60442 through Server#restart, against a real
+# Redis server that nothing else uses. Before #60441, a stream_from still
 # queued in the "streamer" executor when the server restarts, or one that
-# reaches the adapter after it, leaves a listener thread and a Redis
-# subscription behind. Copy into actioncable/test/subscription_adapter/ and run:
+# reaches the adapter after it, left a listener thread and a Redis
+# subscription behind (before_60441). Before #60442, Server#restart shut the
+# executor down before the adapter, and the listener still posted to it
+# (before_60442). Copy into actioncable/test/subscription_adapter/ and run:
 #
 #   cd actioncable && REDIS_URL=redis://127.0.0.1:6379/1 bin/test test/subscription_adapter/server_restart_redis_test.rb
 #
-# The three tests fail on 00014aad7de. The first two are the configuration
-# listener_after_shutdown, and the third is restart_rejects_post:
-# Server#restart shuts the executor down before the adapter, and the
-# listener still posts to it.
+# The first two tests pass on 2f43647cb57, the merge of #60441, and fail on
+# c3e5b4626f0, its first parent. The third passes on bd3f8d6842d, the merge
+# of #60442, and fails on 2f43647cb57, its first parent.
 require "test_helper"
 require "action_cable/subscription_adapter/redis"
 require "active_support/core_ext/hash/indifferent_access"
