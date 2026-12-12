@@ -14,14 +14,7 @@ require "cases/helper"
 class MaintenanceLeakTest < ActiveRecord::TestCase
   self.use_transactional_tests = false
 
-  # The pool runs maintenance on its async executor when it has one, as the
-  # reaper does in an application. test/support/connection.rb of Active Record
-  # configures the global one; a stand-in for cases/helper does not, and then
-  # keep_alive would run the stuck ping on the test's own thread.
   setup do
-    @async_query_executor = ActiveRecord.async_query_executor
-    ActiveRecord.async_query_executor = :global_thread_pool
-
     config = ActiveRecord::Base.connection_pool.db_config
     db_config = ActiveRecord::DatabaseConfigurations::HashConfig.new(
       config.env_name, config.name,
@@ -31,11 +24,13 @@ class MaintenanceLeakTest < ActiveRecord::TestCase
     @pool = ActiveRecord::ConnectionAdapters::ConnectionPool.new(pool_config)
   end
 
-  teardown do
-    @pool.disconnect!
-    ActiveRecord.async_query_executor = @async_query_executor
-  end
+  teardown { @pool.disconnect! }
 
+  # The pool runs maintenance on its async executor when it has one, as the
+  # reaper does in an application. The tests of Active Record configure the
+  # global one (ARTest.connect, and cases/helper.rb here); without it
+  # keep_alive would run the stuck ping on the test's own thread.
+  #
   # A keepalive ping is stuck, as on a database that stopped answering.
   # disconnect! gives up waiting for that connection and takes it. When the
   # ping returns, return_from_maintenance raises in conn.expire. Before #60256

@@ -6,6 +6,7 @@ set -u
 TLC_BIN=${TLC_BIN:-tlc}
 cd "$(dirname "$0")/.."
 status=0
+total=0 failed=()
 beat= meta=
 # stop the heartbeat and remove TLC's directory however the script ends, Ctrl-C included
 trap '[ -n "$beat" ] && kill "$beat" 2>/dev/null; [ -n "$meta" ] && rm -rf "$meta"' EXIT
@@ -24,6 +25,7 @@ check() { # <dir> <module> <config> <pass|violation> [violated invariant or acti
   out=$(cd "$1" && "$TLC_BIN" -workers auto -metadir "$meta/states" -config "$3.cfg" "$2.tla" 2>&1)
   kill "$beat"; wait "$beat" 2>/dev/null; beat=
   rm -rf "$meta"; meta=
+  total=$((total + 1))
   local got=pass
   if [ "${5:-}" = temporal ]; then
     grep -Eq "Temporal propert(y [^ ]+ was|ies were) violated" <<<"$out" && got=violation
@@ -34,7 +36,7 @@ check() { # <dir> <module> <config> <pass|violation> [violated invariant or acti
   if [ "$got" = "$4" ]; then
     echo "ok    $1/$3: $got"
   else
-    echo "FAIL  $1/$3: expected $4, got $got"; echo "$out" | tail -20; status=1
+    echo "FAIL  $1/$3: expected $4, got $got"; echo "$out" | tail -20; status=1; failed+=("$1/$3")
   fi
 }
 
@@ -247,4 +249,10 @@ check action_cable/pubsub PubSub fix_lock_settle                 violation tempo
 check action_cable/pubsub PubSub fix_guard                       pass
 check action_cable/pubsub PubSub fix_flag_while_connecting       violation NoCrash
 
+if [ ${#failed[@]} -eq 0 ]; then
+  echo "$total of $total configurations as expected"
+else
+  echo "${#failed[@]} of $total configurations not as expected:"
+  printf "  %s\n" "${failed[@]}"
+fi
 exit $status

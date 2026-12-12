@@ -22,6 +22,35 @@ TLC_BIN=manyan bin/check
 
 With manyan, `bin/check` takes about three and a half minutes. TLC stays the reference: confirm a finding with it before it counts.
 
+## Running the Ruby tests
+
+The Ruby tests next to each model run against the real Rails code, at the commit the model is pinned to, or at the parent of a fix to see its replay fail. Each test's header says how to run it in a rails/rails checkout with Rails' bundle: copy it into the framework's test directory and use `bin/test`.
+
+They also run in place, from this repository, with Ruby 3.4 and a few gems instead of Rails' bundle. Stand-ins for Rails' test helpers do what Rails' own setup does that these tests rely on, and nothing more:
+
+- `active_record/cases/helper.rb` stands in for `activerecord/test/cases/helper.rb`: a SQLite database in a temporary directory, the global async executor on the pools as `ARTest.connect` sets it, `Thread.abort_on_exception`, and `ActiveRecord::TestCase` with transactional tests.
+- `active_support/parallelization/abstract_unit.rb` stands in for `activesupport/test/abstract_unit.rb`, which the tests there `require_relative`.
+- The Action Cable tests use Rails' own `actioncable/test/test_helper.rb`, which needs no bundle.
+
+Install the gems once:
+
+```sh
+gem install minitest minitest-mock sqlite3 i18n tzinfo concurrent-ruby connection_pool base64 drb bigdecimal \
+  json psych logger securerandom uri ractor-dispatch timeout nio4r websocket-driver zeitwerk puma rack \
+  redis redis-client rake
+```
+
+Then, with rails/rails checked out at the commit to test in `$RAILS`, run a test from its framework's directory there, with these directories on the load path:
+
+```sh
+RF=$PWD # this repository
+cd $RAILS/activerecord && ruby -I $RF/active_record -I lib -I ../activemodel/lib -I ../activesupport/lib -I ../railties/lib $RF/active_record/pool/stranded_waiter_test.rb
+cd $RAILS/activesupport && ruby -I lib -I ../railties/lib $RF/active_support/parallelization/early_stop_test.rb
+cd $RAILS/actioncable && ruby -I test -I lib -I ../actionpack/lib -I ../activemodel/lib -I ../activesupport/lib -I ../railties/lib $RF/action_cable/pubsub/listener_races_test.rb
+```
+
+`railties/lib` holds the Minitest plugin that `active_support/testing/autorun` loads. A test that reads `REDIS_URL`, such as `listener_redis_test.rb`, needs a Redis server that nothing else uses, for example `REDIS_URL=redis://127.0.0.1:6379/1`. `live_system_test.rb` and `streaming_across_teardown_test.rb` of `active_record/pinned_lease` need a Rails application, Capybara and a browser, and Rails' test models: run them as their headers say.
+
 ## Models
 
 ### `active_record/pinned_lease`
