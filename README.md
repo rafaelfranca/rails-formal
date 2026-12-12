@@ -751,7 +751,8 @@ What must happen in the end is checked as an invariant of the states in which no
 | `StaysShutDown` | once `Listener#shutdown` has returned, the listener has no thread |
 | `NoSubscriptionLeft` | and Redis has its connection subscribed to nothing, unless Redis never answered the `UNSUBSCRIBE` of the shutdown |
 | `NoSubscribeAfterShutdown` | an action property: and Redis is sent no `SUBSCRIBE` |
-| `NoConfirmationAfterShutdown` | an action property: and the adapter calls no success callback, so no subscriber is confirmed. A callback that was called before the shutdown returned may still send its confirmation after it |
+| `NoConfirmationAfterShutdown` | and a subscription whose `add_subscriber` ran after that is never sent `confirm_subscription`, by the success callback or by the worker |
+| `NothingSentAfterShutdown` | an action property, which holds with no design: and no client is sent `confirm_subscription` at all. A subscription added before the shutdown returned may be sent it afterwards |
 | `InOrder` | a subscription is sent the broadcasts of its stream in their order |
 | `Settles` | a temporal property: every task and thread comes to rest, so no lock is waited for forever. It assumes that whatever can take a step takes it, and that Redis comes back |
 | `ShutdownReturns` | a temporal property: a shutdown returns, with the same assumption except that Redis may stay unreachable |
@@ -766,26 +767,33 @@ What must happen in the end is checked as an invariant of the states in which no
 | `shutdown`, `shutdown_drop` | the adapter may be shut down once no task is left, with no drop and with one, one subscription for the second: also `StaysShutDown`, `NoSubscriptionLeft`, `NoSubscribeAfterShutdown` and `NoConfirmationAfterShutdown` | holds, 4,507 and 1,082 states |
 | `shutdown_outage` | a drop, Redis may be unreachable, and a shutdown: the same | holds, 58,611 states |
 | `shutdown_returns` | the same: `ShutdownReturns`, Redis may stay unreachable | holds, 58,611 states |
-| `shutdown_anytime` | one subscription, a drop, and a shutdown at any moment, tasks queued or running, and a subscribe after it: `NoCrash`, `ShutdownEnds`, `ShutdownWakes`, `StaysShutDown`, `NoSubscriptionLeft`, `NoSubscribeAfterShutdown` | holds, 3,513 states |
-| `shutdown_then_subscribe` | two streams, and a shutdown at any moment, no drop: the same | holds, 41,139 states |
-| `shutdown_anytime_returns` | two subscriptions, a drop, an outage and a shutdown at any moment, Redis may stay unreachable: `ShutdownReturns` | holds, 304,107 states |
+| `shutdown_anytime` | one subscription, a drop, and a shutdown at any moment, tasks queued or running, and a subscribe after it: `NoCrash`, `ShutdownEnds`, `ShutdownWakes`, `StaysShutDown`, `NoSubscriptionLeft`, `NoSubscribeAfterShutdown` | holds, 3,525 states |
+| `shutdown_then_subscribe` | two streams, and a shutdown at any moment, no drop: the same | holds, 43,251 states |
+| `shutdown_anytime_returns` | two subscriptions, a drop, an outage and a shutdown at any moment, Redis may stay unreachable: `ShutdownReturns` | holds, 345,675 states |
 | `async` | the async adapter: `ConfirmedOnce`, `Tracked` and `Confirmed` | holds, 508 states |
 | `settles`, `settles_drops` | rejections, unsubscribes, a drop or two, an outage and a shutdown: `Settles` only | holds, 487,046 and 1,429,023 states |
-| `settles_shutdown_anytime` | unsubscribes, a drop, an outage and a shutdown at any moment: `Settles` | holds, 871,725 states |
+| `settles_shutdown_anytime` | unsubscribes, a drop, an outage and a shutdown at any moment: `Settles` | holds, 960,781 states |
 | `confirmed_once`, `async_confirmed_once` | rejections, unsubscribes and a drop, Redis and async: `ConfirmedOnce` | holds, 264,696 and 2,308 states |
 | `no_leak`, `async_no_leak` | rejections and unsubscribes, Redis and async: every property of `main`, and of `async` with `NoLeak` | holds, 28,931 and 2,308 states |
 | `async_leaves` | the same with a shutdown, async | holds, 2,333 states |
 | `confirmed_after_drops` | unsubscribes at any time, also while the listener waits to reconnect, and two drops: `Confirmed` | holds, 297,526 states |
 | `leaves`, `leaves_two_streams` | rejections, unsubscribes at any time, a drop and an outage, one stream and two: every property of `main` | holds, 441,692 and 1,170,144 states |
 | `leaves_drops` | unsubscribes, two drops and an outage: the same | holds, 541,938 states |
-| `leaves_shutdown` | unsubscribes, a drop, an outage and a shutdown at any moment: the same, and `StaysShutDown`, `NoSubscriptionLeft` and `NoSubscribeAfterShutdown` | holds, 871,725 states |
+| `leaves_shutdown` | unsubscribes, a drop, an outage and a shutdown at any moment: the same, and `StaysShutDown`, `NoSubscriptionLeft` and `NoSubscribeAfterShutdown` | holds, 960,781 states |
 | `broadcast_order`, `async_broadcast_order` | one subscription and two broadcasts, Redis and async: `InOrder` | violated in 26 and 11 states, documented behaviour, see below |
 
 #### Open on current main
 
 | Configuration | Meaning | Result |
 |---|---|---|
-| `confirmation_after_shutdown` | one stream, a shutdown at any moment and subscribes after it, no drop: `NoConfirmationAfterShutdown` | violated in 7 states |
+| `confirmation_after_shutdown` | one stream, a shutdown at any moment and subscribes after it, no drop: `NoConfirmationAfterShutdown` | violated in 12 states |
+
+What the code allows, and each design for the open finding too:
+
+| Configuration | Meaning | Result |
+|---|---|---|
+| `sent_after_shutdown` | two streams, a shutdown at any moment, no drop: `NothingSentAfterShutdown` | violated in 26 states |
+| `fix_guards_sent_late`, `fix_forgets_sent_late` | the same with each design, one stream | violated in 21 states each |
 
 Each replay below has its configuration, with the switch of its pull request off, and the configurations above hold with it on.
 
@@ -814,7 +822,7 @@ Each replay below has its configuration, with the switch of its pull request off
 
 #### Open: a subscriber added once the listener was shut down is confirmed when its channel still has one
 
-`confirmation_after_shutdown`: since #60441 `add_channel` returns once `@stopping` is set, so a subscriber of a channel without subscribers is never confirmed after a shutdown. But `SubscriberMap#add_subscriber` calls `add_channel` only for a channel that is not in `@subscribers`, and calls the success callback itself for one that is. Nothing takes a channel out of `@subscribers` at a shutdown, so a subscriber added later to a channel that still has one is confirmed, with no listener and no subscription in Redis. The shortest trace is seven states: two subscriptions post their `add_subscriber` for one stream; the first runs up to `add_channel`; a shutdown that finds no thread sets `@stopping` and returns; `add_channel` returns without a callback, leaving the first subscriber in `@subscribers`; the second `add_subscriber` finds the channel and calls its success callback. The same holds for a channel whose subscriber was confirmed before a shutdown that ended the thread. Nothing starts and nothing leaks: `StaysShutDown`, `NoSubscriptionLeft`, `NoSubscribeAfterShutdown` and `NoCrash` hold in the configurations of current main.
+`confirmation_after_shutdown`: since #60441 `add_channel` returns once `@stopping` is set, so a subscriber of a channel without subscribers is never confirmed after a shutdown. But `SubscriberMap#add_subscriber` calls `add_channel` only for a channel that is not in `@subscribers`, and calls the success callback itself for one that is. Nothing takes a channel out of `@subscribers` at a shutdown, so a subscriber added later to a channel that still has one is confirmed, with no listener and no subscription in Redis. The shortest trace is twelve states: two subscriptions post their `add_subscriber` for one stream; the first runs up to `add_channel`; a shutdown that finds no thread sets `@stopping` and returns; `add_channel` returns without a callback, leaving the first subscriber in `@subscribers`; the second `add_subscriber` finds the channel and calls its success callback, and with the decrement of its worker the counter is at zero and `confirm_subscription` is sent. The same holds for a channel whose subscriber was confirmed before a shutdown that ended the thread. Nothing starts and nothing leaks: `StaysShutDown`, `NoSubscriptionLeft`, `NoSubscribeAfterShutdown` and `NoCrash` hold in the configurations of current main.
 
 The paths to it are the two of #60441, below: an `add_subscriber` still queued in the executor when the server restarts, and one that reaches the old adapter after it. `Server#restart` closes every connection first, and `Socket#transmit` returns when the WebSocket is not alive, so the confirmation of a connection it closed is not sent. A connection that is added while `Server#restart` runs, after `each_connection` and before `connections_map.clear`, is not closed: one of its channels that read `pubsub` before the restart and subscribes after it would be confirmed for a stream that never gets a broadcast. That is read from the code, and not reproduced.
 
@@ -829,20 +837,22 @@ Two designs are constants of the model, `Forgets`, which is a set and empty in e
 
 | Configuration | Meaning | Result |
 |---|---|---|
-| `fix_guards` | `"guard"`, one stream, a shutdown at any moment and subscribes after it, no drop: `NoCrash`, `ShutdownEnds`, `ShutdownWakes`, `StaysShutDown`, `NoSubscriptionLeft`, `NoSubscribeAfterShutdown`, `NoConfirmationAfterShutdown` | holds, 50,019 states |
+| `fix_guards` | `"guard"`, one stream, a shutdown at any moment and subscribes after it, no drop: `NoCrash`, `ShutdownEnds`, `ShutdownWakes`, `StaysShutDown`, `NoSubscriptionLeft`, `NoSubscribeAfterShutdown`, `NoConfirmationAfterShutdown` | holds, 52,563 states |
 | `fix_guards_main` | `"guard"` without a shutdown: every property of `main` | holds, 4,873 states |
-| `fix_guards_leaves`, `fix_guards_settles` | `"guard"`, unsubscribes, a drop, an outage and a shutdown at any moment: every property of `main` and those; and `Settles` | holds, 1,234,664 states |
-| `fix_forgets`, `fix_forgets_two_streams` | `"drop"` and `"clear"`, one stream and two, a shutdown at any moment, no drop: the properties of `fix_guards` | holds, 36,153 and 46,557 states |
-| `fix_forgets_drop` | the same, one subscription and a drop | holds, 3,804 states |
-| `fix_forgets_leaves`, `fix_forgets_settles` | the same, unsubscribes, a drop, an outage and a shutdown at any moment: every property of `main` and those; and `Settles` | holds, 893,958 states |
+| `fix_guards_leaves`, `fix_guards_settles` | `"guard"`, unsubscribes, a drop, an outage and a shutdown at any moment: every property of `main` and those; and `Settles` | holds, 1,271,432 states |
+| `fix_forgets`, `fix_forgets_two_streams` | `"drop"` and `"clear"`, one stream and two, a shutdown at any moment, no drop: the properties of `fix_guards` | holds, 36,321 and 47,697 states |
+| `fix_forgets_drop` | the same, one subscription and a drop | holds, 3,816 states |
+| `fix_forgets_leaves`, `fix_forgets_settles` | the same, unsubscribes, a drop, an outage and a shutdown at any moment: every property of `main` and those; and `Settles` | holds, 898,710 states |
 | `fix_forgets_quiet` | the same, a drop, an outage, and a shutdown once no task is left, so without the race | holds, 58,895 states |
-| `fix_forgets_returns` | the same, a shutdown at any moment, Redis may stay unreachable: `ShutdownReturns` | holds, 309,021 states |
-| `fix_forgets_drop_alone` | `"drop"` without `"clear"`: `NoConfirmationAfterShutdown` | violated in 14 states |
-| `fix_forgets_clear_alone` | `"clear"` without `"drop"`: the same | violated in 7 states |
+| `fix_forgets_returns` | the same, a shutdown at any moment, Redis may stay unreachable: `ShutdownReturns` | holds, 309,189 states |
+| `fix_forgets_drop_alone` | `"drop"` without `"clear"`: `NoConfirmationAfterShutdown` | violated in 19 states |
+| `fix_forgets_clear_alone` | `"clear"` without `"drop"`: the same | violated in 12 states |
 
 Both designs hold the property and every other one, with the race and without it. The one that forgets needs both of its halves. Without the clear, a subscriber that was confirmed before the shutdown keeps its channel in `@subscribers`, and the next one is confirmed (`fix_forgets_drop_alone`). Without the delete, a shutdown that found no thread clears nothing, and neither does one that returned before the first `add_channel` ran (`fix_forgets_clear_alone`, the trace above). The clear takes `@sync` with no other lock, after the join, so the order of `@sync` and then `@subscription_lock` stands and `Settles` holds. A `remove_subscriber` that is queued when its channel is forgotten finds no channel and returns, and `NoLeak` holds; `Tracked` does not hold after a shutdown with this design, which is what it is for, and the property is checked up to the shutdown there.
 
-The guard is the smaller change: no lock, and `@subscribers` as it is. The callbacks the listener posts go through it too. One change to it breaks the property, checked once: a guard on the callbacks the listener posts only, which is the seven states above. A guard on the callback of `add_subscriber` only holds, in 41,895 and 988,681 states: once a shutdown has returned the listener has ended, and posts nothing.
+The guard is the smaller change: no lock, and `@subscribers` as it is. The callbacks the listener posts go through it too. One change to it breaks the property, checked once: a guard on the callbacks the listener posts only, which is the twelve states above. A guard on the callback of `add_subscriber` only holds, in 44,007 and 1,018,537 states: once a shutdown has returned the listener has ended, and posts nothing.
+
+What both designs promise is about the subscribers added after the shutdown, and no more. A subscription whose `add_subscriber` ran before `Listener#shutdown` returned can still be sent its confirmation after it, on current main and with either design (`sent_after_shutdown`, `fix_guards_sent_late`, `fix_forgets_sent_late`): a callback the listener posted is still queued in the executor, which `shutdown` does not wait for; a callback has read `@stopping` before the shutdown set it; or the callback has run, and the worker sends the confirmation at the end of `subscribe_to_channel`. Those subscribed while the listener ran. Closing that too would take the executor's tasks into the shutdown, which is not a design here.
 
 Each was applied to `bd3f8d6842d` and run in Ruby. With either, `confirmation_after_shutdown_test.rb` passes, three runs, and so do the other tests of this directory. With the guard the tests of rails/rails pass: `subscription_adapter/redis_test.rb`, `subscriber_map_test.rb`, `async_test.rb`, `test/channel/base_test.rb`, `stream_test.rb`, `rejection_test.rb` and `test/server/base_test.rb`. With the design that forgets, two tests fail that wait for a channel in `@subscribers` after a restart to know that an `add_subscriber` has run: the two tests #60441 added to `redis_test.rb`, and the first two of `server_restart_redis_test.rb` here.
 
@@ -863,12 +873,12 @@ Two changes to it each break `StaysShutDown`, checked once before it was written
 
 | Configuration | Meaning | Result |
 |---|---|---|
-| `fix_stopped_listener` | two streams, a shutdown at any moment and subscribes after it, no drop: `NoCrash`, `ShutdownEnds`, `ShutdownWakes`, `StaysShutDown`, `NoSubscriptionLeft`, `NoSubscribeAfterShutdown` | holds, 39,080 states |
-| `fix_stopped_listener_drop` | one subscription and a drop: the same | holds, 3,218 states |
-| `fix_stopped_listener_leaves`, `fix_stopped_listener_settles` | unsubscribes, a drop, an outage and a shutdown at any moment: every property of `main` and those; and `Settles` | holds, 887,038 states |
+| `fix_stopped_listener` | two streams, a shutdown at any moment and subscribes after it, no drop: `NoCrash`, `ShutdownEnds`, `ShutdownWakes`, `StaysShutDown`, `NoSubscriptionLeft`, `NoSubscribeAfterShutdown` | holds, 41,192 states |
+| `fix_stopped_listener_drop` | one subscription and a drop: the same | holds, 3,230 states |
+| `fix_stopped_listener_leaves`, `fix_stopped_listener_settles` | unsubscribes, a drop, an outage and a shutdown at any moment: every property of `main` and those; and `Settles` | holds, 939,230 states |
 | `fix_stopped_listener_quiet` | a drop, an outage, and a shutdown once no task is left: the same | holds, 58,326 states |
-| `fix_stopped_listener_returns` | a shutdown at any moment, Redis may stay unreachable: `ShutdownReturns` | holds, 279,914 states |
-| `fix_stopped_listener_restart`, `fix_stopped_listener_restart_leaves` | with the order of #60442: the properties of `fix_stopped_listener`, and of `fix_stopped_listener_leaves` | holds, 45,645 and 971,841 states |
+| `fix_stopped_listener_returns` | a shutdown at any moment, Redis may stay unreachable: `ShutdownReturns` | holds, 300,746 states |
+| `fix_stopped_listener_restart`, `fix_stopped_listener_restart_leaves` | with the order of #60442: the properties of `fix_stopped_listener`, and of `fix_stopped_listener_leaves` | holds, 49,869 and 1,076,225 states |
 
 8-1-stable and 8-0-stable do not replace a dead thread (`@thread ||=`), so a shutdown that ended a listener stays that way; a subscribe after a shutdown that found no thread starts one there too, checked once on `d1451f65fd3` and `6ce96bc4105`. There `stream_from` reads `pubsub` inside the task it posts to the event loop, which `Server#restart` does not shut down, so a queued task gets the new adapter: it takes a first subscribe of the process that has read `pubsub` and not yet called `subscribe` when the server restarts.
 

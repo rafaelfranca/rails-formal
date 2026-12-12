@@ -94,7 +94,7 @@
 
    Forgets is the designs for a finding that is open, and {} is the code
    as it is. With "drop" and "clear" together, or with "guard", no
-   subscriber is confirmed once the listener was shut down:
+   subscriber added once the listener was shut down is confirmed:
    "drop"   add_channel, when it returns because @stopping is set, deletes
             the channel from @subscribers, which its caller holds @sync for
    "clear"  Listener#shutdown, once it has joined the thread, takes @sync
@@ -191,12 +191,13 @@ VARIABLES
   pub,      \* the broadcasts made
   ppost,    \* async adapter: what a broadcast has still to post to the executor
   dl,       \* the invoke_callback tasks of the executor
-  recv      \* what each subscription was sent, in order
+  recv,     \* what each subscription was sent, in order
+  late      \* not in Ruby: the subscriptions whose add_subscriber ran once Listener#shutdown had returned
 
 chan == <<rej, cnt, sflag, claimed, conf>>
 lis == <<lpc, lcur, lsnap, lpost, lpost, attempt>>
 red == <<rsub, acks, connok, up, drops>>
-pubv == <<pub, ppost, dl, recv>>
+pubv == <<pub, ppost, dl, recv, late>>
 sd == <<spc, stopping, woken, gen, sgen, lost, xdown>>
 vars == <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lis, red, sd, pubv>>
 
@@ -236,6 +237,7 @@ Init ==
   /\ ppost = {}
   /\ dl = {}
   /\ recv = [s \in Subs |-> <<>>]
+  /\ late = {}
 
 \* #59969 posts add_subscriber and remove_subscriber through one
 \* Concurrent::SerializedExecution: one at a time, in the order of the posts
@@ -335,7 +337,8 @@ Add(s) ==
   /\ map' = [map EXCEPT ![c] = @ \cup {s}]
   /\ sync' = T
   /\ task' = [task EXCEPT ![T] = IF map[c] = {} /\ Redis THEN "lock" ELSE IF "guard" \in Forgets THEN "guard" ELSE "cdec"]
-  /\ UNCHANGED <<wpc, chan, serq, slock, cbs, wc, client, lis, red, sd, pubv>>
+  /\ late' = IF spc = "done" THEN late \cup {s} ELSE late
+  /\ UNCHANGED <<wpc, chan, serq, slock, cbs, wc, client, lis, red, sd, pub, ppost, dl, recv>>
 
 \* With "guard" in Forgets, the success callback reads @stopping, without
 \* a lock, and returns if it is set: in the add task under @sync, or in a
@@ -463,7 +466,7 @@ Deliver(s, m) ==
   /\ <<s, m>> \in dl
   /\ dl' = dl \ {<<s, m>>}
   /\ recv' = [recv EXCEPT ![s] = Append(@, m)]
-  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lis, red, sd, pub, ppost>>
+  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lis, red, sd, pub, ppost, late>>
 
 (* ------------------------------ the listener ---------------------------- *)
 
@@ -676,7 +679,7 @@ LMsgPost(x) ==
        ELSE /\ lpost' = lpost \ {x}
             /\ dl' = dl \cup {x}
             /\ lpc' = IF lpost' = {} THEN "loop" ELSE lpc
-  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lcur, lsnap, attempt, red, sd, pub, ppost, recv>>
+  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lcur, lsnap, attempt, red, sd, pub, ppost, recv, late>>
 
 \* next_event returns an "unsubscribe" that left no subscription, as the
 \* one of a shutdown does: the thread ends
@@ -884,14 +887,14 @@ Publish ==
        ELSE /\ sync = None
             /\ ppost' = {<<s, pub + 1>> : s \in map["a"]}
             /\ UNCHANGED acks
-  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lis, rsub, connok, up, drops, sd, dl, recv>>
+  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lis, rsub, connok, up, drops, sd, dl, recv, late>>
 
 \* and posts an invoke_callback for each, outside the lock
 PubPost(x) ==
   /\ x \in ppost
   /\ ppost' = ppost \ {x}
   /\ dl' = dl \cup {x}
-  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lis, red, sd, pub, recv>>
+  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lis, red, sd, pub, recv, late>>
 
 \* every step of Action Cable and of its clients
 Sys ==
@@ -965,12 +968,14 @@ Subscribes ==
   \/ lpc = "resend" /\ lpc' = "drain" /\ lsnap # {} /\ client /\ connok
 \* An action property: and Redis is sent no SUBSCRIBE
 NoSubscribeAfterShutdown == [][spc = "done" => ~Subscribes]_vars
-\* An action property: and the adapter calls no success callback, so no
-\* subscriber is confirmed. A task gets to "cdec" when add_subscriber finds
-\* the channel in @subscribers, or when the listener posts the callback,
-\* and with "guard" in Forgets once the callback has read @stopping
-NoConfirmationAfterShutdown ==
-  [][spc = "done" /\ Redis => \A T \in Tasks : task'[T] = "cdec" => task[T] = "cdec"]_vars
+\* and a subscription whose add_subscriber ran after that is never sent
+\* confirm_subscription, by the success callback or by the worker
+NoConfirmationAfterShutdown == Redis => \A s \in late : conf[s] = 0
+\* An action property, which holds with no design: and no client is sent
+\* confirm_subscription at all. A subscription that was added before the
+\* shutdown returned may be sent it afterwards, by a callback that had
+\* started or was posted, or by the worker once the callback has run
+NothingSentAfterShutdown == [][spc = "done" /\ Redis => conf' = conf]_vars
 \* The listener's thread does not end with an exception it does not rescue
 NoCrash == lpc # "crashed"
 \* A temporal property, for FairSpec: every task and thread comes to rest.

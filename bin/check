@@ -248,6 +248,11 @@ check action_cable/pubsub PubSub before_60441_subscribe          violation NoSub
 check action_cable/pubsub PubSub before_60441_restart            violation NoCrash
 check action_cable/pubsub PubSub before_60442                    violation NoCrash
 check action_cable/pubsub PubSub before_60442_shutdown_anytime   violation NoCrash
+# what the code allows: a subscription added before a shutdown returned is
+# confirmed after it, with the designs below too
+check action_cable/pubsub PubSub sent_after_shutdown             violation NothingSentAfterShutdown
+check action_cable/pubsub PubSub fix_guards_sent_late            violation NothingSentAfterShutdown
+check action_cable/pubsub PubSub fix_forgets_sent_late           violation NothingSentAfterShutdown
 # documented behaviour: no order between the broadcasts of a stream
 check action_cable/pubsub PubSub broadcast_order                 violation InOrder
 check action_cable/pubsub PubSub async_broadcast_order           violation InOrder
