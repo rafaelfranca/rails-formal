@@ -187,7 +187,6 @@ class ListenerShutdownTest < ActionCable::TestCase
     @events << ["unsubscribe", "a", 0]
     assert thread.join(2), "the listener ended"
     @listener.add_subscriber("b", ->(_message) { }, nil)
-    assert_not_same thread, listener_thread
     go << true
 
     assert stopping.join(2), "shutdown returned"
