@@ -86,7 +86,9 @@ class AddChannelRaisesTest < ActionCable::TestCase
 
     @events << ["subscribe", "a", 2]
     @events << ["message", "a", "hello"]
-    wait_until("the listener did not read the message") { @events.empty? && received.any? }
+    # the listener takes this one only once it has handled the broadcast
+    @events << ["message", "no subscriber", "end"]
+    wait_until("the listener did not handle the events") { @events.empty? }
     assert_includes confirmed, :second
     assert_equal confirmed.sort, received.map(&:first).sort, "the confirmed subscribers are the ones sent the broadcast"
   end
