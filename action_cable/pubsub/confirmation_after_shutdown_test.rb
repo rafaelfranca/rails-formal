@@ -1,13 +1,14 @@
 # frozen_string_literal: true
 
-# An open finding of the model, confirmation_after_shutdown: a subscriber added
-# once Listener#shutdown has returned is confirmed when its channel is still in
-# @subscribers, although nothing listens. Stand-ins for Redis. Copy this file
+# Replays rails/rails#60450 (before_60450): a subscriber added once
+# Listener#shutdown had returned was confirmed when its channel was still in
+# @subscribers, although nothing listened. Stand-ins for Redis. Copy this file
 # and listener_fakes.rb into actioncable/test/subscription_adapter/ and run:
 #
 #   cd actioncable && bin/test test/subscription_adapter/confirmation_after_shutdown_test.rb
 #
-# Both fail on bd3f8d6842d.
+# Both pass on 68048325dc1, the merge of #60450, and fail on 1bb275c5ef0,
+# its first parent.
 require_relative "listener_fakes"
 
 class ConfirmationAfterShutdownTest < ActionCable::TestCase
