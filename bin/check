@@ -230,11 +230,10 @@ check action_cable/pubsub PubSub pg_leaves                       pass
 check action_cable/pubsub PubSub pg_shutdown                     pass
 check action_cable/pubsub PubSub pg_shutdown_anytime             pass
 check action_cable/pubsub PubSub pg_settles                      pass
-# what is still open in it: the PostgreSQL listener has no stopped state
-check action_cable/pubsub PubSub pg_stays_shut_down              violation StaysShutDown
-check action_cable/pubsub PubSub pg_subscribe_after_shutdown     violation NoSubscribeAfterShutdown
-check action_cable/pubsub PubSub pg_confirmation_after_shutdown  violation NoConfirmationAfterShutdown
-check action_cable/pubsub PubSub pg_restart_crash                violation NoCrash
+check action_cable/pubsub PubSub pg_shutdown_then_subscribe      pass
+check action_cable/pubsub PubSub pg_no_confirmation_after_shutdown pass
+check action_cable/pubsub PubSub pg_leaves_shutdown              pass
+check action_cable/pubsub PubSub pg_quiet_shutdown               pass
 # what the code does: the PostgreSQL listener does not reconnect
 check action_cable/pubsub PubSub pg_drop                         violation NoCrash
 # fixed bugs, replayed
@@ -261,6 +260,10 @@ check action_cable/pubsub PubSub before_60441_restart            violation NoCra
 check action_cable/pubsub PubSub before_60442                    violation NoCrash
 check action_cable/pubsub PubSub before_60442_shutdown_anytime   violation NoCrash
 check action_cable/pubsub PubSub before_60450                    violation NoConfirmationAfterShutdown
+check action_cable/pubsub PubSub before_60472                    violation StaysShutDown
+check action_cable/pubsub PubSub before_60472_subscribe          violation NoSubscribeAfterShutdown
+check action_cable/pubsub PubSub before_60472_confirmation       violation NoConfirmationAfterShutdown
+check action_cable/pubsub PubSub before_60472_restart            violation NoCrash
 # what the code allows: a subscription added before a shutdown returned is
 # confirmed after it, with the designs below too
 check action_cable/pubsub PubSub sent_after_shutdown             violation NothingSentAfterShutdown
@@ -295,20 +298,16 @@ check action_cable/pubsub PubSub fix_forgets_returns             pass
 check action_cable/pubsub PubSub fix_forgets_settles             pass
 check action_cable/pubsub PubSub fix_forgets_drop_alone          violation NoConfirmationAfterShutdown
 check action_cable/pubsub PubSub fix_forgets_clear_alone         violation NoConfirmationAfterShutdown
-# the designs for the PostgreSQL listener, which are not in rails/rails
+# the design rails/rails#60472 was not, which is not in rails/rails, and
+# each half of both alone: the stopped state of #60472, and the guard
 check action_cable/pubsub PubSub fix_pg_stopped                  pass
 check action_cable/pubsub PubSub fix_pg_stopped_one_stream       pass
 check action_cable/pubsub PubSub fix_pg_stopped_leaves           pass
 check action_cable/pubsub PubSub fix_pg_stopped_quiet            pass
 check action_cable/pubsub PubSub fix_pg_stopped_settles          pass
-check action_cable/pubsub PubSub fix_pg_listener                 pass
-check action_cable/pubsub PubSub fix_pg_listener_one_stream      pass
-check action_cable/pubsub PubSub fix_pg_listener_leaves          pass
-check action_cable/pubsub PubSub fix_pg_listener_quiet           pass
-check action_cable/pubsub PubSub fix_pg_listener_settles         pass
 check action_cable/pubsub PubSub fix_pg_stopped_alone            violation NoConfirmationAfterShutdown
-check action_cable/pubsub PubSub fix_pg_listener_alone           violation NoConfirmationAfterShutdown
-check action_cable/pubsub PubSub fix_pg_guard_alone              violation StaysShutDown
+check action_cable/pubsub PubSub pg_listener_alone               violation NoConfirmationAfterShutdown
+check action_cable/pubsub PubSub pg_guard_alone                  violation StaysShutDown
 
 if [ ${#failed[@]} -eq 0 ]; then
   echo "$total of $total configurations as expected"

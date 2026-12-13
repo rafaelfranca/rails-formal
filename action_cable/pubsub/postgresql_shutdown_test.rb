@@ -1,17 +1,18 @@
 # frozen_string_literal: true
 
-# Open findings of the model for the PostgreSQL adapter, against a PostgreSQL
-# server: its Listener has no stopped state, so a subscribe that reaches the
-# adapter once it was shut down is confirmed when its channel still has a
-# subscriber (pg_confirmation_after_shutdown), starts a listener that nothing
-# ends when the shutdown found none (pg_stays_shut_down), and that listener
-# posts to the executor Server#restart shut down (pg_restart_crash). Copy
-# into actioncable/test/subscription_adapter/ and run, with libpq's
-# environment naming a database nothing else uses:
+# Replays rails/rails#60472 (before_60472*) against a PostgreSQL server:
+# before it the Listener had no stopped state, so a subscribe that reached
+# the adapter once it was shut down was confirmed when its channel still had
+# a subscriber (before_60472_confirmation), started a listener that nothing
+# ended when the shutdown found none (before_60472, before_60472_subscribe),
+# and that listener posted to the executor Server#restart shut down
+# (before_60472_restart). Copy into actioncable/test/subscription_adapter/
+# and run, with libpq's environment naming a database nothing else uses:
 #
 #   cd actioncable && PGDATABASE=activerecord_unittest bin/test test/subscription_adapter/postgresql_shutdown_test.rb
 #
-# All three fail on 68048325dc1.
+# All three pass on c7c03a3c608, the merge of #60472, and fail on
+# 86f940161bd, its first parent.
 require "test_helper"
 require "active_record"
 require "action_cable/subscription_adapter/postgresql"

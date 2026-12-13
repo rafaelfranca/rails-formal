@@ -1,6 +1,6 @@
 ------------------------------- MODULE PubSub -------------------------------
 (* The pub/sub of Action Cable with the Redis, the PostgreSQL and the async
-   subscription adapters, as of rails/rails 68048325dc1: SubscriberMap::Async,
+   subscription adapters, as of rails/rails c7c03a3c608: SubscriberMap::Async,
    the Listener of the Redis adapter and of the PostgreSQL one, and the
    confirmation of a channel that streams.
    README.md maps actions to methods.
@@ -108,10 +108,10 @@
             reads @stopping, without a lock as the listener's loop does,
             and returns if it is set. @subscribers is left as it is
 
-   PgStops is the designs for the findings of the PostgreSQL adapter that
-   are open, and {} is the code as it is, where neither the adapter nor its
-   Listener knows that it was shut down. One of "adapter" and "listener",
-   with "guard":
+   #60472 is PgStops = {"listener", "guard"}, for the PostgreSQL adapter.
+   {} is the code before it, where neither the adapter nor its Listener
+   knows that it was shut down, and "adapter" with "guard" the design it
+   was not. One of "adapter" and "listener", with "guard":
    "adapter"   PostgreSQL#shutdown sets @stopped under the adapter's @mutex
                and shuts down the listener it reads there, if any.
                PostgreSQL#listener, under that @mutex, makes no Listener
@@ -420,7 +420,7 @@ Add(s) ==
 \* With "guard" in Forgets, the success callback reads @stopping, without
 \* a lock, and returns if it is set: in the add task under @sync, or in a
 \* task the listener posted. With "guard" in PgStops it is the flag of the
-\* PostgreSQL design
+\* PostgreSQL Listener, or of the adapter with "adapter"
 Guard(T) ==
   /\ task[T] = "guard"
   /\ IF stopping
@@ -1053,8 +1053,8 @@ PMsgPost(x) ==
             /\ UNCHANGED <<rsub, acks, connok>>
   /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lcur, lsnap, attempt, up, drops, sd, pub, ppost, recv, late, pg>>
 
-\* PostgreSQL#shutdown: `@listener.shutdown if @listener`, which reads
-\* @listener without a lock and does nothing without one.
+\* PostgreSQL#shutdown before #60472: `@listener.shutdown if @listener`,
+\* which reads @listener without a lock and does nothing without one.
 \* With "adapter" in PgStops it sets @stopped and reads @listener under
 \* @mutex, and that is all it does without a listener. With "listener" it
 \* calls shutdown on a Listener it makes if it has none, as before #57702:
