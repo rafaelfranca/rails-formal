@@ -332,13 +332,19 @@ check action_cable/pubsub PubSub fix_60480_rescue_alone         violation Confir
 check action_cable/pubsub PubSub fix_60480_timeout              violation ConfirmedListens
 check action_cable/pubsub PubSub fix_60480_timeout_unconfirmed  violation AllConfirmed
 check action_cable/pubsub PubSub fix_60480_timeout_shutdown     pass
-# two designs for it: the rescue closes the client, or lets the timeout out and takes the callback back
+# two designs for it: the rescue lets the timeout out and takes the callback back, or closes the
+# client, which needs a next_event of redis-client that reads its connection once
 check action_cable/pubsub PubSub fix_60480_close                pass
 check action_cable/pubsub PubSub fix_60480_close_drop           pass
 check action_cable/pubsub PubSub fix_60480_close_leaves         pass
 check action_cable/pubsub PubSub fix_60480_close_shutdown       pass
 check action_cable/pubsub PubSub fix_60480_close_settles        pass
+check action_cable/pubsub PubSub fix_60480_close_crash          violation NoCrash
 check action_cable/pubsub PubSub fix_60480_reraise              pass
+check action_cable/pubsub PubSub fix_60480_reraise_drop         pass
+check action_cable/pubsub PubSub fix_60480_reraise_leaves       pass
+check action_cable/pubsub PubSub fix_60480_reraise_shutdown     pass
+check action_cable/pubsub PubSub fix_60480_reraise_settles      pass
 check action_cable/pubsub PubSub fix_60480_reraise_no_pop       violation ConfirmedListens
 # an add_channel that raises once the backend has the channel, which no code path does
 check action_cable/pubsub PubSub fix_60480_after                violation ConfirmedListens

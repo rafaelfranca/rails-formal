@@ -9,7 +9,8 @@
 #
 # On c7c03a3c608 the first two fail and the third passes. With #60480 applied
 # (916be9b77f5) the first passes and the other two fail. With the rescue of
-# #60480 closing the client too, the first two pass.
+# #60480 closing the client too, or letting a TimeoutError out once it has
+# taken the callback back, the first two pass.
 require_relative "listener_fakes"
 
 class AddChannelRaisesTest < ActionCable::TestCase
@@ -56,8 +57,9 @@ class AddChannelRaisesTest < ActionCable::TestCase
   # fix_60480_timeout: a SUBSCRIBE whose write times out leaves the connection
   # open, so the listener's read does not raise and it never subscribes again.
   # Redis is never sent the channel: its first subscriber is never confirmed,
-  # and the next ones are, at once
-  test "a channel whose SUBSCRIBE timed out is sent to Redis" do
+  # and the next one is, at once. Whether the first is confirmed in the end
+  # is the choice of a design: the one that closes the client has it
+  test "a subscriber of a channel whose SUBSCRIBE timed out is confirmed once Redis has the channel" do
     build_listener
     @listener.instance_variable_set(:@executor, DroppingExecutor.new)
     @listener.add_subscriber("other", ->(_message) { }, nil)
@@ -71,16 +73,22 @@ class AddChannelRaisesTest < ActionCable::TestCase
       end
       super(*command)
     end
-
-    @listener.add_subscriber("a", ->(_message) { }, nil)
-    confirmed = false
-    @listener.add_subscriber("a", ->(_message) { }, -> { confirmed = true })
-
     sent = -> { @pubsub.commands.any? { |name, *channels| name == "subscribe" && channels.include?("a") } }
+
+    confirmed = []
+    received = []
+    @listener.add_subscriber("a", ->(message) { received << [:first, message] }, -> { confirmed << :first })
+    @listener.add_subscriber("a", ->(message) { received << [:second, message] }, -> { confirmed << :second })
+
     deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 1
     sleep 0.01 until sent.call || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+    assert sent.call, "Redis was never sent a SUBSCRIBE for the channel"
 
-    assert sent.call, "Redis was never sent a SUBSCRIBE for the channel, and its second subscriber was#{" not" unless confirmed} confirmed"
+    @events << ["subscribe", "a", 2]
+    @events << ["message", "a", "hello"]
+    wait_until("the listener did not read the message") { @events.empty? && received.any? }
+    assert_includes confirmed, :second
+    assert_equal confirmed.sort, received.map(&:first).sort, "the confirmed subscribers are the ones sent the broadcast"
   end
 
   # fix_60480_after: add_channel raises once Redis was sent the SUBSCRIBE. The

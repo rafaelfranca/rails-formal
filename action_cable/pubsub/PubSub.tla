@@ -142,6 +142,9 @@
    "close"   not in the pull request: that rescue also closes the client
              and forgets it, so that the listener's read raises and it
              connects and subscribes again
+   "reads_once"  not in redis-client: RedisClient::PubSub#next_event reads
+             its connection once. As it is, it tests it and then calls
+             read on it, and close writes nil to it in between
    "reraise" not in the pull request: that rescue lets a TimeoutError out,
              as a connection whose write timed out stays open
    "pop"     not in the pull request: Listener#add_channel takes its
@@ -197,7 +200,7 @@ ASSUME Forgets # {} => StaysStopped = "channel"
 ASSUME PgStops \subseteq {"adapter", "listener", "guard"}
 ASSUME ~({"adapter", "listener"} \subseteq PgStops)
 ASSUME PgStops # {} => Adapter = "postgresql"
-ASSUME OnRaise \subseteq {"forget", "rescue", "close", "reraise", "pop"}
+ASSUME OnRaise \subseteq {"forget", "rescue", "close", "reads_once", "reraise", "pop"}
 ASSUME "close" \in OnRaise => "rescue" \in OnRaise
 ASSUME AddFails \subseteq {"thread", "timeout", "after"}
 
@@ -602,7 +605,7 @@ Send(T) ==
   /\ T[1] \in {"add", "remove"} /\ task[T] = "send"
   /\ \/ /\ IF connok THEN written ELSE UNCHANGED <<rsub, acks>>
         /\ Fin(T)
-        /\ UNCHANGED <<cbs, client, connok>>
+        /\ UNCHANGED <<cbs, client, connok, lpc>>
      \* ConnectionError: "rescue" has add_channel return, and "close"
      \* close the client and forget it
      \/ /\ add
@@ -612,14 +615,19 @@ Send(T) ==
         /\ IF "rescue" \in OnRaise /\ ~(connok /\ "reraise" \in OnRaise)
              THEN /\ Fin(T) /\ UNCHANGED cbs
                   /\ IF "close" \in OnRaise
-                       THEN client' = FALSE /\ connok' = FALSE /\ rsub' = {} /\ acks' = <<>>
-                       ELSE UNCHANGED <<client, connok, rsub, acks>>
-             ELSE Raises(T) /\ UNCHANGED <<client, connok, rsub, acks>>
+                       THEN /\ client' = FALSE /\ connok' = FALSE /\ rsub' = {} /\ acks' = <<>>
+                            \* RedisClient::PubSub#next_event reads its connection
+                            \* twice, without a lock, and close writes nil to it: a
+                            \* listener between the two reads calls a method on nil
+                            /\ \/ UNCHANGED lpc
+                               \/ lpc = "next" /\ "reads_once" \notin OnRaise /\ lpc' = "nextnil"
+                       ELSE UNCHANGED <<client, connok, rsub, acks, lpc>>
+             ELSE Raises(T) /\ UNCHANGED <<client, connok, rsub, acks, lpc>>
      \/ /\ add /\ connok /\ "after" \in AddFails
         /\ written
         /\ Raises(T)
-        /\ UNCHANGED <<client, connok>>
-  /\ UNCHANGED <<wpc, chan, map, wc, lpc, lcur, lsnap, lpost, attempt, up, drops, sd, pubv, pg>>
+        /\ UNCHANGED <<client, connok, lpc>>
+  /\ UNCHANGED <<wpc, chan, map, wc, lcur, lsnap, lpost, attempt, up, drops, sd, pubv, pg>>
 
 \* when_connected without one: the block is added to @when_connected
 Queue(T) ==
@@ -968,7 +976,15 @@ LTimeout ==
   /\ lpc' = "loop"
   /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lcur, lsnap, lpost, attempt, red, sd, pubv, pg>>
 
-Listener == LConnect \/ LSetClient \/ LTakeSync \/ LTakeLock \/ LSentinel \/ LDrain \/ LSnap \/ LPrune \/ LResend \/ LFail \/ LAck \/ LAckLock \/ LAckEmpty \/ LAckDel \/ LMessage \/ LZero \/ LReset \/ LRetry \/ LWaitLock \/ LWake \/ LWakeLock \/ LRecheck \/ LRequeue \/ LStop \/ LTimeout
+\* With "close" in OnRaise: next_event, which had read its connection
+\* before the client was closed, calls read on nil. NoMethodError is not
+\* a ConnectionError, and the thread ends with it
+LNil ==
+  /\ lpc = "nextnil"
+  /\ lpc' = "crashed"
+  /\ UNCHANGED <<wpc, chan, task, serq, sync, slock, map, cbs, wc, client, lcur, lsnap, lpost, attempt, red, sd, pubv, pg>>
+
+Listener == LNil \/ LConnect \/ LSetClient \/ LTakeSync \/ LTakeLock \/ LSentinel \/ LDrain \/ LSnap \/ LPrune \/ LResend \/ LFail \/ LAck \/ LAckLock \/ LAckEmpty \/ LAckDel \/ LMessage \/ LZero \/ LReset \/ LRetry \/ LWaitLock \/ LWake \/ LWakeLock \/ LRecheck \/ LRequeue \/ LStop \/ LTimeout
 
 (* ------------------------------- shutdown ------------------------------- *)
 
