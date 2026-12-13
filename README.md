@@ -713,6 +713,7 @@ The PostgreSQL adapter is a third value of `Adapter` in the same module. It shar
 | Model action | Ruby |
 |---|---|
 | `Subscribe`, `SetReject` | the start of `Channel::Base#subscribe_to_channel`, in the connection's serial executor: `subscribed`, which may call `reject` before or after `stream_from`; `Streams#stream_from` with `defer_subscription_confirmation!`, and `pubsub.subscribe`, which posts the `add_subscriber` |
+| `LockRaise`, `Raises`, `Unwind` | with `AddFails`, an `add_channel` that raises: `Thread.new` in `ensure_listener_running`, before the callback is added; the SUBSCRIBE of `when_connected`, in `Send`, after which the task leaves `@subscription_lock`; and the exception leaving `SubscriberMap#add_subscriber` and `@sync`, where the rescue of #60480 deletes the channel from `@subscribers` |
 | `Leave` | `Streams#stop_all_streams`, which posts the `remove_subscriber`: in `reject_subscription`, for an `unsubscribe` command, or in `handle_close` |
 | `WDec`, `WRead`, `WCheck`, `WSend` | `ensure_confirmation_sent` at the end of `subscribe_to_channel`, and `transmit_subscription_confirmation` |
 | `Add`, `Remove` | `SubscriberMap#add_subscriber` and `#remove_subscriber` under `@sync`, as tasks of `SubscriberMap::Async`, through a `Concurrent::SerializedExecution` since #59969 |
@@ -762,6 +763,9 @@ What must happen in the end is checked as an invariant of the states in which no
 | `NoConfirmationAfterShutdown` | and a subscription whose `add_subscriber` ran after that is never sent `confirm_subscription`, by the success callback or by the worker |
 | `NothingSentAfterShutdown` | an action property, which holds with no design: and no client is sent `confirm_subscription` at all. A subscription added before the shutdown returned may be sent it afterwards |
 | `InOrder` | a subscription is sent the broadcasts of its stream in their order |
+| `ConfirmedListens` | a subscription that was sent `confirm_subscription` is in `@subscribers`, and the backend has the listener subscribed to its channel: it is sent the broadcasts of its stream. Without an `add_channel` that raises, `Tracked` and `Listening` say as much |
+| `FailedForgotten` | a subscriber whose `add_channel` raised is not left in `@subscribers` |
+| `AllConfirmed` | `Confirmed`, also for a subscription whose `add_subscriber` rescued an error: one that the listener mends by itself loses no subscriber |
 | `Settles` | a temporal property: every task and thread comes to rest, so no lock is waited for forever. It assumes that whatever can take a step takes it, and that Redis comes back |
 | `ShutdownReturns` | a temporal property: a shutdown returns, with the same assumption except that Redis may stay unreachable |
 
@@ -797,6 +801,15 @@ What must happen in the end is checked as an invariant of the states in which no
 | `pg_quiet_shutdown` | one stream, unsubscribes and a broadcast, and a shutdown once no task is left: the same | holds, 136,970 states |
 | `pg_shutdown_anytime`, `pg_settles` | two streams, unsubscribes, and a shutdown at any moment with subscribes after it: `ConfirmedOnce`, `NoLeak`, `Tracked`, `ShutdownEnds`; and `Settles` and `ShutdownReturns` | holds, 180,877 states |
 | `broadcast_order`, `async_broadcast_order` | one subscription and two broadcasts, Redis and async: `InOrder` | violated in 26 and 11 states, documented behaviour, see below |
+
+What is open, an `add_channel` that raises, which [#60480](https://github.com/rails/rails/pull/60480) is open for:
+
+| Configuration | Meaning | Result |
+|---|---|---|
+| `add_channel_raises` | Redis, two subscriptions to one stream, `Thread.new` may raise in `add_channel`: `ConfirmedListens` | violated in 16 states |
+| `pg_add_channel_raises` | the same with the PostgreSQL adapter | violated in 20 states |
+| `add_channel_raises_timeout` | Redis, three subscriptions to two streams, the write of a SUBSCRIBE may time out on a connection that stays open: `ConfirmedListens` | violated in 41 states |
+| `add_channel_raises_after` | the same, and `add_channel` may raise once Redis was sent the SUBSCRIBE: every property of `main`, and `ConfirmedListens` | holds, 552,931 states |
 
 What the code does, which no fix here changes:
 
@@ -841,6 +854,59 @@ Each replay below has its configuration, with the switch of its pull request off
 | `before_60472_subscribe` | the same: `NoSubscribeAfterShutdown` | violated in 11 states |
 | `before_60472_confirmation` | the same with one stream: `NoConfirmationAfterShutdown` | violated in 17 states |
 | `before_60472_restart` | the same with two streams: `NoCrash` | violated in 13 states |
+
+#### Open: an add_channel that raises leaves its subscriber, and #60480
+
+`SubscriberMap#add_subscriber` appends the subscriber to `@subscribers[channel]` and then calls `add_channel` for a channel that was not there. When `add_channel` raises, the entry stays. The executor drops the exception. The next subscriber of the channel finds it in `@subscribers`, skips `add_channel` and calls its success callback: it is confirmed, and nothing has subscribed to the channel, so it is sent no broadcast, until every subscriber of the channel in the process is gone. `add_channel_raises` is that in 16 states, with the one failure that reaches no connection, a `Thread.new` that raises `ThreadError` when `ensure_listener_running` starts the first thread; `pg_add_channel_raises` is the same with the PostgreSQL listener, which since #60472 starts its thread in `add_channel` too. The first test of `add_channel_raises_test.rb` shows it on `SubscriberMap` itself.
+
+Two constants model it. `AddFails` is how `add_channel` may raise, besides the `ConnectionError` of a write to a connection that dropped, which the model always had: `"thread"`, before anything is done; `"timeout"`, the write of the SUBSCRIBE raises `WriteTimeoutError`, which is a `ConnectionError`, on a connection that stays open, so Redis is sent nothing and the listener's read does not raise; and `"after"`, it raises once Redis was sent the SUBSCRIBE, or the PostgreSQL listener's queue has the `LISTEN`. `OnRaise` is the designs, and `{}` is the code as it is. An `add_channel` that raises is two more steps of its task: it leaves `@subscription_lock` (`Raises`), and then `add_subscriber` and `@sync` (`Unwind`), where a design's rescue runs.
+
+A `ConnectionError` from a connection that really dropped is not a finding on current main, and every configuration with drops always had it: the subscriber stays in `@subscribers` and its callback in `@subscribe_callbacks`, the listener's read raises too, and its `resubscribe` sends the channel and confirms both. What is open on current main with Redis is `"thread"` and `"timeout"`.
+
+[#60480](https://github.com/rails/rails/pull/60480), open at `916be9b77f5`, is `OnRaise = {"forget", "rescue"}`. `"forget"`: `add_subscriber` rescues `Exception` around `add_channel`, deletes the channel from `@subscribers` under `@sync`, and raises again. `"rescue"`: the Redis `Listener#add_channel` rescues `RedisClient::ConnectionError` from the SUBSCRIBE it writes when there is a client, and returns. A SUBSCRIBE queued in `@when_connected` raises in the listener's thread as before, which reconnects.
+
+| Configuration | Meaning | Result |
+|---|---|---|
+| `fix_60480`, `fix_60480_two_streams` | #60480, `Thread.new` may raise, a drop, one stream and two: every property of `main`, `ConfirmedListens` and `FailedForgotten` | holds, 44,254 and 79,108 states |
+| `fix_60480_rescue` | two streams and a drop, nothing else raises: the same and `AllConfirmed` | holds, 74,317 states |
+| `fix_60480_drops` | two streams, two drops and an outage | holds, 392,857 states |
+| `fix_60480_leaves` | rejections, unsubscribes, a drop and an outage | holds, 642,691 states |
+| `fix_60480_shutdown`, `fix_60480_shutdown_two_streams` | a shutdown of `Server#restart` at any moment, subscribes after it, a drop: the properties of `no_confirmation_after_shutdown`, with `NoConfirmationAfterShutdown` and `NoSubscribeAfterShutdown`, and `ConfirmedOnce`, `ConfirmedListens`, `FailedForgotten` | holds, 296,580 and 498,597 states |
+| `fix_60480_settles` | the configuration `settles`: `Settles` | holds, 693,381 states |
+| `pg_fix_60480`, `pg_fix_60480_leaves`, `pg_fix_60480_shutdown` | the PostgreSQL adapter: the properties of `pg_main`, `pg_leaves` and `pg_no_confirmation_after_shutdown`, and the two new ones | holds, 6,574, 345,618 and 33,430 states |
+| `fix_60480_forget_alone` | `"forget"` without `"rescue"`, two streams and a drop: `AllConfirmed` | violated in 44 states |
+| `fix_60480_forget_alone_stale` | the same with three subscriptions: `ConfirmedListens` | violated in 66 states |
+| `fix_60480_rescue_alone` | `"rescue"` without `"forget"`, `Thread.new` may raise: `ConfirmedListens` | violated in 16 states |
+
+So the pull request closes the finding, composes with the stopped state of #60441, the guard of #60450, the locks and the flag of #60422 and the order of #59969, and needs both of its halves. Without the rescue, the delete would make the harmless `ConnectionError` of current main a loss: the subscriber is gone from `@subscribers`, `resubscribe` does not send its channel, and it is never confirmed (`fix_60480_forget_alone`); and its callback is still in `@subscribe_callbacks`, where the next subscriber's acknowledgement runs it, so it is confirmed although it is not in `@subscribers` (`fix_60480_forget_alone_stale`). The map half alone is enough for the PostgreSQL adapter, whose `add_channel` only starts the thread and pushes to a queue: `Thread.new` is all that can raise there, before the push.
+
+**What it leaves: a SUBSCRIBE whose write times out.** `RedisClient::WriteTimeoutError` is a `ConnectionError`, and the rescue of #60480 treats it as a dropped connection. But the socket is still open after it: `RedisClient::PubSub#call` closes nothing, and the listener's `next_event` goes on waiting. Nothing reconnects, so nothing sends the channel. The subscriber stays in `@subscribers` and is never confirmed (`fix_60480_timeout_unconfirmed`, 31 states), and the next subscriber of the channel is confirmed at once, with no subscription in Redis (`fix_60480_timeout`, 40 states). This is what current main does too (`add_channel_raises_timeout`): the pull request does not make it worse, it leaves it. With a shutdown the properties of #60441 and #60450 still hold (`fix_60480_timeout_shutdown`, 511,179 states). The second test of `add_channel_raises_test.rb` shows it, on `c7c03a3c608` and with #60480 applied.
+
+| Configuration | Meaning | Result |
+|---|---|---|
+| `fix_60480_timeout` | #60480, three subscriptions to two streams, the write of a SUBSCRIBE may time out, no drop: `ConfirmedListens` | violated in 40 states |
+| `fix_60480_timeout_unconfirmed` | the same with two subscriptions: `AllConfirmed` | violated in 31 states |
+| `fix_60480_timeout_shutdown` | `fix_60480_shutdown_two_streams` with it: its properties but `ConfirmedListens` | holds, 511,179 states |
+| `fix_60480_close` | `"close"`, the configuration `fix_60480_timeout`: every property of `fix_60480`, and `AllConfirmed` | holds, 697,849 states |
+| `fix_60480_close_drop` | `"close"`, two streams, a timeout and a drop: the same | holds, 112,234 states |
+| `fix_60480_close_leaves`, `fix_60480_close_shutdown`, `fix_60480_close_settles` | `"close"` in `fix_60480_leaves`, `fix_60480_shutdown_two_streams` and `fix_60480_settles`, with a timeout and a `Thread.new` that raises | holds, 761,144, 683,754 and 826,860 states |
+| `fix_60480_reraise` | `"reraise"` and `"pop"`, the configuration `fix_60480_timeout`: every property of `fix_60480` | holds, 309,013 states |
+| `fix_60480_reraise_no_pop` | `"reraise"` without `"pop"`: `ConfirmedListens` | violated in 48 states |
+
+The model checked two designs for it. `"close"`: the rescue also closes the client and forgets it, `@subscribed_client.close; @subscribed_client = nil`, under `@subscription_lock`. The listener's read then raises `ConnectionError` ("stream closed in another thread", measured with redis-client 0.31.0 against a Redis server), it resets, reconnects and subscribes again to every channel of `@subscribers`, and the subscriber is confirmed: every property holds, with `AllConfirmed`. It is the one the model prefers, as no subscriber is lost. `"reraise"` with `"pop"`: the rescue lets a `TimeoutError` out, so the map half forgets the subscriber, and `add_channel` first takes its callback back out of `@subscribe_callbacks`. Without the second, the callback stays and the next subscriber's acknowledgement confirms the one the map forgot (`fix_60480_reraise_no_pop`). It loses the subscriber, as any `add_channel` that raises does, and leaves a connection that may have half a command written to it.
+
+`"close"` was applied to #60480 in a clone: the second test of `add_channel_raises_test.rb` passes with it, three runs, and `subscription_adapter/redis_test.rb` of the pull request passes but for its own test of the rescue, whose stand-in for the client has no `close`.
+
+**An `add_channel` that raises once the backend has the channel.** With `"after"` the SUBSCRIBE reached Redis, or the `LISTEN` the queue, and `add_channel` raises all the same. No code path does that: after the write, `add_channel` only leaves its lock, and the PostgreSQL one pushes last. It takes an exception raised in the thread from outside, as `Thread#raise` or `Timeout`. On current main it breaks nothing (`add_channel_raises_after`): the entry and the callback stay, and the acknowledgement confirms a subscriber that is subscribed. With #60480 the map forgets the subscriber and the callback stays, so the acknowledgement confirms a subscriber that is not in `@subscribers` (`fix_60480_after`, 41 states, and `pg_fix_60480_after`, 21), the third test of `add_channel_raises_test.rb`; and Redis stays subscribed to a channel without subscribers until the next reconnect (`NoIdleChannel`, `fix_60480_after_pop_idle`, 35 states), which costs a broadcast that `SubscriberMap#broadcast` drops, and the next subscriber of the channel sends a second SUBSCRIBE, which Redis acknowledges. Taking the callback back, `"pop"`, closes the first (`fix_60480_after_pop`, 357,127 states). This is not a finding of the pull request: it is stated as what the model says about a failure that the code does not have.
+
+| Configuration | Meaning | Result |
+|---|---|---|
+| `fix_60480_after` | #60480, three subscriptions to two streams, `add_channel` may raise once Redis was sent the SUBSCRIBE: `ConfirmedListens` | violated in 41 states |
+| `pg_fix_60480_after` | the same with the PostgreSQL adapter and two subscriptions to one stream | violated in 21 states |
+| `fix_60480_after_pop` | with `"pop"`: every property of `fix_60480` but `NoIdleChannel` | holds, 357,127 states |
+| `fix_60480_after_pop_idle` | the same: `NoIdleChannel` | violated in 35 states |
+
+Not modelled here: an UNSUBSCRIBE whose write raises in `remove_channel`, which leaves `remove_subscriber` after its delete and is one step with the write that is lost, as before; a write that times out after part of the command was written; a `Thread.new` that raises when a dead thread is replaced, the same code path once `when_connected { resubscribe }` was queued; the plain `SubscriberMap` of the async adapter, whose `add_channel` calls the callback and nothing else; and what the caller of `add_subscriber` does with the exception, which is a task of the executor here and is dropped. A third subscription is only in the configurations that name three.
 
 #### What the code does: the PostgreSQL listener does not reconnect
 
@@ -1049,6 +1115,8 @@ The tests run against `c7c03a3c608`, with Ruby 3.4.13, through `ruby -Itest`, no
 | the third test of `server_restart_redis_test.rb` | #60442 | `2f43647cb57` |
 | `confirmation_after_shutdown_test.rb` | #60450 | `1bb275c5ef0` |
 | `postgresql_shutdown_test.rb` | #60472 | `86f940161bd` |
+
+`add_channel_raises_test.rb` is not a replay, as #60480 is open. On `c7c03a3c608` its first two tests fail and the third passes; with #60480 applied (`916be9b77f5`) the first passes and the other two fail; with the rescue of #60480 closing the client too, the first two pass. The other tests of this directory pass with #60480 applied.
 
 `listener_redis_test.rb` runs five scenarios of #60422 against a Redis server (8.10) with the server's own executor: a shutdown while the listener waits to reconnect, shutdowns at moments after the first subscribe, shutdowns as the connection is killed, channels added and removed while the listener reconnects, and subscribes and unsubscribes from six threads while the connection is killed every 50 ms, after which every subscription that stays is confirmed and gets a broadcast. It passes on `c7c03a3c608`, 397 assertions, and on `0393f0a41c1` too: it does not reach the windows #60422 closes, which the stand-ins do, and #59043 already ends a shutdown that comes while the listener waits. `broadcast_order_test.rb` asserts the documented behaviour and passes. On `c7c03a3c608` the tests of rails/rails pass too: `subscription_adapter/postgresql_test.rb` against a PostgreSQL server (18.7), `subscriber_map_test.rb`, `async_test.rb`, and `test/channel/base_test.rb`, `stream_test.rb`, `rejection_test.rb` and `test/server/base_test.rb`; `subscription_adapter/redis_test.rb` passed against the Redis server on `68048325dc1`, and #60472 changed only the PostgreSQL adapter. `postgresql_shutdown_test.rb` needs a PostgreSQL server; `listener_gives_up_test.rb`, `listener_redis_test.rb` and `server_restart_redis_test.rb` need a Redis server; the others use stand-ins for it (`listener_fakes.rb`), after the ones of `ListenerReconnection` in rails/rails. No test here is for the leak of #59969, which has tests of its own.
 

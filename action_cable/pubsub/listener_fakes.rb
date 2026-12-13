@@ -20,6 +20,11 @@ module ListenerFakes
       @commands << command
     end
 
+    # RedisClient::PubSub#close closes the socket, and the read raises
+    def close
+      @events << :drop
+    end
+
     # says that the listener waits for an event, and then waits for one
     def next_event(_timeout)
       @idle << true

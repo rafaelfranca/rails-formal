@@ -5,7 +5,7 @@
    confirmation of a channel that streams.
    README.md maps actions to methods.
 
-   Two subscriptions, each on a connection of its own, subscribe to a
+   Two subscriptions, or three, each on a connection of its own, subscribe to a
    channel that calls stream_from once, and may be rejected or unsubscribe.
    Every add_subscriber, remove_subscriber and confirmation is a task of the
    "streamer" executor, a pool of threads that runs its tasks in any order.
@@ -128,6 +128,39 @@
                PostgreSQL#subscribe with "adapter", and by
                Listener#add_subscriber with "listener", as #60450
 
+   OnRaise is the designs of #60480, which is open, for an add_channel
+   that raises, and {} is the code as it is, where the subscriber stays in
+   @subscribers. The pull request is {"forget", "rescue"}:
+   "forget"  SubscriberMap#add_subscriber rescues what add_channel raises,
+             deletes the channel from @subscribers, still under @sync, and
+             raises it again
+   "rescue"  the Redis Listener#add_channel rescues ConnectionError, which
+             a write that timed out raises too, from the SUBSCRIBE it
+             writes when there is a client, and returns: the callback
+             stays in @subscribe_callbacks and the subscriber in
+             @subscribers
+   "close"   not in the pull request: that rescue also closes the client
+             and forgets it, so that the listener's read raises and it
+             connects and subscribes again
+   "reraise" not in the pull request: that rescue lets a TimeoutError out,
+             as a connection whose write timed out stays open
+   "pop"     not in the pull request: Listener#add_channel takes its
+             callback back out of @subscribe_callbacks before it lets an
+             exception out
+
+   AddFails is how add_channel may raise, besides the ConnectionError of a
+   write to a connection that dropped:
+   "thread"   before anything is done: Thread.new, when it starts the first
+              thread, raises ThreadError. The PostgreSQL listener starts
+              its thread in add_channel only with "listener" in PgStops
+   "timeout"  the write of the SUBSCRIBE raises WriteTimeoutError on a
+              connection that stays open: Redis is sent nothing, and the
+              listener's read does not raise
+   "after"    it raises once Redis was sent the SUBSCRIBE, or the
+              PostgreSQL listener's queue has the LISTEN: an exception
+              that is not a ConnectionError, as one raised in the thread
+              from outside
+
    ShutdownAnytime is not a design: Listener#shutdown may start while tasks
    of the executor are queued or running, and clients may subscribe and leave after it.
 
@@ -148,9 +181,9 @@ CONSTANTS Adapter, Subs, SameStream, Rejects, Leavers, LeavesInBackoff, MaxDrops
           Attempts, Shutdown, Msgs,
           OrdersMap, RestartResubscribes, KeepsReconnecting, MergesCallbacks, ClaimsConfirmation,
           Races, ConnectsLocked, LocksCallbacks, Stops, ShutdownAnytime, StaysStopped, Restart,
-          Forgets, PgStops
+          Forgets, PgStops, OnRaise, AddFails
 
-ASSUME Adapter \in {"redis", "async", "postgresql"} /\ Subs \subseteq {"s1", "s2"}
+ASSUME Adapter \in {"redis", "async", "postgresql"} /\ Subs \subseteq {"s1", "s2", "s3"}
 ASSUME Races \subseteq {"when_connected", "callbacks"}
 ASSUME ConnectsLocked \in {"no", "order", "lock", "sync"}
 ASSUME Stops \in {"unsubscribe", "guard", "flag"}
@@ -164,6 +197,9 @@ ASSUME Forgets # {} => StaysStopped = "channel"
 ASSUME PgStops \subseteq {"adapter", "listener", "guard"}
 ASSUME ~({"adapter", "listener"} \subseteq PgStops)
 ASSUME PgStops # {} => Adapter = "postgresql"
+ASSUME OnRaise \subseteq {"forget", "rescue", "close", "reraise", "pop"}
+ASSUME "close" \in OnRaise => "rescue" \in OnRaise
+ASSUME AddFails \subseteq {"thread", "timeout", "after"}
 
 Redis == Adapter = "redis"
 Pg == Adapter = "postgresql"
@@ -405,6 +441,27 @@ Fin(T) ==
   /\ sync' = Released(sync, T)
   /\ slock' = Released(slock, T)
 
+\* add_channel raises: the task leaves @subscription_lock, and still has
+\* @sync. With "pop" in OnRaise it first takes back the callback it added
+\* last, under that lock
+Raises(T) ==
+  /\ task' = [task EXCEPT ![T] = "unwind"]
+  /\ slock' = Released(slock, T)
+  /\ cbs' = IF "pop" \in OnRaise THEN [cbs EXCEPT ![Stream(T[2])] = SubSeq(@, 1, Len(@) - 1)] ELSE cbs
+  /\ UNCHANGED <<serq, sync>>
+
+\* and the exception leaves add_subscriber, and the task with it, which the
+\* executor drops. With "forget" in OnRaise, add_subscriber first deletes
+\* the channel from @subscribers, under @sync. The task ends as "raised",
+\* which is not in Ruby
+Unwind(T) ==
+  /\ task[T] = "unwind"
+  /\ map' = IF "forget" \in OnRaise THEN [map EXCEPT ![Stream(T[2])] = {}] ELSE map
+  /\ task' = [task EXCEPT ![T] = "raised"]
+  /\ serq' = IF Serialized(T) THEN Tail(serq) ELSE serq
+  /\ sync' = Released(sync, T)
+  /\ UNCHANGED <<wpc, chan, slock, cbs, wc, client, lis, red, sd, pubv, pg>>
+
 \* SubscriberMap#add_subscriber under @sync. A channel that has subscribers,
 \* or any channel of the async adapter, runs the success callback there
 Add(s) ==
@@ -453,17 +510,22 @@ PLock(T) ==
   /\ T[1] \in {"add", "remove"} /\ task[T] = "plock"
   /\ IF stopping
        THEN Fin(T) /\ UNCHANGED lpc
-       ELSE /\ task' = [task EXCEPT ![T] = "push"]
-            /\ lpc' = IF T[1] = "add" /\ lpc = "none" THEN "pconnect" ELSE lpc
+       ELSE /\ \/ /\ task' = [task EXCEPT ![T] = "push"]
+                  /\ lpc' = IF T[1] = "add" /\ lpc = "none" THEN "pconnect" ELSE lpc
+               \* Thread.new raises, and add_channel with it
+               \/ /\ "thread" \in AddFails /\ T[1] = "add" /\ lpc = "none"
+                  /\ task' = [task EXCEPT ![T] = "unwind"] /\ UNCHANGED lpc
             /\ UNCHANGED <<serq, sync, slock>>
   /\ UNCHANGED <<wpc, chan, map, cbs, wc, client, lcur, lsnap, lpost, attempt, red, sd, pubv, pg>>
 
 \* The PostgreSQL Listener#add_channel and #remove_channel, still under
-\* @sync: a push to @queue, which nothing may read
+\* @sync: a push to @queue, which nothing may read. With "after" in
+\* AddFails, add_channel may raise once it has pushed
 PushChannel(T) ==
   /\ T[1] \in {"add", "remove"} /\ task[T] = "push"
   /\ pq' = Append(pq, IF T[1] = "add" THEN <<"listen", Stream(T[2]), T[2]>> ELSE <<"unlisten", Stream(T[2])>>)
-  /\ task' = [task EXCEPT ![T] = "pushed"]
+  /\ \/ task' = [task EXCEPT ![T] = "pushed"]
+     \/ "after" \in AddFails /\ T[1] = "add" /\ task' = [task EXCEPT ![T] = "unwind"]
   /\ UNCHANGED <<wpc, chan, serq, sync, slock, map, cbs, wc, client, lis, red, sd, pubv, pgl, pmx, pcur>>
 
 \* and the task leaves @sync, and with "listener" @lock before it: the
@@ -495,6 +557,18 @@ Lock(T) ==
   /\ task' = [task EXCEPT ![T] = "wc"]
   /\ UNCHANGED <<wpc, chan, serq, sync, map, lcur, lsnap, lpost, red, spc, woken, sgen, lost, xdown, pubv, pg>>
 
+\* With "thread" in AddFails, ensure_listener_running raises when it starts
+\* the first thread, before the callback is added: add_channel has taken
+\* @subscription_lock and leaves it in the same step
+LockRaise(T) ==
+  /\ "thread" \in AddFails
+  /\ T[1] = "add" /\ task[T] = "lock"
+  /\ slock = None
+  /\ ~(StaysStopped = "channel" /\ stopping)
+  /\ lpc = "none" /\ ~(StaysStopped = "listener" /\ stopping)
+  /\ task' = [task EXCEPT ![T] = "unwind"]
+  /\ UNCHANGED <<wpc, chan, serq, sync, slock, map, cbs, wc, client, lis, red, sd, pubv, pg>>
+
 \* Since #60441, add_channel and remove_channel return when they read
 \* @stopping under @subscription_lock: no thread, no callback and no
 \* block. With "drop" in Forgets, add_channel first deletes
@@ -514,17 +588,38 @@ ReadClient(T) ==
   /\ UNCHANGED <<wpc, chan, serq, sync, slock, map, cbs, wc, client, lis, red, sd, pubv, pg>>
 
 \* when_connected with a client: SUBSCRIBE or UNSUBSCRIBE is written to the
-\* connection. On one that has dropped it is lost, or raises in the task
+\* connection. On one that has dropped it is lost, or raises
+\* ConnectionError in the task, which leaves @subscribers and
+\* @subscribe_callbacks as they are: the two are one step here, unless
+\* OnRaise tells them apart. With "timeout" in AddFails the SUBSCRIBE may
+\* raise on an open connection too, and with "after" once it is written
 Send(T) ==
-  LET c == Stream(T[2]) IN
+  LET c == Stream(T[2])
+      add == T[1] = "add"
+      written == IF add
+                   THEN rsub' = rsub \cup {c} /\ acks' = Append(acks, <<"sub", c>>)
+                   ELSE rsub' = rsub \ {c} /\ acks' = Unsubscribed(rsub \ {c}, acks) IN
   /\ T[1] \in {"add", "remove"} /\ task[T] = "send"
-  /\ IF connok
-       THEN IF T[1] = "add"
-              THEN rsub' = rsub \cup {c} /\ acks' = Append(acks, <<"sub", c>>)
-              ELSE rsub' = rsub \ {c} /\ acks' = Unsubscribed(rsub \ {c}, acks)
-       ELSE UNCHANGED <<rsub, acks>>
-  /\ Fin(T)
-  /\ UNCHANGED <<wpc, chan, map, cbs, wc, client, lis, connok, up, drops, sd, pubv, pg>>
+  /\ \/ /\ IF connok THEN written ELSE UNCHANGED <<rsub, acks>>
+        /\ Fin(T)
+        /\ UNCHANGED <<cbs, client, connok>>
+     \* ConnectionError: "rescue" has add_channel return, and "close"
+     \* close the client and forget it
+     \/ /\ add
+        /\ IF connok
+             THEN "timeout" \in AddFails
+             ELSE ("forget" \in OnRaise /\ "rescue" \notin OnRaise) \/ "close" \in OnRaise
+        /\ IF "rescue" \in OnRaise /\ ~(connok /\ "reraise" \in OnRaise)
+             THEN /\ Fin(T) /\ UNCHANGED cbs
+                  /\ IF "close" \in OnRaise
+                       THEN client' = FALSE /\ connok' = FALSE /\ rsub' = {} /\ acks' = <<>>
+                       ELSE UNCHANGED <<client, connok, rsub, acks>>
+             ELSE Raises(T) /\ UNCHANGED <<client, connok, rsub, acks>>
+     \/ /\ add /\ connok /\ "after" \in AddFails
+        /\ written
+        /\ Raises(T)
+        /\ UNCHANGED <<client, connok>>
+  /\ UNCHANGED <<wpc, chan, map, wc, lpc, lcur, lsnap, lpost, attempt, up, drops, sd, pubv, pg>>
 
 \* when_connected without one: the block is added to @when_connected
 Queue(T) ==
@@ -880,7 +975,7 @@ Listener == LConnect \/ LSetClient \/ LTakeSync \/ LTakeLock \/ LSentinel \/ LDr
 \* A shutdown starts once no task is left, unless ShutdownAnytime
 MayStop ==
   \/ ShutdownAnytime
-  \/ /\ \A T \in Tasks : task[T] \in {"none", "done"}
+  \/ /\ \A T \in Tasks : task[T] \in {"none", "done", "raised"}
      /\ \A s \in Subs : wpc[s] \in {"idle", "live", "gone"}
 
 \* With Restart, the shutdown is the one of Server#restart, which also
@@ -1136,7 +1231,7 @@ Sys ==
                      \/ Listen(s) \/ ListenNew(s) \/ ListenPublish(s) \/ SetReject(s) \/ Leave(s) \/ WDec(s) \/ WRead(s) \/ WCheck(s) \/ WSend(s)
                      \/ Add(s) \/ Remove(s)
                      \/ \E m \in 1..Msgs : Deliver(s, m) \/ LMsgPost(<<s, m>>) \/ PMsgPost(<<s, m>>) \/ PubPost(<<s, m>>)
-  \/ \E T \in Tasks : LAckPost(T) \/ PLock(T) \/ PushChannel(T) \/ PushDone(T) \/ Lock(T) \/ LockStopped(T) \/ ReadClient(T) \/ Send(T) \/ Queue(T) \/ Guard(T) \/ CDec(T) \/ CRead(T) \/ CCheck(T) \/ CSend(T)
+  \/ \E T \in Tasks : LAckPost(T) \/ PLock(T) \/ PushChannel(T) \/ PushDone(T) \/ Lock(T) \/ LockRaise(T) \/ LockStopped(T) \/ Unwind(T) \/ ReadClient(T) \/ Send(T) \/ Queue(T) \/ Guard(T) \/ CDec(T) \/ CRead(T) \/ CCheck(T) \/ CSend(T)
   \/ Listener \/ Stop \/ PgListener
 
 Next == Sys \/ Restore \/ Publish \/ \E o \in BOOLEAN : Drop(o)
@@ -1155,7 +1250,7 @@ DownSpec == Spec /\ WF_vars(Sys) /\ WF_vars(Publish)
 \* Nothing is left to run: only the environment can take a step. What
 \* must happen in the end is stated as what holds in these states
 Quiet ==
-  /\ \A T \in Tasks : task[T] \in {"none", "done"}
+  /\ \A T \in Tasks : task[T] \in {"none", "done", "raised"}
   /\ \A s \in Subs : wpc[s] \in {"idle", "live", "gone"}
   /\ dl = {} /\ ppost = {}
   /\ \/ lpc \in {"none", "dead", "crashed"}
@@ -1165,6 +1260,8 @@ Quiet ==
   /\ spc = "wait" => ~CanReturn
 
 Live(s) == wpc[s] = "live"
+\* its add_subscriber raised, so nothing is promised to it
+Failed(s) == task[<<"add", s>>] = "raised"
 \* the listener's thread waits for events on an open connection, or the
 \* adapter has no listener
 Listens == IF Redis THEN lpc = Waiting ELSE IF Pg THEN lpc = "pwait" ELSE TRUE
@@ -1177,9 +1274,19 @@ ConfirmedOnce == \A s \in Subs : conf[s] <= 1
 NoLeak == Quiet => \A s \in Subs : wpc[s] = "gone" => s \notin map[Stream(s)]
 \* and one that stays is in it. "drop" and "clear" have a shutdown forget them
 \* and so does the "adapter" of PgStops, which adds none after one
-Tracked == Quiet /\ ~(Forgets \cap {"drop", "clear"} # {} /\ stopping) /\ ~(Pg /\ "adapter" \in PgStops /\ stopping) => \A s \in Subs : Live(s) => s \in map[Stream(s)]
+Tracked == Quiet /\ ~(Forgets \cap {"drop", "clear"} # {} /\ stopping) /\ ~(Pg /\ "adapter" \in PgStops /\ stopping) => \A s \in Subs : Live(s) /\ ~Failed(s) => s \in map[Stream(s)]
 \* A subscription that stays is confirmed
-Confirmed == Running => \A s \in Subs : Live(s) => conf[s] >= 1
+Confirmed == Running => \A s \in Subs : Live(s) /\ ~Failed(s) => conf[s] >= 1
+\* whether or not its add_subscriber raised: an error that the listener
+\* mends by itself loses no subscriber
+AllConfirmed == Running => \A s \in Subs : Live(s) => conf[s] >= 1
+\* and one that was confirmed is in @subscribers, and Redis has the listener
+\* subscribed to its channel: it is sent the broadcasts of its stream.
+\* Without an add_channel that raises, Tracked and Listening say as much
+ConfirmedListens == Quiet /\ spc = "off" /\ Remote => \A s \in Subs : Live(s) /\ conf[s] >= 1 => s \in map[Stream(s)] /\ Stream(s) \in rsub
+\* A subscriber whose add_channel raised is not left in @subscribers, where
+\* it would keep the next one from adding the channel
+FailedForgotten == Quiet => \A s \in Subs : Failed(s) => s \notin map[Stream(s)]
 \* Redis has the listener subscribed to every channel that has subscribers
 Listening == Running /\ Remote => \A c \in Streams : map[c] # {} => c \in rsub
 \* and to no other
@@ -1199,7 +1306,7 @@ NoSubscriptionLeft == spc = "done" /\ connok /\ ~lost => rsub = {}
 \* A step that sends a SUBSCRIBE to Redis: Send of an add_channel, LSentinel,
 \* a block of LDrain, and LResend
 Subscribes ==
-  \/ \E T \in Tasks : T[1] = "add" /\ task[T] = "send" /\ task'[T] = "done" /\ connok
+  \/ \E T \in Tasks : T[1] = "add" /\ task[T] = "send" /\ connok /\ Len(acks') = Len(acks) + 1
   \/ lpc = "sentinel" /\ lpc' = "drain"
   \/ lpc = "drain" /\ lpc' = "drain" /\ wc # <<>> /\ Head(wc)[1] = "sub"
   \/ lpc = "resend" /\ lpc' = "drain" /\ lsnap # {} /\ client /\ connok

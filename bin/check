@@ -234,6 +234,11 @@ check action_cable/pubsub PubSub pg_shutdown_then_subscribe      pass
 check action_cable/pubsub PubSub pg_no_confirmation_after_shutdown pass
 check action_cable/pubsub PubSub pg_leaves_shutdown              pass
 check action_cable/pubsub PubSub pg_quiet_shutdown               pass
+# what is still open in it: an add_channel that raises, which rails/rails#60480 is open for
+check action_cable/pubsub PubSub add_channel_raises             violation ConfirmedListens
+check action_cable/pubsub PubSub add_channel_raises_timeout     violation ConfirmedListens
+check action_cable/pubsub PubSub pg_add_channel_raises          violation ConfirmedListens
+check action_cable/pubsub PubSub add_channel_raises_after       pass
 # what the code does: the PostgreSQL listener does not reconnect
 check action_cable/pubsub PubSub pg_drop                         violation NoCrash
 # fixed bugs, replayed
@@ -308,6 +313,38 @@ check action_cable/pubsub PubSub fix_pg_stopped_settles          pass
 check action_cable/pubsub PubSub fix_pg_stopped_alone            violation NoConfirmationAfterShutdown
 check action_cable/pubsub PubSub pg_listener_alone               violation NoConfirmationAfterShutdown
 check action_cable/pubsub PubSub pg_guard_alone                  violation StaysShutDown
+# rails/rails#60480 as it is open, which is not in rails/rails, with its halves alone
+check action_cable/pubsub PubSub fix_60480                      pass
+check action_cable/pubsub PubSub fix_60480_two_streams          pass
+check action_cable/pubsub PubSub fix_60480_rescue               pass
+check action_cable/pubsub PubSub fix_60480_drops                pass
+check action_cable/pubsub PubSub fix_60480_leaves               pass
+check action_cable/pubsub PubSub fix_60480_shutdown             pass
+check action_cable/pubsub PubSub fix_60480_shutdown_two_streams pass
+check action_cable/pubsub PubSub fix_60480_settles              pass
+check action_cable/pubsub PubSub pg_fix_60480                   pass
+check action_cable/pubsub PubSub pg_fix_60480_shutdown          pass
+check action_cable/pubsub PubSub pg_fix_60480_leaves            pass
+check action_cable/pubsub PubSub fix_60480_forget_alone         violation AllConfirmed
+check action_cable/pubsub PubSub fix_60480_forget_alone_stale   violation ConfirmedListens
+check action_cable/pubsub PubSub fix_60480_rescue_alone         violation ConfirmedListens
+# what it leaves: a SUBSCRIBE whose write times out on a connection that stays open
+check action_cable/pubsub PubSub fix_60480_timeout              violation ConfirmedListens
+check action_cable/pubsub PubSub fix_60480_timeout_unconfirmed  violation AllConfirmed
+check action_cable/pubsub PubSub fix_60480_timeout_shutdown     pass
+# two designs for it: the rescue closes the client, or lets the timeout out and takes the callback back
+check action_cable/pubsub PubSub fix_60480_close                pass
+check action_cable/pubsub PubSub fix_60480_close_drop           pass
+check action_cable/pubsub PubSub fix_60480_close_leaves         pass
+check action_cable/pubsub PubSub fix_60480_close_shutdown       pass
+check action_cable/pubsub PubSub fix_60480_close_settles        pass
+check action_cable/pubsub PubSub fix_60480_reraise              pass
+check action_cable/pubsub PubSub fix_60480_reraise_no_pop       violation ConfirmedListens
+# an add_channel that raises once the backend has the channel, which no code path does
+check action_cable/pubsub PubSub fix_60480_after                violation ConfirmedListens
+check action_cable/pubsub PubSub pg_fix_60480_after             violation ConfirmedListens
+check action_cable/pubsub PubSub fix_60480_after_pop            pass
+check action_cable/pubsub PubSub fix_60480_after_pop_idle       violation NoIdleChannel
 
 if [ ${#failed[@]} -eq 0 ]; then
   echo "$total of $total configurations as expected"
