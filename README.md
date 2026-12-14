@@ -49,7 +49,7 @@ cd $RAILS/activesupport && ruby -I lib -I ../railties/lib $RF/active_support/par
 cd $RAILS/actioncable && ruby -I test -I lib -I ../actionpack/lib -I ../activemodel/lib -I ../activesupport/lib -I ../railties/lib $RF/action_cable/pubsub/listener_races_test.rb
 ```
 
-`railties/lib` holds the Minitest plugin that `active_support/testing/autorun` loads. A test that reads `REDIS_URL`, such as `listener_redis_test.rb`, needs a Redis server that nothing else uses, for example `REDIS_URL=redis://127.0.0.1:6379/1`. A test that reads `PGDATABASE`, `postgresql_shutdown_test.rb`, needs a PostgreSQL server, the `pg` gem and `-I ../activerecord/lib`: it connects to that database with libpq's environment (`PGHOST`, `PGUSER`), for example `PGDATABASE=activerecord_unittest`. `live_system_test.rb` and `streaming_across_teardown_test.rb` of `active_record/pinned_lease` need a Rails application, Capybara and a browser, and Rails' test models: run them as their headers say.
+`railties/lib` holds the Minitest plugin that `active_support/testing/autorun` loads. A test that reads `REDIS_URL`, such as `listener_redis_test.rb`, needs a Redis server that nothing else uses, for example `REDIS_URL=redis://127.0.0.1:6379/1`. A test that reads `PGDATABASE`, `postgresql_shutdown_test.rb` or those of `active_record/interrupt`, needs a PostgreSQL server, the `pg` gem and `-I ../activerecord/lib`: it connects to that database with libpq's environment (`PGHOST`, `PGUSER`), for example `PGDATABASE=activerecord_unittest`. `live_system_test.rb` and `streaming_across_teardown_test.rb` of `active_record/pinned_lease` need a Rails application, Capybara and a browser, and Rails' test models: run them as their headers say.
 
 ## Models
 
@@ -488,6 +488,126 @@ Run on SQLite, after an `INSERT` in a transaction block and a dead connection, `
 `before_59567`: the server accepts every connect and drops the first query on the new connection, as a pooler can. That query is sent by `configure_connection`, inside `reconnect!`. It found `reconnect_can_restore_state?` true, so it called `verify!` and `reconnect!` itself, with a retry budget of its own, and the query of that `configure_connection` did the same. No budget ran out, and the call ended in `SystemStackError`. [#59567](https://github.com/rails/rails/pull/59567) makes `reconnect_can_restore_state?` false while `attempt_configure_connection` runs.
 
 Not modelled yet: other threads on the connection's lock and the pool, `@unconfigured_connection`, `raw_connection` handed out (`@raw_connection_dirty`), `reset!`, `COMMIT` and `ROLLBACK` as queries that can fail, the savepoint a `ROLLBACK TO SAVEPOINT` leaves on the server and the restart of the parent when a nested transaction rolls back, the errors a query can be retried for without reconnecting (deadlocks, lock timeouts), exceptions that are not `StandardError` such as a timeout, the statement cache, more than one savepoint of the application or one used from a nested block, an eager transaction that restarts a lazy savepoint, and what the concrete adapters do differently (`reconnect` on PostgreSQL resets the connection in place). Time is ticks: a failed round trip and a backoff take none or one, and a round trip that succeeds takes none.
+
+### `active_record/interrupt`
+
+A query that an exception which is not a `StandardError` abandons (`Timeout.timeout`, `Thread#raise`, a fiber scheduler's cancel, `Thread#kill`), in `AbstractAdapter`, `PostgreSQLAdapter` and `ConnectionPool` as of rails/rails `640e7706a24`, together with the server's side of each connection. [rails/rails#60066](https://github.com/rails/rails/issues/60066) is the bug, and [#60105](https://github.com/rails/rails/pull/60105) (`c8d588726c5`, open) the fix this model checks, without and with the `cancel` before `reset` and `close` its review plans.
+
+It is a module of its own. `Pool.tla` has no adapter and `Adapter.tla` has one thread and no server, so neither can say "the server still runs it", and adding backends to either would touch every action of theirs. This one has a little of each: a pool that is a set of connections with an owner each, the adapter's flags and transactions, and the server's backends. A backend goes on running a statement, in its transaction and with its lock, until the statement ends or is cancelled; closing or resetting the socket ends only a backend that is between statements. The pool and adapter models keep their pins: nothing they model changed up to `640e7706a24`.
+
+One step is one half of a round trip (a statement sent, its result read), a cancel request, a connect, or the Ruby between two of them that sets a flag another step reads. An interrupt may arrive before any step of a client that holds a connection: in `with_raw_connection`, in `verify!`, in `reconnect!`, in a rollback, in `disconnect!`. `Unwind` does for each frame what its `rescue` and `ensure` clauses do; a kill runs the `ensure` clauses only.
+
+| Model action | Ruby |
+|---|---|
+| `QStart`, `QReady`, `QReady2` | `#with_raw_connection` and `#execute_intent`: `materialize_transactions`, `#ensure_connection_ready`, `#reconnect_can_restore_state?` and `#skip_verification?`, with the override of #60105 |
+| `QSend`, `QWait` | `perform_query`: `discard_results`, which waits for a command in progress, and `send_query`; then `get_result`, `verified!`, `downgrade_connection_after_error` and `dirty_current_transaction`. No retry: `connection_retries` is left to `Adapter.tla` |
+| `MLoop`, `MSet` | `materialize_transactions`: `BEGIN` or `SAVEPOINT`, and after it `@materialized = true`, a step of its own |
+| `Active`, `Pong` | `PostgreSQLAdapter#active?`: `query ";"`, or false at once with #60105 while `PQTRANS_ACTIVE` |
+| `VStart`, `VCheck`, `VEnd` | `#verify!` and `#connect!` |
+| `RStart`, `CancelStep`, `RReset`, `RConfigure`, `RRestore`, `RLoop`, `RSet`, `RFinish` | `#reconnect!`: the `ConnectionFailed` of #60351, the planned cancel, `PG::Connection#reset`, `configure_connection` with one query, and `restore_transactions` |
+| `DStart`, `CancelStep`, `DClose` | `#disconnect!`: the flags, the planned cancel, `PG::Connection#close` |
+| `RbInStart`, `RbInCheck`, `RbInPop` | `rollback_transaction` of a savepoint: `rollback_to_savepoint(name) if active?` |
+| `RbOutStart`, `RbOutPop` | `RealTransaction#rollback`: `cancel_any_running_query` and `ROLLBACK`, if `materialized?` |
+| `Body`, `Tx1` to `Tx5`, `In1` to `In3` | a request: one statement, or a transaction block with a statement, maybe a block with `requires_new: true` and a statement, maybe another statement, and `commit_transaction` |
+| `AppRaise`, `AfterRollback` | `within_new_transaction`: its `rescue Exception`, its `ensure` for a thread being killed, `throw_away!`, and an application that rescues the exception inside the block and goes on |
+| `Checkout`, `BgWait`, `Release` | `#checkout` (`clean!`, `try_to_queue_for_background_connection`) and `#checkin` |
+| `Preconnect`, `KeepAlive`, `Return`, `Reap`, `Reap2`, `Flush`, `Dropped` | the reaper: `#preconnect`, `#keep_alive`, `#reap` with `reset!`, `#flush` |
+| `ServerLock`, `ServerFinish`, `ServerKill`, `Stall` | the server: a write takes the row's lock, a statement ends, a backend is terminated, and the server stops answering new connections and cancel requests |
+
+| Invariant | Meaning |
+|---|---|
+| `NoWaitOutsideTx`, `NoWaitInTx` | nothing waits for an abandoned statement to end, outside a transaction block and inside one |
+| `NoCheckoutBehindAbandoned`, `NoCheckoutBehindStall` | no checkout waits, in a pool that has room, for a connection whose maintenance waits for an abandoned statement, or for a server that does not answer |
+| `DisconnectNeverWaits` | `disconnect!` never waits for the server |
+| `NoOrphan`, `BackendsBounded` | the server runs no statement of the application for a client that is gone, and has no more backends than the pool has connections |
+| `OrphanNeverBlocks` | no statement waits for a lock such a backend holds |
+| `CommitReachesTransaction` | the `COMMIT` of a transaction that sent statements goes to the connection that has it, never to a new one |
+| `CommitMeansCommitted` | when a transaction block returns, what it wrote is committed, unless the application rescued a `StandardError` inside it |
+| `RolledBackStaysOut` | what a block that raised wrote is never committed |
+| `NoStrayTransaction`, `NoAutocommit` | a statement outside any transaction block runs outside any transaction, and one inside a block runs in one |
+| `NoLeakedSocket` | no connection is dropped with its socket open to a backend that has not ended |
+| `HolderOwns` | only the thread that owns a connection runs anything on it |
+
+One client, one connection, one interrupt or kill, the four kinds of maintenance, unless the row says otherwise. The `pool_` and `stalled_` configurations have two clients and two connections, one client that only checks out and in, and a request that is one read.
+
+| Configuration | Meaning | Result |
+|---|---|---|
+| `main` | `640e7706a24`: `CommitReachesTransaction`, `CommitMeansCommitted`, `RolledBackStaysOut`, `NoLeakedSocket`, `NoAutocommit`, `HolderOwns` | holds, 45,652 states |
+| `main_waits`, `main_waits_in_tx`, `pool_main_starved` | the same, #60066 | `NoWaitOutsideTx`, `NoWaitInTx` and `NoCheckoutBehindAbandoned` violated in 27, 35 and 29 states |
+| `main_orphan`, `main_backends`, `main_orphan_lock` | the same: `flush` closes an idle connection whose statement runs | `NoOrphan`, `BackendsBounded` and `OrphanNeverBlocks` violated in 31, 42 and 55 states |
+| `main_begin` | the same | `NoStrayTransaction` violated in 44 states, see below |
+| `main_lost_connection` | no interrupt: the server ends one backend, and the application may rescue a `StandardError` | `CommitReachesTransaction` violated in 60 states, see below |
+| `stalled_main` | the server may stop answering | `NoCheckoutBehindStall` violated in 12 states: [rails/rails#58990](https://github.com/rails/rails/issues/58990) |
+| `with_60105`, `pool_with_60105` | #60105: `NoWaitOutsideTx`, `NoCheckoutBehindAbandoned`, `NoAutocommit`, `HolderOwns` | hold, 63,813 and 2,469,769 states |
+| `with_60105_orphan`, `_backends`, `_orphan_lock`, `pool_with_60105_backends` | #60105: each reconnect leaves the statement running | violated in 29, 34, 50 and 45 states |
+| `with_60105_savepoint`, `_commit_elsewhere`, `_commit_lost`, `_begin`, `_leak`, `_waits_in_tx` | #60105 | `RolledBackStaysOut`, `CommitReachesTransaction`, `CommitMeansCommitted`, `NoStrayTransaction`, `NoLeakedSocket` and `NoWaitInTx` violated in 75, 63, 72, 44, 29 and 43 states, see below |
+| `with_cancel`, `pool_with_cancel` | #60105 with the planned cancel: those of `with_60105`, and `BackendsBounded` and `OrphanNeverBlocks` | hold, 30,393 and 847,635 states |
+| `with_cancel_orphan`, `_leak`, `_savepoint`, `_commit_elsewhere`, `_commit_lost`, `_begin`, `_waits_in_tx` | the same | still violated, in 29, 29, 75, 63, 72, 44 and 43 states |
+| `stalled_with_cancel`, `stalled_with_cancel_disconnect` | the same, and the server may stop answering | `NoCheckoutBehindStall` and `DisconnectNeverWaits` violated in 12 and 30 states |
+| `fixed` | #60105, the cancel and the four changes below: every invariant but `NoWaitInTx` | holds, 24,140 states |
+| `fixed_lost_connection`, `fixed_two_interrupts` | the same where the server ends a backend and the application may rescue a `StandardError`, and with two interrupts: every invariant but `NoWaitInTx` and `NoLeakedSocket` | hold, 91,068 and 111,472 states |
+| `fixed_waits_in_tx`, `fixed_lost_connection_leak`, `fixed_two_interrupts_leak` | what the changes leave | `NoWaitInTx` and `NoLeakedSocket` violated in 43, 81 and 74 states, see below |
+| `without_a`, `without_b`, `without_c`, `without_d` | `fixed` without one of the four | `RolledBackStaysOut`, `CommitReachesTransaction`, `NoStrayTransaction` and `NoLeakedSocket` violated in 69, 63, 44 and 29 states |
+| `cancel_on_reconnect_orphan`, `stalled_cancel_on_reconnect` | the cancel in `reconnect` only | `NoOrphan` violated in 31 states; `DisconnectNeverWaits` holds, 4,817,154 states |
+| `mysql` | `Mysql2Adapter` and `TrilogyAdapter` as the request describes them: `NoWaitOutsideTx`, `NoWaitInTx`, `RolledBackStaysOut` and the checkouts | hold, 93,353 states |
+| `mysql_orphan`, `_backends`, `_orphan_lock`, `_commit_elsewhere`, `_commit_lost`, `_begin`, `_leak` | the same | violated, as `with_60105` |
+
+Every configuration was checked with TLC and with manyan, with the same result and, where it holds, the same number of states.
+
+#### What #60105 fixes, and what the cancel adds
+
+On main the next use of the connection waits in `active?` or in `discard_results` for the abandoned statement (`main_waits`), and a checkout queues behind the `preconnect` that waits there (`pool_main_starved`). With #60105 neither happens, in every interleaving of `with_60105` and `pool_with_60105`. Not in the model: with a pinned connection `checkout` calls `verify` inside the pool's monitor, so on main every user of the pool waits, `pool.stat` included; #60105 fixes that too (`abandoned_query_test.rb`).
+
+#60105 reconnects with `PG::Connection#reset`, which closes the socket and leaves the statement running: one orphaned backend for each timeout (`with_60105_backends`), whose lock the next statement waits for (`with_60105_orphan_lock`), and whose write lands after a later one. On main that needs `flush` to close the idle connection first. The cancel bounds the backends and keeps the lock from outliving the connection (`with_cancel`).
+
+In `disconnect!` the cancel is a round trip to the server. `ConnectionPool#disconnect` calls `disconnect!` inside the pool's monitor and `attempt_configure_connection` calls it in a `rescue Exception`, so against a server that accepts nothing the cancel holds the monitor for `connect_timeout`, which libpq does not bound by default (`stalled_with_cancel_disconnect`, `stalled_server_test.rb`). In `reconnect` it costs nothing new, since the `reset` after it waits for the same server.
+
+#### Open: a block with `requires_new: true` that timed out is committed (with #60105)
+
+`with_60105_savepoint`: the application gives the inner block a timeout, rescues it and goes on with the outer transaction. `SavepointTransaction#rollback` is `rollback_to_savepoint(name) if active?`. With #60105 `active?` is false while the statement runs, so no `ROLLBACK TO SAVEPOINT` is sent, the statement ends, and the outer `COMMIT` commits what the block that raised wrote, the interrupted statement included. On main `active?` waits for the statement and the rollback is sent. Change A: `PostgreSQLAdapter#rollback_savepoint_transaction` calls `cancel_any_running_query` and `discard_results` first, as `exec_rollback_db_transaction` cancels.
+
+#### Open: a transaction block returns and nothing is committed
+
+`with_60105_commit_elsewhere`, `with_60105_commit_lost`: the application rescues the timeout of a statement inside a transaction block, and the block returns. `commit_transaction` pops the transaction before it sends `COMMIT`, so `reconnect_can_restore_state?` sees an empty stack and is true; with #60105 `skip_verification?` is then false, `verify!` reconnects, and `COMMIT` goes to a connection that has no transaction and succeeds. The block returns, and the transaction is left on the orphaned backend, which rolls back when its statement ends.
+
+`main_lost_connection` is the same on main without an interrupt: the server ends the connection, the application rescues `ConnectionFailed` from its next statement, and `COMMIT` reconnects (`@needs_reconnect`) and returns. Since #60351 `verify!` refuses to reconnect inside a dirty transaction; the `COMMIT` is past that check by one `@stack.pop`. Change B: `TransactionManager#restorable?` is false while `commit_transaction` commits a transaction that is dirty, so the `COMMIT` goes to the old connection and raises.
+
+#### Open: an interrupt between `BEGIN` and `@materialized = true` leaves the transaction open
+
+`main_begin`, on main and with #60105: `RealTransaction#materialize!` sends `BEGIN` and then sets `@materialized`. An interrupt between the two, or while the reply is on its way on main, leaves a transaction on the server that `rollback` skips, since it is not `materialized?`. The connection goes back to the pool inside a transaction: the next request's statements run in it and are never committed, and its locks stay until something resets the connection. Change C: `materialize!` records that its `BEGIN` was sent, clears that when `BEGIN` raises a `StandardError`, and `rollback` and `commit` send their statement when either flag is set.
+
+#### Open: `reap` drops a connection with its socket open (with #60105)
+
+`with_60105_leak`: a thread that leased a connection is killed while the server runs its statement. `reap` removes the connection when `active?` is false, on the assumption that it is dead, and with #60105 `active?` is false for a live one. Nothing closes the socket until the garbage collector finds it, and nothing cancels the statement. Change D: `reap` calls `disconnect!` on a connection it removes.
+
+#### What the four changes leave
+
+`fixed_waits_in_tx`: inside a transaction, after a rescued timeout, the next statement waits for the abandoned one, as on main. It cannot reconnect, and a cancel would abort the transaction; the block ends in a rollback either way. `fixed_two_interrupts_leak`, `fixed_lost_connection_leak`: an interrupt inside `throw_away!`, after `pool.remove` and before `close`, leaves the socket open.
+
+#### `Mysql2Adapter` and `TrilogyAdapter`
+
+`mysql` takes the request's description as given: `active?` is false at once on a connection with a statement in flight, and nothing waits. Everything that follows from "`active?` is false on a live connection" carries over: the orphans, the `COMMIT` on a new connection, the open socket after `reap`. `mysql_begin` too. `RolledBackStaysOut` holds only because the model has a statement on such a connection raise. None of it was run against a MySQL server.
+
+#### The Ruby tests
+
+`abandoned_query_test.rb`, `interrupted_transaction_test.rb` and `stalled_server_test.rb` run against a real PostgreSQL server, named by libpq's environment, with `postgresql_helper.rb`. They assert what should hold, so they fail where the finding exists:
+
+| Test | `640e7706a24` | #60105 | with the cancel | with A to D |
+|---|---|---|---|---|
+| the next query, the preconnect, the pinned checkout | fail | pass | pass | pass |
+| `flush` leaves the query running | fails | fails | passes | passes |
+| backends after three timeouts, the abandoned `UPDATE` that lands last | pass | fail | pass | pass |
+| `reap` and the open socket | fails (it waits) | fails | fails | passes |
+| the savepoint block committed, the block that returns uncommitted | pass | fail | fail | pass |
+| the connection lost inside a transaction | fails | fails | fails | passes |
+| the interrupt after `BEGIN` | fails | fails | fails | passes |
+| the interrupt during `BEGIN` | fails | passes | passes | passes |
+| a checkout behind a preconnect the server does not answer | fails | fails | fails | fails |
+| `disconnect!` and the cancel the server does not answer | passes | passes | fails | fails |
+
+Each column was run three times. The last two columns are #60105 with the cancel, and with the four changes, applied to a clone by hand (`changes.diff`, against `c8d588726c5`): neither is in rails/rails, and Rails' own tests were not run on them, only the tests of this repository for the pool and the adapter, which pass.
+
+Not modelled: `connection_retries` and `retry_deadline` (in `Adapter.tla`; an interrupt does not go through `attempt_retry`), a transaction that restarts its parent, more than two levels, a cancel request that arrives once the statement has ended, a cancel that is itself interrupted halfway (the step before it and the step after it are), the pinned connection and `lock_thread`, the group operations, a fiber scheduler, `raw_connection` used directly, the pipeline of async queries, `reset!` as more than its effect, and a server that stops answering and comes back. Timeouts have no clock.
 
 ### `active_support/parallelization`
 

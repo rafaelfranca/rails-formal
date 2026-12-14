@@ -115,6 +115,65 @@ check active_record/adapter Adapter before_60349                violation Savepo
 check active_record/adapter Adapter before_60349_raises         violation NoInternalError
 check active_record/adapter Adapter before_60351                violation NoAutocommit
 
+# rails/rails 640e7706a24, where a query can be abandoned by an interrupt (rails/rails#60066)
+check active_record/interrupt Interrupt main                            pass
+check active_record/interrupt Interrupt main_waits                      violation NoWaitOutsideTx
+check active_record/interrupt Interrupt main_waits_in_tx                violation NoWaitInTx
+check active_record/interrupt Interrupt main_orphan                     violation NoOrphan
+check active_record/interrupt Interrupt main_backends                   violation BackendsBounded
+check active_record/interrupt Interrupt main_orphan_lock                violation OrphanNeverBlocks
+check active_record/interrupt Interrupt main_begin                      violation NoStrayTransaction
+check active_record/interrupt Interrupt main_lost_connection            violation CommitReachesTransaction
+check active_record/interrupt Interrupt pool_main_starved               violation NoCheckoutBehindAbandoned
+check active_record/interrupt Interrupt stalled_main                    violation NoCheckoutBehindStall
+# rails/rails#60105 (open), without and with the cancel before reset and close its review plans
+check active_record/interrupt Interrupt with_60105                      pass
+check active_record/interrupt Interrupt with_60105_waits_in_tx          violation NoWaitInTx
+check active_record/interrupt Interrupt with_60105_orphan               violation NoOrphan
+check active_record/interrupt Interrupt with_60105_backends             violation BackendsBounded
+check active_record/interrupt Interrupt with_60105_orphan_lock          violation OrphanNeverBlocks
+check active_record/interrupt Interrupt with_60105_commit_elsewhere     violation CommitReachesTransaction
+check active_record/interrupt Interrupt with_60105_commit_lost          violation CommitMeansCommitted
+check active_record/interrupt Interrupt with_60105_savepoint            violation RolledBackStaysOut
+check active_record/interrupt Interrupt with_60105_begin                violation NoStrayTransaction
+check active_record/interrupt Interrupt with_60105_leak                 violation NoLeakedSocket
+check active_record/interrupt Interrupt with_cancel                     pass
+check active_record/interrupt Interrupt with_cancel_waits_in_tx         violation NoWaitInTx
+check active_record/interrupt Interrupt with_cancel_orphan              violation NoOrphan
+check active_record/interrupt Interrupt with_cancel_commit_elsewhere    violation CommitReachesTransaction
+check active_record/interrupt Interrupt with_cancel_commit_lost         violation CommitMeansCommitted
+check active_record/interrupt Interrupt with_cancel_savepoint           violation RolledBackStaysOut
+check active_record/interrupt Interrupt with_cancel_begin               violation NoStrayTransaction
+check active_record/interrupt Interrupt with_cancel_leak                violation NoLeakedSocket
+check active_record/interrupt Interrupt pool_with_60105                 pass
+check active_record/interrupt Interrupt pool_with_60105_backends        violation BackendsBounded
+check active_record/interrupt Interrupt pool_with_cancel                pass
+check active_record/interrupt Interrupt stalled_with_cancel             violation NoCheckoutBehindStall
+check active_record/interrupt Interrupt stalled_with_cancel_disconnect  violation DisconnectNeverWaits
+# with four more changes, none in rails/rails, and what they leave
+check active_record/interrupt Interrupt fixed                           pass
+check active_record/interrupt Interrupt fixed_waits_in_tx               violation NoWaitInTx
+check active_record/interrupt Interrupt fixed_lost_connection_leak      violation NoLeakedSocket
+check active_record/interrupt Interrupt fixed_two_interrupts_leak       violation NoLeakedSocket
+check active_record/interrupt Interrupt fixed_lost_connection           pass
+check active_record/interrupt Interrupt fixed_two_interrupts            pass
+# each of the four is needed, and a cancel in reconnect only never waits in disconnect!
+check active_record/interrupt Interrupt cancel_on_reconnect_orphan      violation NoOrphan
+check active_record/interrupt Interrupt without_a                       violation RolledBackStaysOut
+check active_record/interrupt Interrupt without_b                       violation CommitReachesTransaction
+check active_record/interrupt Interrupt without_c                       violation NoStrayTransaction
+check active_record/interrupt Interrupt without_d                       violation NoLeakedSocket
+check active_record/interrupt Interrupt stalled_cancel_on_reconnect     pass
+# Mysql2Adapter and TrilogyAdapter, which do not wait
+check active_record/interrupt Interrupt mysql                           pass
+check active_record/interrupt Interrupt mysql_orphan                    violation NoOrphan
+check active_record/interrupt Interrupt mysql_backends                  violation BackendsBounded
+check active_record/interrupt Interrupt mysql_orphan_lock               violation OrphanNeverBlocks
+check active_record/interrupt Interrupt mysql_commit_elsewhere          violation CommitReachesTransaction
+check active_record/interrupt Interrupt mysql_commit_lost               violation CommitMeansCommitted
+check active_record/interrupt Interrupt mysql_begin                     violation NoStrayTransaction
+check active_record/interrupt Interrupt mysql_leak                      violation NoLeakedSocket
+
 # the code as it is
 check active_support/parallelization Parallelization main                                 pass
 check active_support/parallelization Parallelization stealing                             pass
