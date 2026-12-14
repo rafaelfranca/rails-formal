@@ -1,0 +1,376 @@
+# `active_support/parallelization`
+
+The shutdown of `ActiveSupport::Testing::Parallelization`, the process executor of parallel tests, as of rails/rails `e98e4d81f5f6`. "Current main" below means that commit.
+
+The parent process runs a DRb server, two forked workers take three tests from it and record their results on it, and `Parallelization#shutdown` waits for them. A worker process may die between any two of its steps, as with a kill, a segfault or `exit!`.
+
+## Findings
+
+Five findings of this model are fixed. The model also replays #57052 and #59730.
+
+| Finding | Configuration | Fix | Ruby test | Fails on |
+|---|---|---|---|---|
+| A worker that dies during the shutdown leaves it waiting forever | `before_57052` | [#57052](https://github.com/rails/rails/pull/57052) | | |
+| A teardown that raises leaves the run passing | `before_59730` | [#59730](https://github.com/rails/rails/pull/59730) | | |
+| The shutdown waits forever for the tests of a worker that died | `before_60320`, `before_60320_stealing` | [#60320](https://github.com/rails/rails/pull/60320) | `dead_worker_pending_test.rb` | `2a50fce994f9` |
+| A worker that fails in its teardown without a `StandardError` leaves the run passing | `before_60323` | [#60323](https://github.com/rails/rails/pull/60323) | `teardown_silent_test.rb` | `a086b0e5cda8` |
+| A worker that dies before `start_worker` leaves the shutdown waiting forever; one that starts late and dies in its test leaves that test without a result | `before_60331`, `before_60331_stealing`, `before_60331_late` | [#60331](https://github.com/rails/rails/pull/60331) | `unregistered_worker_test.rb` | `170f00632f82` |
+| A worker that stops early leaves the shutdown waiting forever | `before_60363`, `before_60363_stealing`, `before_60363_early_stop`, `before_60363_early_stop_stealing` | [#60363](https://github.com/rails/rails/pull/60363) | `after_fork_raises_test.rb`, `early_stop_test.rb` | `a157e4977455` |
+| When that shutdown did end, the run passed without the tests of the worker | `before_60363_silent`, `before_60363_silent_stealing` | #60363 | | |
+
+Two are open:
+
+| Finding | Configuration | Ruby test |
+|---|---|---|
+| With work stealing, a worker whose `parallelize_setup` raised may record no result | `setup_unreported_stealing` | `setup_unreported_test.rb` |
+| The tests left in a dead worker's queue get no result, which is a choice of #60320 | `crash_unreported` | `dead_worker_pending_test.rb` asserts it |
+
+The Ruby tests were run against `e98e4d81f5f6` and `a157e4977455`, with a stand-in for `abstract_unit`, not through `bin/test`. All six pass on `e98e4d81f5f6`. Five assert the fixes and fail on the commit in the last column. `setup_unreported_test.rb` asserts a hazard, so it passes while that exists. The fixes of #57052, #59730, #60320, #60331 and #60363 also have tests in rails/rails, in `activesupport/test/parallelization_test.rb`.
+
+## The model
+
+### Steps
+
+- One step of a worker is one DRb call with the Ruby before it.
+- One step of the parent is one pass of a loop of the shutdown, or one write of a registration.
+- A `start_worker` or `stop_worker` is two steps or three: the worker sends it, and a thread of the DRb server runs it in the parent, one step for each map it writes. `remove_dead_workers` is one step for each map too.
+- A `report_worker_error` is two steps: the worker sends it, and a thread of the DRb server runs it. The worker waits for the answer before its next step, unless the call raised in the worker (`ReportFails`): then the server may still run it at any later time.
+
+### Switches
+
+| Fix | Constant | The code as it is | The code before |
+|---|---|---|---|
+| #57052 | `Reaps` | `TRUE` | `FALSE` |
+| #59730 | `ReportsTeardown` | `TRUE` | `FALSE` |
+| #60320 | `DrainReaps` | `TRUE` | `FALSE` |
+| #60323 | `ExitStatus` | `"all"` | `"none"` |
+| #60331 | `Registers` | `"fork"` | `"worker"` |
+| #60363 | `StopEnds` | `"reports_swallows"` | `"no"` |
+
+The other values of `StopEnds` are the designs #60363 was chosen from. `SetupRescues` is a design that is not in rails/rails: `"std"` is the code as it is.
+
+### Actions
+
+| Model action | Ruby |
+|---|---|
+| `Fork`, `Register`, `Register2` | `Parallelization#start`: `Worker#start` forks a worker, and with #60331 `@queue_server.start_worker` registers it with the pid `fork` returned, before the next fork. `Register2` is the second write of the two-map variant |
+| `Remove2` | before #60331, the second delete of `Server#remove_dead_workers`, from `@worker_pids`, after the one from `@active_workers` |
+| `Start`, `Stop`, `Exit` | `Worker#start`: the worker sends `@queue.start_worker`, sends `@queue.stop_worker` in its `ensure`, and the process ends. With #60363 a worker that stopped early sends no `stop_worker` |
+| `Serve` | `Server#start_worker` and `Server#stop_worker`, run by a thread of the DRb server: with #60331 one write to `@worker_pids`, before it a write to `@active_workers` and then one to `@worker_pids` |
+| `Interrupt` | with `EarlyStop`: an `Interrupt` in the worker, `Server#interrupt`, which clears and closes the queues, and the worker goes to its `ensure` |
+| `Leave` | with `EarlyStop`: any other exception that leaves `work_from_queue`, between two tests or in a test, and sends the worker to its `ensure` while the queues are open. `"run"` is an exception, which ended the process with a non-zero status before #60363, and `"run_exit"` is an `exit` in a test. With #60363 the worker rescues both |
+| `ServeFlag` | with the designs of `StopEnds` that are not in rails/rails: the write of `@worker_died` in `Server#stop_worker`, a step of its own before or after the delete |
+| `Take`, `TakeNil` | `Server#pop` with `RoundRobinDistributor#take`, or `RoundRobinWorkStealingDistributor` with `Stealing` |
+| `Record` | `Worker#perform_job` and `Server#record` |
+| `Teardown`, `TeardownRaises`, `Report` | `Worker#run_cleanup`, the `parallelize_teardown` hooks, and with #59730 `Worker#report_cleanup_error`, which sends `@queue.report_worker_error`. With #60363 a worker that stopped early sends a second one in the `ensure`, for the exception it rescued |
+| `ReportRaises`, `ServeLate` | with `ReportFails`: `Worker#report_cleanup_error` raises, since the error could not cross DRb as it was or as a `RuntimeError`, or the connection was lost. The `ensure` around it still runs, and the process ends with a non-zero status. The server may have got the call all the same, and then runs it at any later time, also after `record_worker_errors` |
+| `ServeReport` | `Server#report_worker_error`, run by a thread of the DRb server: it writes `@worker_errors` even when the worker has died or been reaped since it sent the call |
+| `Crash` | the worker process dies |
+| `Sweep` | the start of `Parallelization#shutdown`: `waitpid(pid, WNOHANG)` for every worker, with #60323 through `Server#reap_worker`, which keeps its exit status, and `Server#remove_dead_workers`, which with #60320 sets `@worker_died` |
+| `Drain` | `Server#shutdown`: `while @distributor.pending? && !@worker_died`, then `@distributor.close` |
+| `Reap`, `FailInFlight` | `Server#reap_dead_workers` in `#wait_for_active_workers`, and with #60320 in the first loop of `Server#shutdown` too, with #60323 through `Server#reap_worker`; then the tests still in flight are failed with "result not reported" |
+| `Join` | the end of `Parallelization#shutdown`: `waitpid(pid)` for every worker, with #60323 through `Server#reap_worker` and then `report_failed_exit` for each, which reports a non-zero exit status as a teardown error; and with #59730 `Server#record_worker_errors` |
+
+### Variables
+
+| Model variable | Ruby |
+|---|---|
+| `queue`, `closed` | the queues of the distributor, and whether it is closed |
+| `pids`, `active` | `@worker_pids`, and `@active_workers`, which #60331 removed: a worker is active while `@worker_pids` has a pid for it |
+| `call` | the `start_worker`, `stop_worker` or `report_worker_error` a worker sent, until the server has run it |
+| `late` | the workers with a `report_worker_error` that raised in the worker and that the server may still run |
+| `preg` | how far `Parallelization#start` is with registering each worker |
+| `rm` | the dead workers `remove_dead_workers` has still to delete from `@worker_pids` |
+| `inflight`, `werr`, `died` | `@in_flight`, `@worker_errors`, `@worker_died` |
+| `sx` | the workers that keep an exception of `parallelize_setup` in `@setup_exception` |
+| `early` | the workers that went to their `ensure` before `pop` returned `nil`, not by an `Interrupt`, which Ruby has as the exception in flight |
+| `res`, `recorded` | what the reporter was given: a result for each test, and the teardown errors |
+| `reaped`, `seen` | the workers a `waitpid` already returned, and those whose non-zero exit status the parent kept. Before #60323 it kept none |
+
+### Properties
+
+| Property | Meaning |
+|---|---|
+| `Accounted` | a worker that did not exit cleanly, or whose teardown raised, fails the run |
+| `AllReported` | every test has a result at the end |
+| `NoLateResult` | once the server has failed the tests in flight, no worker is running a test |
+| `NoSilentSkip` | a run in which a test has no result fails. Not for a run with an `Interrupt`, which clears the queues |
+| `EarlyFails` | a worker that left its tests early fails the run, whatever its exit status |
+| `EarlyReported` | a worker that left its tests early and exited with a status of zero has its report recorded: nothing else says that it left |
+| `ReportedOnce` | a worker that left its tests early fails the run once, by its report or by its exit status, not by both. It is for runs in which nothing else goes wrong |
+| `SetupReported` | a worker whose `parallelize_setup` raised an exception it kept fails the run |
+| `StopsEarlyOrClosed` | a worker is in its `ensure` before the queues are closed only when it left early or after an `Interrupt`, which closes them: the designs with a `stop_worker` rely on it |
+| `NeverActiveAfterStop` | the server does not have a worker as active once it has run its `stop_worker`. It does not hold, and is here to show that the model reaches that state |
+| `DrainEnds`, `WaitEnds`, `ShutdownEnds` | temporal properties: the first loop of `Server#shutdown` ends, the second ends, and the shutdown ends. They assume that a process that can take a step takes it; a process is not bound to die, to be interrupted or to leave its tests |
+
+## Configurations
+
+Most configurations come in pairs, without and with work stealing (`_stealing`).
+
+### Current main
+
+| Configuration | Meaning | Result |
+|---|---|---|
+| `main`, `stealing` | no fault, every property | holds, 232 and 548 states |
+| `teardown_raises`, `teardown_raises_stealing` | a teardown may raise a `StandardError` or any other exception, every property | holds, 522 and 908 states |
+| `crash`, `crash_stealing` | a worker may die at any step, also before `start_worker`, and a teardown may raise any exception: `Accounted`, `NoLateResult` and `ShutdownEnds` | holds, 3,462 and 5,433 states |
+| `interrupt`, `interrupt_stealing` | the same, and a worker may get an `Interrupt` before `start_worker`, between two tests or in a test | holds, 143,327 and 281,988 states |
+| `early_stop`, `early_stop_stealing` | the early stops and faults described below: `Accounted`, `NoLateResult`, `StopsEarlyOrClosed`, `EarlyFails`, `NoSilentSkip`, `EarlyReported` and `ShutdownEnds` | holds, 347,772 and 1,087,204 states |
+| `early_stop_interrupt`, `early_stop_interrupt_stealing` | every early stop and an `Interrupt` in a worker, a report may raise, and a worker may die before its teardown: the same without `NoSilentSkip` | holds, 73,117 and 147,014 states |
+| `early_stop_once`, `early_stop_once_stealing` | every early stop, no worker dies, a hook or a teardown may raise a `StandardError`: `ReportedOnce`, `EarlyReported` and `ShutdownEnds` | holds, 49,581 and 160,143 states |
+| `early_stop_report_fails`, `early_stop_report_fails_stealing` | `early_stop` with `ReportFails`: a `report_worker_error` may raise in the worker, whether or not the server runs it, and then or later. With work stealing a worker may die only while it reports or once it has, and no teardown or hook raises a `StandardError`. The properties of `early_stop` | holds, 830,008 and 84,370 states |
+| `report_fails`, `report_fails_stealing` | no early stop: a teardown may raise anything, its report may raise, and a worker may die at any step: `Accounted`, `NoLateResult` and `ShutdownEnds` | holds, 23,196 and 86,212 states |
+| `crash_skips` | a worker may die at any step and a teardown may raise: `NoSilentSkip` only | holds, 3,462 states |
+| `setup_unreported` | a `parallelize_setup` hook may raise a `StandardError`, no work stealing: `SetupReported` only | holds, 796 states |
+
+In `early_stop` a worker may die at any step, also once its report has returned, and may stop early in each of these ways:
+
+- a `parallelize_setup` hook raises an exception that is not a `StandardError`, or calls `exit`;
+- an exception leaves `work_from_queue`, between two tests or in a test;
+- a test calls `exit`.
+
+A hook may also raise a `StandardError`, and a teardown anything.
+
+With work stealing and every fault of `early_stop_report_fails` at once the properties hold too, in 2,590,974 states. That was checked once with manyan, and is not in `bin/check` for its size.
+
+### Open on current main
+
+| Configuration | Meaning | Result |
+|---|---|---|
+| `setup_unreported_stealing` | a `parallelize_setup` hook may raise a `StandardError`, with work stealing: `SetupReported` only | violated in 29 states |
+| `crash_unreported` | a worker may die at any step, `AllReported` only | violated in 11 states |
+
+### What the code allows by design, and variants of it
+
+| Configuration | Meaning | Result |
+|---|---|---|
+| `registers_after_stop` | a worker may get an `Interrupt`, `NeverActiveAfterStop` only | violated in 7 states: the model reaches a worker registered after it stopped |
+| `two_maps`, `two_maps_stealing` | #60331 with `@active_workers` kept beside `@worker_pids` (`Registers = "fork_two_maps"`), a worker may get an `Interrupt`, no worker dies: `Accounted`, `NoLateResult` and `ShutdownEnds` | `ShutdownEnds` violated |
+| `two_maps_crash`, `two_maps_crash_stealing` | the same variant, a worker may die at any step, none stops early | `ShutdownEnds` violated |
+| `early_stop_no_exit_status` | #60363 without the exit status of #60323 (`ExitStatus = "none"`): a worker may leave `work_from_queue` with an exception, and its report may raise. `EarlyFails` only | violated |
+| `exit_status_at_join` | #60323 with the exit status kept only at the blocking `waitpid` at the end of the shutdown (`ExitStatus = "join"`), a worker may die at any step: `Accounted` only | violated in 11 states |
+| `records_early` | #59730 with the teardown errors recorded at the end of `Server#shutdown`, on the code before #60331, `Accounted` only | violated in 33 states |
+
+### Replays
+
+| Configuration | The code before | Result |
+|---|---|---|
+| `before_57052` | #57052 | `WaitEnds` violated |
+| `before_59730` | #59730 | `Accounted` violated |
+| `before_60320`, `before_60320_stealing` | #60320 | `DrainEnds` violated |
+| `before_60323` | #60323 | `Accounted` violated |
+| `before_60331`, `before_60331_stealing` | #60331 | `DrainEnds` violated |
+| `before_60331_late` | #60331 | `NoLateResult` violated |
+| `before_60363`, `before_60363_stealing` | #60363, a hook that raises | `DrainEnds` violated |
+| `before_60363_early_stop`, `before_60363_early_stop_stealing` | #60363, every early stop | `DrainEnds` violated |
+| `before_60363_silent`, `before_60363_silent_stealing` | #60363, an `exit` in a hook | `NoSilentSkip` violated in 21 and 23 states |
+
+### The designs #60363 was chosen from
+
+Each has a configuration without and with work stealing. None but `reports_no_stop`, with one change, is in rails/rails.
+
+| Configuration | Meaning | Result |
+|---|---|---|
+| `rescues_setup`, `rescues_setup_stealing` | `SetupRescues = "all"`: `Worker#start` rescues every exception of `after_fork` but an `Interrupt`, keeps it and goes on to its tests. A worker may die at any step or get an `Interrupt`, a hook may raise anything or `exit`, and without work stealing a teardown may raise too: `Accounted`, `NoLateResult`, `StopsEarlyOrClosed`, `EarlyFails`, `ShutdownEnds` | holds, 562,604 and 245,916 states |
+| `rescues_setup_silent`, `rescues_setup_silent_stealing` | the same design, no fault but such a hook: `SetupReported` only | holds without work stealing; violated with it, as `setup_unreported_stealing` is |
+| `rescues_setup_early`, `rescues_setup_early_stealing` | the same design, a worker may leave `work_from_queue`: `DrainEnds` only | violated: it does nothing for the early stops of `before_60363_early_stop` |
+| `stop_inactive`, `stop_inactive_stealing` | `StopEnds = "inactive"`: the first loop also ends when the server has no active worker. A hook may raise, `ShutdownEnds` only | violated without work stealing: the other worker is alive, idle, and active |
+| `stop_any`, `stop_any_stealing`, `stop_any_interrupt`, `stop_any_interrupt_stealing` | `StopEnds = "any"`: `Server#stop_worker` sets `@worker_died` after its delete, for every worker. Every early stop, and a worker may die at any step (`stop_any`) or die before its teardown or get an `Interrupt` (`_interrupt`): `Accounted`, `NoLateResult`, `StopsEarlyOrClosed`, `ShutdownEnds` | holds |
+| `stop_any_silent`, `stop_any_silent_stealing` | the same design, a hook may `exit`: `NoSilentSkip` only | violated in 23 states: the shutdown ends, and the run passes without the tests |
+| `stop_reports*` | `StopEnds = "reports"`: a worker that leaves early reports the exception with `report_worker_error`, and then says so in `stop_worker`, which only then sets `@worker_died`, and deletes in a second step | holds |
+| `stop_reports_late*` | the same with the delete before the write of `@worker_died` | holds |
+| `stop_reports_no_stop*` | `StopEnds = "reports_no_stop"`: such a worker reports the exception, raises it again and does not call `stop_worker`. The server changes nothing: it reaps the worker as one that died | holds |
+| `stop_reports_no_stop_twice` | the same design, every early stop and no other fault: `ReportedOnce` only | violated: the exception fails the run as the report and as the exit status of the worker. #60363 rescues it for that (`early_stop_once`) |
+
+Each of the three `stop_reports` designs has six configurations:
+
+- **`_main`, `_main_stealing`:** no fault, every property, with the same 232 and 548 states as `main` and `stealing`. The design changes nothing there.
+- **The plain one and `_stealing`:** every early stop but an `Interrupt`, and a worker that may die at any step. Without work stealing a hook may also raise a `StandardError` and a teardown anything.
+- **`_interrupt`, `_interrupt_stealing`:** they add an `Interrupt` in a worker, and a worker may die before its teardown only.
+
+The last four check `Accounted`, `NoLateResult`, `StopsEarlyOrClosed`, `EarlyFails` and `ShutdownEnds`, and the plain two `NoSilentSkip` too.
+
+The configurations with every fault at once, without and with work stealing, hold as well. They were checked once with manyan and are not in `bin/check` for their size: 2.2 and 7.0 million states for `reports`, 2.4 and 7.7 for `reports_late`, 1.5 and 4.8 for `reports_no_stop`.
+
+## Open findings
+
+### With work stealing, a worker whose `parallelize_setup` raised may record no result
+
+`setup_unreported_stealing`: a `StandardError` of a `parallelize_setup` hook is kept in `@setup_exception` and added to every result that worker records. With work stealing the other workers may take all of its tests while its hook runs, and it records none: the run passes with a broken setup.
+
+`setup_unreported_test.rb` shows it with a hook that raises once the other worker has run every test. Without work stealing the worker has tests of its own when there are at least as many tests as workers, and the model, where each worker has one, finds no trace (`setup_unreported`).
+
+### The tests left in a dead worker's queue get no result
+
+`crash_unreported`: #60320 closes the distributor and leaves the tests in a dead worker's queue there. Without work stealing no living worker takes them, and nothing fails them.
+
+The tests of #60320 assert that, so it is a choice. The test the worker died in is failed as not reported, and the run fails by it. A worker that dies between two tests has none in flight; since #60323 its exit status fails the run, still without results for the tests it never ran.
+
+## Replays
+
+### A worker that dies during the shutdown leaves it waiting forever
+
+`before_57052`: the queues are empty and closed, and `wait_for_active_workers` waits until every worker has called `stop_worker`. A worker that died never does. Only the sweep at the start of `Parallelization#shutdown` looked for dead workers, so one that died after it was waited for forever.
+
+**Fix.** [#57052](https://github.com/rails/rails/pull/57052) reaps in the loop.
+
+### A teardown that raises leaves the run passing
+
+`before_59730`: `parallelize_teardown` raises in a worker. `run_cleanup` and `stop_worker` were two lines of one `ensure`, so the worker ended before `stop_worker` and reported nothing. The server reaped it, and the run was reported as passed.
+
+The model finds this only because `TeardownRaises` says so. There is no interleaving in it, and the configuration is here to guard the fix, not as something the model found.
+
+**Fix.** [#59730](https://github.com/rails/rails/pull/59730) reports what the teardown raises with `report_worker_error`, and records the errors after the blocking `waitpid` of every worker.
+
+`records_early` shows what that order was for. Before #60331 a worker that had not called `start_worker` yet was not active, so the server could find no active worker while that worker had still to run its teardown. Errors recorded at that point missed the one it reported later. With #60331 the worker is active from its fork, and the model no longer finds a trace for the early order.
+
+### The shutdown waits forever for the tests of a worker that died
+
+`before_60320`: the first loop of `Server#shutdown` waited until the queues were empty, and did not look for dead workers; #57052 added that to the second loop only. A worker that died while its own queue still had a test left the shutdown waiting forever.
+
+With work stealing another worker takes those tests, and the wait was forever only once every worker was dead (`before_60320_stealing`).
+
+**Fix.** [#60320](https://github.com/rails/rails/pull/60320) reaps in the first loop too, and ends it once a worker has died. The distributor is closed, and the living workers still take what is left in their own queues, or in every queue with work stealing.
+
+Both configurations leave out a worker that dies before `start_worker`, which #60320 did not cover (`before_60331`). `dead_worker_pending_test.rb` replays it.
+
+### A worker that fails in its teardown without a `StandardError` left the run passing
+
+`before_60323`: #59730 reports what `parallelize_teardown` raises with `rescue => error`, which is a `StandardError`. A failed assertion in the hook (`Minitest::Assertion`), a `NotImplementedError` or any other exception goes past it: the worker calls `stop_worker` and exits with that exception. A worker process can also die while it is idle or in its teardown, by `exit!` or a kill. Nothing looked at the exit status of a worker, so the run was reported as passed.
+
+A worker that died while it ran a test was accounted for, since that test is failed as not reported. One that died between two tests was not. Since #60320 the shutdown ends there instead of waiting forever, so the run passed without the tests left in its queue.
+
+In the trace `w1` starts and dies while idle, the sweep reaps it and the first loop ends, and `w2` dies before `start_worker`: the shutdown ends with no result and no error.
+
+**Fix.** [#60323](https://github.com/rails/rails/pull/60323) reaps every worker through `Server#reap_worker`, which keeps its exit status: in the sweep at the start of `Parallelization#shutdown`, in `reap_dead_workers` and in the blocking `waitpid` at the end. After that last one it reports each non-zero status as a teardown error, which `record_worker_errors` of #59730 records as a failed `parallelize_teardown` result.
+
+The model checked that as a design before. There a kept status fails the run as it is kept, which comes to the same at the end of the shutdown, where `Accounted` is checked.
+
+`exit_status_at_join` shows why the status is kept wherever a worker is reaped. Looking at it only at the blocking `waitpid` at the end misses the workers the sweep and `reap_dead_workers` had already reaped: their `waitpid` raises `ECHILD` there, and the status is gone.
+
+An `exit(0)` in a teardown hook still passes, as accepted in rails/rails: it ends the worker as one that succeeded, and the model leaves it out.
+
+`teardown_silent_test.rb` replays three cases, a failed assertion, a `NotImplementedError` and an `exit!` in the hook. Each fails the run on `da433622f540`, and passed on `a086b0e5cda8`, the parent of the fix.
+
+### A worker that dies before `start_worker` left the shutdown waiting forever
+
+`before_60331`: #60320 ends the first loop of `Server#shutdown` once `remove_dead_workers` has removed a dead worker. It removed only workers that had called `start_worker`, the first DRb call a worker makes after the fork. A worker that died before that was reaped by the sweep at the start of `Parallelization#shutdown` and forgotten: `@worker_died` stayed false, and the loop waited forever for the tests in its queue.
+
+In the trace `w1` dies before `start_worker`, `w2` starts and runs its own test, and `t1` and `t3` wait in the queue of `w1`. With work stealing it took every worker dying that way (`before_60331_stealing`).
+
+`before_60331_late`: since #60320 the first loop could end while a queue still had tests for a worker that had not called `start_worker` yet. In the trace `w1` starts and dies, the sweep finds it, and the loop ends. With no active worker left, the server fails the tests in flight, and `Parallelization#shutdown` goes on to its blocking `waitpid`. Only then does `w2` start and take its test from the closed queue. A result it recorded still reached the reporter, but if `w2` died in the test, nothing failed that test; since #60323 its exit status failed the run.
+
+**Fix.** [#60331](https://github.com/rails/rails/pull/60331) has `Parallelization#start` register each worker with the pid `fork` returns, so the server knows the worker from its fork, and it drops `@active_workers`. With it `w2` is active from its fork, so the server waits for it and fails its test as not reported.
+
+`unregistered_worker_test.rb` replays the three: a kill before `start_worker` without and with work stealing, and a worker that waits before `start_worker` and dies in its test. It passes on `922c7b9d65e5` and fails on `170f00632f82`, the first parent of the merge: there the first two wait forever, and the test of the late worker has no result.
+
+**Why one map.** The model had checked registering at fork as a design, in one step with the fork. In Ruby `Parallelization#start` registers a worker after `fork` has returned, while the worker runs: the worker may have called `start_worker` or `stop_worker`, or died, before the parent's write. The model now has that write as its own step, `Register`, which may come after any step of the worker.
+
+With two maps that order hangs the shutdown, as the review of #60331 found:
+
+- **`two_maps`:** the parent has forked `w2` and not registered it yet when an `Interrupt` sends both workers to their `ensure`. The server runs the `stop_worker` of `w2` and has deleted it from `@active_workers`, not yet from `@worker_pids`. The parent then registers `w2` in both maps, and the server finishes `stop_worker`: `w2` is active and has no pid. `reap_dead_workers` looks at the pids of `@worker_pids`, so nothing ever removes it, and `wait_for_active_workers` waits forever.
+- **`two_maps_crash`:** the same without an early stop. `w2` sends `start_worker` and dies, and the server runs that call between the two deletes of `remove_dead_workers` for it. The call writes both maps, the second delete takes the pid away, and `w2` is again active with no pid.
+
+Before #60331 that order did no harm, since a worker the reap could find had been through `start_worker` already.
+
+With the single map of #60331 every order of the two writes leaves the worker either without a pid, or with the pid of a process that has exited or is about to. `registers_after_stop` shows that the second case is reached: the parent registers `w1` after the server ran its `stop_worker`, and the server has an active worker that will never call `stop_worker` again. `interrupt` and `interrupt_stealing` check that it does no harm: the worker's process ends, `reap_dead_workers` finds its pid in the first loop or the second, and the shutdown ends with every dead worker accounted for. That is the case `server_test.rb` of #60331 tests on the server alone.
+
+A worker that stopped but whose process never ends would be waited for forever; before #60331 it was only at the blocking `waitpid` at the end. The model leaves out a worker that hangs.
+
+### A worker that stops early left the shutdown waiting forever
+
+**`before_60363`: a hook that raises.** `Worker#start` rescues a `StandardError` of the `parallelize_setup` hooks and adds it to every result of that worker. An exception that is neither a `StandardError` nor an `Interrupt` goes past it: a `LoadError`, a `NotImplementedError` or a failed assertion (`Minitest::Assertion`). Before #60363 the worker ran its `ensure`, called `stop_worker` and exited with that exception. To the server it stopped; it did not die. `@worker_died` stayed false, and the first loop of `Server#shutdown` waited forever for the tests in that worker's queue.
+
+In the trace both workers raise in their hooks, stop and exit, and every test waits in its queue; one such worker is enough, as the Ruby test shows. With work stealing it took every worker raising that way (`before_60363_stealing`). An `exit` in the hook hung the shutdown the same way.
+
+It was not new in #60331: before it the server forgot the worker the same way. With #60331 the shutdown ended when the parent happened to register the worker after its `stop_worker`, since the reap then found the pid; the usual order is the other one.
+
+**`before_60363_early_stop`: any exception that leaves `work_from_queue`.** The hook is one case of something wider. `Worker#start` rescued an `Interrupt` around `work_from_queue`, and nothing else. Any other exception that left it did what the `LoadError` of the hook did: the worker ran its teardown, called `stop_worker` and exited, the server knew of no worker that died, and the first loop waited forever for the tests left in the queue of that worker.
+
+Minitest passes `NoMemoryError`, `SignalException` and `SystemExit` through, so an `exit` in a test, a `SIGTERM` sent to a worker and a `NoMemoryError` in a test all do it, and so does an exception of `Server#record` or `Server#pop`, such as a reporter that raises. With work stealing it took every worker leaving that way (`before_60363_early_stop_stealing`).
+
+**`before_60363_silent`: the run passes without the tests.** When the shutdown did end after an `exit` in a hook, because the parent registered the worker after its `stop_worker` and reaped it as a dead one, the run passed without the tests of that worker: the status was zero, and nothing was in flight. It is the `exit(0)` that #60323 accepted for a teardown hook, but here tests were skipped. A fix for the hang makes this the usual outcome unless it also reports the early stop, which is why `stop_any` is not enough.
+
+**Fix.** [#60363](https://github.com/rails/rails/pull/60363) rescues every exception but an `Interrupt` around the loop of `Worker#start`. In the `ensure`, after the teardown, a worker that stopped early reports the exception with `report_cleanup_error` and does not call `stop_worker`. The server still has its pid, reaps it as a worker that died, which ends the first loop (#60320, #60331), and `record_worker_errors` records the report as a failed result (#59730).
+
+It is `reports_no_stop`, the smallest of the designs below, with one change: the exception is rescued, not raised again. The process ends with a status of zero and the exception fails the run once (`early_stop_once`), where the design had it a second time as "worker exited unexpectedly" (`stop_reports_no_stop_twice`).
+
+The model checked that change before the merge, since with a status of zero the report is the only thing that says the worker left:
+
+- **The report is recorded** (`EarlyReported`). `report_worker_error` is a DRb call the worker waits for, so the process ends with a status of zero only once the server has written the error, and `record_worker_errors` runs after the blocking `waitpid` of every worker. A report the server runs after `record_worker_errors` is lost, and the model has it: it is one whose worker died after sending it, or one that raised in the worker, and both end the process with a non-zero status, which #60323 keeps.
+- **A report that raises fails the run by the exit status** (`early_stop_report_fails`). `report_cleanup_error` tries twice, the second time with a `RuntimeError`. When both raise, the exception leaves the `ensure` and ends the process with a non-zero status. It leans on #60323 there: without it nothing would fail the run. In the trace of `early_stop_no_exit_status` both workers leave `work_from_queue`, the report of each raises, they exit with that exception, and the shutdown ends with no result and no error.
+- **With work stealing** a worker that stopped early may have recorded no result, and no other worker either. `record_worker_errors` then has no reporter and raises, which the model has as a failed run like any other. A living worker may take the tests of the one that stopped, and the run fails all the same (`EarlyFails`), so no run passes with a test that has no result (`NoSilentSkip`).
+- **An `Interrupt` keeps its own path**: its `rescue` comes first, `stopped_early` stays `nil`, and the worker calls `stop_worker` (`early_stop_interrupt`).
+- **Nothing else changes**: with no early stop the model has the states it had (`main`, `crash`, `interrupt`).
+
+`after_fork_raises_test.rb` and `early_stop_test.rb` replay it: a `LoadError` in a hook without and with work stealing, an `exit` and a `SIGTERM` in a test, a reporter that raises in `record`, every worker leaving with work stealing, and a report that raises. In each the shutdown ends, the exception is reported once as a failed result of that worker, or raised when there is no reporter, and the workers exit with a status of zero, or of one when the report raised. They pass on `e98e4d81f5f6` and fail on `a157e4977455`, its first parent, where the shutdown waits forever.
+
+**What this check leaves out,** beyond the list at the end:
+
+- an exception in the `rescue Interrupt` clause, when `@queue.interrupt` fails, which is not an early stop to #60363 either, so the worker calls `stop_worker` with the queues open;
+- a second exception or a signal while the worker is in its `ensure`, between the teardown and the report or between the report and the end of the process, other than a death of the process;
+- a `report_worker_error` that raises the first time and returns the second, which the model has as one that returns; and one that hangs;
+- the server writing the error and the answer never reaching a worker that then exits with a status of zero, which DRb does not do, since a lost answer raises;
+- `at_exit` handlers of the worker, which run after its `ensure` and may change its exit status;
+- `@worker_errors` as a list, where the model has a set, so a worker that reports two errors is one entry;
+- the reporter, where the model only says that the run fails, be it by a failed result or by the `RuntimeError` of `record_worker_errors` without a reporter.
+
+## The designs #60363 was chosen from
+
+Five designs for the two hangs of `before_60363` were checked before the fix was written. #60363 took `reports_no_stop` and rescues the exception where the design raised it again. The others are not in rails/rails.
+
+Each new Ruby step is its own action: the DRb call a worker sends, each write of the server thread that runs it, and each reap. The report of an early stop is a call of its own after the one for a teardown error, and the server may run it after the worker has died.
+
+What the model says about each:
+
+- **`rescues_setup` fixes the hook and nothing else.** The exception becomes a failure of every result of that worker, as a `StandardError` is today, which is the best report of the three for a hook. The hang of `before_60363_early_stop` stays, and with work stealing the worker may record nothing (`rescues_setup_silent_stealing`). Rescuing `SystemExit` also turns an `exit` in a hook into failed tests.
+- **`stop_inactive` does not fix it** without work stealing: one living worker keeps the loop waiting.
+- **`stop_any` ends the shutdown and loses the report.** It needs no change in the worker: a `stop_worker` the first loop sees is always an early one (`StopsEarlyOrClosed`), and one after the loop sets a flag nobody reads any more. But an early stop with a status of zero then passes the run without its tests.
+- **The three `reports` designs hold in every order of their steps**, so the order of the two writes in `stop_worker` does not matter. What they need is the report *before* the worker is gone from `@worker_pids`, which `record_worker_errors` after the blocking `waitpid` of #59730 gives for free.
+- **`reports_no_stop` is the smallest**, and the one recommended to the rails project, as it was then, with `raise` in the `rescue`. It changes `Worker#start` alone and adds no state to the server. It leans on what #60320, #60323 and #60331 built: a worker registered from its fork that exits without `stop_worker` is reaped as a dead one, in the first loop or the second.
+
+```ruby
+          rescue Interrupt
+            @queue.interrupt
+          rescue Exception => stopped_early
+            raise
+          ensure
+            set_process_title("(stopping)")
+
+            begin
+              run_cleanup
+            rescue => error
+              report_cleanup_error(error)
+            ensure
+              if stopped_early
+                # The server would wait forever for the tests left in the
+                # queue of a worker that stopped. Report why, and let the
+                # server find this worker as one that died.
+                report_cleanup_error(stopped_early)
+              else
+                @queue.stop_worker(@id)
+              end
+            end
+          end
+```
+
+In Ruby, on `922c7b9d65e5` with each design applied:
+
+- `after_fork_raises_test.rb` and the three hangs of `early_stop_test.rb`, as they were then, no longer time out with `stop_any`, `reports` and `reports_no_stop`. With `rescues_setup` the first no longer does and the second still does.
+- The other three Ruby tests here and `parallelization_test.rb`, `server_test.rb`, `test_distributor_test.rb` and `thread_pool_executor_test.rb` of rails/rails pass with all four.
+- With `reports_no_stop` a `LoadError` in a hook is reported twice, as the exception and as the exit status of the worker; an `exit` once, as `SystemExit`.
+
+What the checks of the designs left out, beyond what the check of the fix does: an exception between the `fork` and `start_worker`, or raised by `start_worker` itself, which the model has in one step with the hook; and a `report_worker_error` that fails twice, which the model had as a worker that dies there.
+
+One test of rails/rails fails about once in 60 runs with and without the designs: "shutdown runs the tests of living workers when another worker dies with work stealing" expects worker 0 to die, and worker 1 dies when it steals `test_dies` first. A hook that delays worker 0 makes it fail every time.
+
+## Not modelled
+
+- an `Interrupt` in the parent, in `Parallelization#start` between a fork and its registration or in `Server#shutdown` (its `rescue Interrupt` path); one in a worker's teardown; and one while a worker waits for the answer of a DRb call: a worker takes its next step only once the server has run its `start_worker` or `stop_worker`;
+- a DRb call other than `report_worker_error` that fails (a result that cannot be marshalled, a connection that is lost, a `start_worker` or `stop_worker` that never reaches the server), beyond the exception it raises in the worker, which is an early stop;
+- a `fork` that raises;
+- tests that arrive while workers run: every test is queued before the first step here, and the shutdown starts once `Parallelization#start` has returned;
+- what `record_worker_errors` does in a run in which no result was recorded, where it has no reporter and raises: the model has such a run as one that fails;
+- the parent's own teardown hooks and `DRb.stop_service`;
+- the thread executor, which has no server and no registration;
+- a worker that hangs without dying.
