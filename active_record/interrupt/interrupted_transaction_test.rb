@@ -6,10 +6,11 @@
 #
 #   PGDATABASE=activerecord_unittest bin/test test/cases/interrupted_transaction_test.rb
 #
-# On 640e7706a24 (main) the two of BEGIN and the one of the lost connection
-# fail. On c8d588726c5 (rails/rails#60105) every test fails but the second of
-# BEGIN, with or without a cancel before reset and close. README.md has the
-# four changes they pass with.
+# On 640e7706a24 (main) the two of BEGIN, the one of the lost connection and
+# the last two fail. On c8d588726c5 (rails/rails#60105) every test fails but
+# the second of BEGIN, with or without a cancel before reset and close.
+# README.md has the four changes the first five pass with; the last two fail
+# with them too.
 require_relative "postgresql_helper"
 
 class InterruptedTransactionTest < ActiveRecord::TestCase
@@ -63,6 +64,7 @@ class InterruptedTransactionTest < ActiveRecord::TestCase
   # connection, and the application rescues the error of its next statement
   def test_a_transaction_whose_connection_was_lost_does_not_return_as_if_committed
     pool = new_pool
+    reached_the_end = false
     assert_raises(ActiveRecord::ConnectionNotEstablished, ActiveRecord::ConnectionFailed, "the block returned, and nothing was committed") do
       pool.with_connection do |connection|
         connection.transaction do
@@ -73,9 +75,11 @@ class InterruptedTransactionTest < ActiveRecord::TestCase
             connection.execute("INSERT INTO rf_rows VALUES (2, 'fails')")
           rescue ActiveRecord::ConnectionFailed
           end
+          reached_the_end = true
         end
       end
     end
+    assert reached_the_end, "the error did not come from the COMMIT"
     assert_empty ids
   end
 
@@ -112,6 +116,62 @@ class InterruptedTransactionTest < ActiveRecord::TestCase
 
     pool.with_connection { |connection| connection.execute("INSERT INTO rf_rows VALUES (2, 'the next request')") }
     assert_equal [2], ids, "the next request's row was not committed"
+  end
+
+  # NoAutocommit, on main too: the interrupt arrives while reconnect! runs
+  # configure_connection for the connect of the first BEGIN. Its rescue calls
+  # disconnect!, which replaces the TransactionManager, and the application
+  # rescues the interrupt and goes on inside its block.
+  def test_a_block_that_rescues_an_interrupted_connect_stays_in_its_transaction
+    interrupt = true
+    new_pool.with_connection do |connection|
+      connection.singleton_class.prepend(Module.new do
+        define_method(:configure_connection) do
+          super()
+          (interrupt = false; raise Interrupted) if interrupt
+        end
+      end)
+      connection.transaction do
+        begin
+          connection.execute("INSERT INTO rf_rows VALUES (1, 'interrupted')")
+        rescue Interrupted
+        end
+        connection.execute("INSERT INTO rf_rows VALUES (2, 'after the rescue')")
+        raise ActiveRecord::Rollback
+      end
+    rescue ActiveRecord::ActiveRecordError
+      # raising here would do too
+    end
+
+    assert_empty ids, "a row written inside a block that rolled back was committed"
+  end
+
+  # NoLeakedSocket, on main too: the rollback of the inner block is
+  # interrupted, so throw_away! removes the connection from the pool and
+  # closes it. The rollback of the outer block then connects it again, and
+  # nothing closes that socket.
+  def test_a_connection_thrown_away_by_an_inner_block_is_not_connected_again
+    pool = new_pool
+    connection = nil
+    assert_raises(Interrupted) do
+      pool.with_connection do |conn|
+        connection = conn
+        conn.transaction do
+          conn.execute("INSERT INTO rf_rows VALUES (1, 'outer')")
+          conn.transaction(requires_new: true) do
+            conn.execute("INSERT INTO rf_rows VALUES (2, 'inner')")
+            conn.define_singleton_method(:exec_rollback_to_savepoint) do |*|
+              singleton_class.send(:remove_method, :exec_rollback_to_savepoint)
+              raise Interrupted
+            end
+            raise "the block fails"
+          end
+        end
+      end
+    end
+
+    assert_not_includes pool.connections, connection
+    assert_not_predicate connection, :connected?, "the pool does not have the connection, and it is connected"
   end
 
   private

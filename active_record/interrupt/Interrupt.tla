@@ -43,7 +43,9 @@
    The environment:
    Rescues    the exceptions the application may rescue inside a transaction
               block and carry on from: "int" the interrupt, "err" a
-              StandardError
+              StandardError, and with "lost" also the one of a reconnect
+              that failed and called disconnect!, which replaces the
+              TransactionManager
    Kills      Thread#kill may arrive too: ensure clauses run, rescue
               Exception does not
    MaxInt     how many interrupts and kills, MaxKill how many backends the
@@ -521,18 +523,30 @@ Unwind ==
     /\ th[t].exc # "none" /\ Stk(t) # <<>>
     /\ LET c == C(t)  a == ad[c]  f == Top(t)  e == th[t].exc
        IN CASE f.m = "q" /\ f.pc \in {"send", "wait"} ->
-                 \* rescue Exception, which a kill does not run, and the ensure
+                 \* perform_sync_attempt: rescue Exception clears @verified and
+                 \* dirties, and a kill does not run it. (with_raw_connection
+                 \* dirties in an ensure; the QueryIntent path is modelled.)
                  /\ ad' = [ad EXCEPT ![c] = [a EXCEPT !.verified = IF e = "int" THEN FALSE ELSE @,
                                                       !.recent = IF e = "int" THEN FALSE ELSE @,
-                                                      !.txs = IF f.mt THEN Dirtied(a) ELSE @]]
+                                                      !.txs = IF f.mt /\ e # "kill" THEN Dirtied(a) ELSE @]]
+                 /\ th' = [th EXCEPT ![t].stk = Pop(t)] /\ UNCHANGED be
+            [] f.m = "reconnect" /\ e = "kill" ->
+                 \* attempt_configure_connection: only its ensure runs
+                 /\ ad' = [ad EXCEPT ![c].configuring = f.saved]
                  /\ th' = [th EXCEPT ![t].stk = Pop(t)] /\ UNCHANGED be
             [] f.m = "reconnect" ->
-                 \* attempt_configure_connection: disconnect!, in one step
+                 \* attempt_configure_connection: rescue Exception calls
+                 \* disconnect!, in one step
                  /\ be' = Drop(IF Cancel = "both" /\ a.pend THEN Cancelled(be, a.sock) ELSE be, a.sock)
                  /\ ad' = [ad EXCEPT ![c] = [a EXCEPT !.sock = 0, !.pend = FALSE, !.verified = FALSE, !.recent = FALSE,
                                                       !.needs = FALSE, !.configuring = f.saved,
                                                       !.detached = a.txs # <<>>]]
                  /\ th' = [th EXCEPT ![t].stk = Pop(t)]
+            [] f.m = "mat" /\ f.pc = "set" /\ e = "err" /\ ~a.detached /\ f.i <= Len(a.txs) ->
+                 \* FixC: the server answered the BEGIN with an error, or the
+                 \* connection is lost: there is no transaction to end
+                 /\ ad' = [ad EXCEPT ![c].txs[f.i].begun = FALSE]
+                 /\ th' = [th EXCEPT ![t].stk = Pop(t)] /\ UNCHANGED be
             [] f.m = "rbin" ->
                  /\ ad' = [ad EXCEPT ![c].txs = SubSeq(@, 1, 1)]
                  /\ th' = [th EXCEPT ![t] = [InnerGone(t, @) EXCEPT !.stk = Pop(t)]] /\ UNCHANGED be
@@ -651,7 +665,8 @@ Tx3(t) ==
   /\ UNCHANGED <<poolv, ad, be, committed, env, hist>>
 
 \* commit_transaction: @stack.pop, then COMMIT if materialized?, or with FixC
-\* if its BEGIN was sent
+\* if its BEGIN was sent. It is a method of the TransactionManager the block
+\* began with, also once the adapter has another
 Tx4(t) ==
   /\ App(t, "tx4")
   /\ ad' = [ad EXCEPT ![C(t)].txs[1].on = FALSE]
@@ -686,17 +701,21 @@ Ends(t, e) ==
 \* raises it again, the application may rescue it around a statement or
 \* around the inner block, and a rollback or a COMMIT that raises throws the
 \* connection away. Once a failed reconnect has replaced the
-\* TransactionManager nothing is rescued inside the block.
+\* TransactionManager (detached) the application rescues inside the block
+\* only with "lost" in Rescues.
 AppRaise(t) ==
   /\ Stk(t) = <<>> /\ th[t].exc # "none"
   /\ LET e == th[t].exc  p == th[t].pc
-         rescues == e \in Rescues /\ ~ad[C(t)].detached
+         rescues == e \in Rescues /\ (~ad[C(t)].detached \/ "lost" \in Rescues)
          carryOn == th' = [th EXCEPT ![t].exc = "none", ![t].sawErr = @ \/ e = "err"] /\ UNCHANGED poolv
      IN CASE p \in {"tx2", "tx4"} -> (rescues /\ carryOn) \/ RollBack(t, "rbout", "rbo", e)
           [] p = "in2" -> (rescues /\ carryOn) \/ RollBack(t, "rbin", "rbi", e)
           [] p = "in1" -> RollBack(t, "rbin", "rbi", e)
           [] p \in {"tx1", "tx3", "in3"} -> RollBack(t, "rbout", "rbo", e)
-          [] p = "tx5" -> IF e = "err" THEN ThrowAway(t, "tao") ELSE RollBack(t, "rbout", "rbo", e)
+          \* in commit_transaction: a StandardError invalidates, an interrupt
+          \* rolls back (rescue Exception), a kill runs neither; the outer
+          \* ensure throws away a connection whose transaction is not completed
+          [] p = "tx5" -> IF e = "int" THEN RollBack(t, "rbout", "rbo", e) ELSE ThrowAway(t, "tao")
           [] p = "rbi" -> ThrowAway(t, "tai")
           [] p = "rbo" -> ThrowAway(t, "tao")
           [] p \in {"tai", "tao"} -> carryOn
@@ -708,7 +727,7 @@ AfterRollback(t) ==
   /\ Stk(t) = <<>> /\ th[t].exc = "none" /\ th[t].pc \in {"rbi", "tai", "rbo", "tao"}
   /\ LET e == th[t].pexc
      IN CASE th[t].pc = "rbi" ->
-               \/ /\ e \in Rescues /\ ~ad[C(t)].detached
+               \/ /\ e \in Rescues /\ (~ad[C(t)].detached \/ "lost" \in Rescues)
                   /\ th' = [th EXCEPT ![t].pc = "tx3", ![t].pexc = "none", ![t].sawErr = @ \/ e = "err"]
                \/ th' = [th EXCEPT ![t].pc = "rbo", ![t].stk = <<F("rbout")>>]
           [] th[t].pc = "tai" -> th' = [th EXCEPT ![t].pc = "rbo", ![t].stk = <<F("rbout")>>]

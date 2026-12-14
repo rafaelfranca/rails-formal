@@ -30,8 +30,10 @@ class AbandonedQueryTest < ActiveRecord::TestCase
     pool = new_pool(max_connections: 2, checkout_timeout: 1)
     abandon_query(pool)
 
+    abandoned = pool.connections.first
     maintenance = Thread.new { pool.preconnect }
-    wait_until("preconnect never started") { pool.stat[:busy] == 1 || !maintenance.alive? }
+    # it holds the connection, or is done with it already
+    wait_until("preconnect never started") { pool.stat[:busy] == 1 || abandoned.verified? }
 
     connection = nil
     waited = elapsed do
@@ -53,7 +55,7 @@ class AbandonedQueryTest < ActiveRecord::TestCase
     interrupt_when_running("pg_sleep(3)") { pool.with_connection { |connection| connection.execute("SELECT pg_sleep(3)") } }
 
     checkout = Thread.new { pool.checkout }
-    sleep 0.2
+    wait_until("the checkout never ran") { !checkout.alive? || checkout.status == "sleep" }
     waited = elapsed { pool.stat }
 
     assert_operator waited, :<, 1, "pool.stat waited for the pool's monitor, held by a checkout that waits for the abandoned query"

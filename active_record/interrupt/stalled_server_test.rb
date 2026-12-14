@@ -4,7 +4,8 @@
 # route (rails/rails#58990): the postmaster of a PostgreSQL server of its own
 # is stopped with SIGSTOP, so its backends go on and nothing accepts a
 # connection or a cancel request. Needs libpq's environment (PGDATABASE,
-# PGHOST, PGUSER) to name a server this process may signal. Copy with
+# PGHOST, PGUSER) to name a server this process may signal, and that nothing
+# else uses: every client of it waits meanwhile. Copy with
 # postgresql_helper.rb into activerecord/test/cases/ and run there:
 #
 #   PGDATABASE=activerecord_unittest bin/test test/cases/stalled_server_test.rb
@@ -39,12 +40,16 @@ class StalledServerTest < ActiveRecord::TestCase
     @stuck = [Thread.new { pool.preconnect }]
     wait_until("preconnect never started") { pool.stat[:busy] == 1 }
 
-    # the pool has one connection and room for another; a connect of its own
-    # would not be answered either, and would say so
-    error = assert_raises(ActiveRecord::ActiveRecordError) { Timeout.timeout(3) { pool.checkout } }
-    assert_not_kind_of ActiveRecord::ConnectionTimeoutError, error, "the checkout waited for the connection under maintenance"
-  rescue Timeout::Error
-    pass # the checkout was establishing its own connection
+    # the pool has one connection and room for another, which a checkout
+    # gets without a round trip: it connects at its first query
+    connection = nil
+    begin
+      connection = pool.checkout
+    rescue ActiveRecord::ConnectionTimeoutError
+    end
+    assert connection, "the checkout waited for the connection under maintenance, and timed out"
+  ensure
+    pool.checkin(connection) if connection
   end
 
   # DisconnectNeverWaits: ConnectionPool#disconnect calls disconnect! on

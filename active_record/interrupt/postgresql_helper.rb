@@ -4,6 +4,10 @@
 # server, named by libpq's environment (PGDATABASE, and PGHOST, PGUSER), a
 # query abandoned by an exception that is not a StandardError, and what the
 # server says about its backends in pg_stat_activity.
+#
+# Give them a server of their own, one nothing else uses: they drop and
+# create the table rf_rows, terminate the backends of their own connections,
+# and stalled_server_test.rb stops the whole server with SIGSTOP for a moment.
 require "cases/helper"
 require "timeout"
 require "pg"
@@ -12,7 +16,7 @@ module InterruptedQueryHelper
   # Stands in for Timeout::ExitException, or a fiber scheduler's cancel
   class Interrupted < Exception; end
 
-  APP = "rails-formal-interrupt"
+  APP = "rails-formal-interrupt-#{Process.pid}"
 
   def setup
     super
@@ -77,14 +81,20 @@ module InterruptedQueryHelper
   # A connection of +pool+ goes back to it while the server still runs its
   # query, as rails/rails#60066 has it. Returns the pid of that backend.
   def abandon_query(pool, seconds: 3)
-    pid = nil
-    result = interrupt_when_running("pg_sleep(#{seconds})") do
+    pid = Queue.new
+    thread = Thread.new do
+      Thread.current.report_on_exception = false
       pool.with_connection do |connection|
-        pid = connection.select_value("SELECT pg_backend_pid()")
+        pid << connection.select_value("SELECT pg_backend_pid()")
         connection.execute("SELECT pg_sleep(#{seconds})")
       end
+    rescue Interrupted
+      :interrupted
     end
-    assert_equal :interrupted, result
+    pid = pid.pop
+    wait_until("the query never started") { backends("pid = #{pid} AND state = 'active' AND query LIKE '%pg_sleep%'").any? }
+    thread.raise(Interrupted)
+    assert_equal :interrupted, thread.value
     pid
   end
 end

@@ -124,6 +124,7 @@ check active_record/interrupt Interrupt main_backends                   violatio
 check active_record/interrupt Interrupt main_orphan_lock                violation OrphanNeverBlocks
 check active_record/interrupt Interrupt main_begin                      violation NoStrayTransaction
 check active_record/interrupt Interrupt main_lost_connection            violation CommitReachesTransaction
+check active_record/interrupt Interrupt main_lost_transactions          violation NoAutocommit
 check active_record/interrupt Interrupt pool_main_starved               violation NoCheckoutBehindAbandoned
 check active_record/interrupt Interrupt stalled_main                    violation NoCheckoutBehindStall
 # rails/rails#60105 (open), without and with the cancel before reset and close its review plans
@@ -155,6 +156,7 @@ check active_record/interrupt Interrupt fixed                           pass
 check active_record/interrupt Interrupt fixed_waits_in_tx               violation NoWaitInTx
 check active_record/interrupt Interrupt fixed_lost_connection_leak      violation NoLeakedSocket
 check active_record/interrupt Interrupt fixed_two_interrupts_leak       violation NoLeakedSocket
+check active_record/interrupt Interrupt fixed_lost_transactions         violation NoAutocommit
 check active_record/interrupt Interrupt fixed_lost_connection           pass
 check active_record/interrupt Interrupt fixed_two_interrupts            pass
 # each of the four is needed, and a cancel in reconnect only never waits in disconnect!
