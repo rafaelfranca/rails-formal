@@ -151,7 +151,7 @@ check active_record/interrupt Interrupt pool_with_60105_backends        violatio
 check active_record/interrupt Interrupt pool_with_cancel                pass
 check active_record/interrupt Interrupt stalled_with_cancel             violation NoCheckoutBehindStall
 check active_record/interrupt Interrupt stalled_with_cancel_disconnect  violation DisconnectNeverWaits
-# with four more changes, none in rails/rails, and what they leave
+# with the cancel, bounded (a7181fafe072), and the changes A to D (6ad658931228), and what they leave
 check active_record/interrupt Interrupt fixed                           pass
 check active_record/interrupt Interrupt fixed_waits_in_tx               violation NoWaitInTx
 check active_record/interrupt Interrupt fixed_lost_connection_leak      violation NoLeakedSocket
@@ -166,6 +166,69 @@ check active_record/interrupt Interrupt without_b                       violatio
 check active_record/interrupt Interrupt without_c                       violation NoStrayTransaction
 check active_record/interrupt Interrupt without_d                       violation NoLeakedSocket
 check active_record/interrupt Interrupt stalled_cancel_on_reconnect     pass
+# rails/rails#60105 as trimmed (873ed8c533f6: its fix, A, B and D, no cancel), and with rails/rails#60545 (C)
+check active_record/interrupt Interrupt trimmed                                 pass
+check active_record/interrupt Interrupt trimmed_two_interrupts                  pass
+# a second interrupt, inside the rescue that dirties the transaction, and the COMMIT reconnects: with #60105 only
+check active_record/interrupt Interrupt trimmed_two_interrupts_commit           violation CommitReachesTransaction
+check active_record/interrupt Interrupt main_two_interrupts_commit              pass
+check active_record/interrupt Interrupt trimmed_lost_connection                 pass
+check active_record/interrupt Interrupt pool_trimmed                            pass
+check active_record/interrupt Interrupt trimmed_waits_in_tx                     violation NoWaitInTx
+check active_record/interrupt Interrupt trimmed_begin                           violation NoStrayTransaction
+check active_record/interrupt Interrupt trimmed_orphan                          violation NoOrphan
+check active_record/interrupt Interrupt trimmed_backends                        violation BackendsBounded
+check active_record/interrupt Interrupt trimmed_orphan_lock                     violation OrphanNeverBlocks
+check active_record/interrupt Interrupt pool_trimmed_backends                   violation BackendsBounded
+# without flush main has no orphan, and the trimmed #60105 has: each reconnect leaves one
+check active_record/interrupt Interrupt main_no_flush                           pass
+check active_record/interrupt Interrupt trimmed_no_flush_orphan                 violation NoOrphan
+check active_record/interrupt Interrupt trimmed_no_flush_backends               violation BackendsBounded
+check active_record/interrupt Interrupt trimmed_no_flush_orphan_lock            violation OrphanNeverBlocks
+check active_record/interrupt Interrupt trimmed_without_d_leak                  violation NoLeakedSocket
+check active_record/interrupt Interrupt with_60545                              pass
+check active_record/interrupt Interrupt with_60545_two_interrupts               pass
+check active_record/interrupt Interrupt trimmed_with_60545                      pass
+check active_record/interrupt Interrupt trimmed_with_60545_two_interrupts       pass
+check active_record/interrupt Interrupt trimmed_with_60545_lost_connection      pass
+check active_record/interrupt Interrupt fixed_three_interrupts_begin            violation NoStrayTransaction
+# the cancel that is held back (a7181fafe072): bounded, blocking, late or skipped
+check active_record/interrupt Interrupt fixed_blocking_cancel                   pass
+check active_record/interrupt Interrupt pool_fixed                              pass
+check active_record/interrupt Interrupt stalled_fixed                           pass
+check active_record/interrupt Interrupt pool_stalled_fixed                      pass
+check active_record/interrupt Interrupt stalled_fixed_orphan                    violation NoOrphan
+check active_record/interrupt Interrupt pool_stalled_fixed_checkout             violation NoCheckoutBehindStall
+check active_record/interrupt Interrupt stalled_fixed_blocking_cancel           violation DisconnectNeverWaits
+check active_record/interrupt Interrupt fixed_late_cancel                       pass
+check active_record/interrupt Interrupt fixed_late_cancel_orphan                violation NoOrphan
+check active_record/interrupt Interrupt fixed_late_cancel_backends              violation BackendsBounded
+check active_record/interrupt Interrupt fixed_late_cancel_orphan_lock           violation OrphanNeverBlocks
+check active_record/interrupt Interrupt fixed_skipped_cancel                    pass
+check active_record/interrupt Interrupt fixed_skipped_cancel_orphan             violation NoOrphan
+check active_record/interrupt Interrupt fixed_skipped_cancel_backends           violation BackendsBounded
+check active_record/interrupt Interrupt fixed_skipped_cancel_orphan_lock        violation OrphanNeverBlocks
+# two designs, in no pull request: a failed reconnect keeps the transactions, a connection thrown away stays closed
+check active_record/interrupt Interrupt main_failed_connect                     violation NoAutocommit
+check active_record/interrupt Interrupt fixed_thrown                            violation NoAutocommit
+check active_record/interrupt Interrupt keep_transactions                       pass
+check active_record/interrupt Interrupt keep_transactions_two_interrupts        pass
+check active_record/interrupt Interrupt keep_transactions_lost_connection       pass
+check active_record/interrupt Interrupt keep_transactions_failed_connect        pass
+check active_record/interrupt Interrupt keep_transactions_four_interrupts       pass
+check active_record/interrupt Interrupt keep_transactions_unmasked              violation NoAutocommit
+check active_record/interrupt Interrupt keep_transactions_thrown                violation NoAutocommit
+check active_record/interrupt Interrupt thrown_away                             pass
+check active_record/interrupt Interrupt thrown_away_two_interrupts              pass
+check active_record/interrupt Interrupt thrown_away_lost_connection             pass
+check active_record/interrupt Interrupt thrown_away_three_faults                pass
+check active_record/interrupt Interrupt thrown_away_three_interrupts            pass
+check active_record/interrupt Interrupt thrown_away_remove_first                violation NoLeakedSocket
+check active_record/interrupt Interrupt thrown_away_mark_last                   violation NoLeakedSocket
+check active_record/interrupt Interrupt thrown_away_invalidate_only             violation NoLeakedSocket
+check active_record/interrupt Interrupt fixed_all                               pass
+check active_record/interrupt Interrupt fixed_all_two_interrupts                pass
+check active_record/interrupt Interrupt trimmed_all                             pass
 # Mysql2Adapter and TrilogyAdapter, which do not wait
 check active_record/interrupt Interrupt mysql                           pass
 check active_record/interrupt Interrupt mysql_orphan                    violation NoOrphan

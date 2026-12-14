@@ -1,0 +1,114 @@
+diff --git a/activerecord/lib/active_record/connection_adapters/abstract_adapter.rb b/activerecord/lib/active_record/connection_adapters/abstract_adapter.rb
+index c66a3ab6bf3a..08e887259cce 100644
+--- a/activerecord/lib/active_record/connection_adapters/abstract_adapter.rb
++++ b/activerecord/lib/active_record/connection_adapters/abstract_adapter.rb
+@@ -220,6 +220,7 @@ def initialize(config_or_deprecated_connection, deprecated_logger = nil, depreca
+         @raw_connection = nil
+         @unconfigured_connection = nil
+         @connected_since = nil
++        @thrown_away = false
+ 
+         if config_or_deprecated_connection.is_a?(Hash)
+           @config = config_or_deprecated_connection.symbolize_keys
+@@ -858,6 +859,12 @@ def reconnect!(restore_transactions: false)
+         budget = build_retry_budget(allow_retry: true, reconnectable: false)
+ 
+         @lock.synchronize do
++          if @thrown_away
++            # A transaction block gave this connection up and its pool no
++            # longer has it: nothing would ever close a new socket.
++            raise ConnectionNotEstablished.new("The connection was thrown away", connection_pool: @pool)
++          end
++
+           if restore_transactions && !transaction_manager.restorable?
+             # The open transaction already sent queries, so a new connection
+             # cannot bring it back, and returning without it would let the
+@@ -872,31 +879,50 @@ def reconnect!(restore_transactions: false)
+             )
+           end
+ 
+-          attempt_configure_connection do
+-            @allow_preconnect = false
++          transactions = @transaction_manager if restore_transactions
+ 
+-            reconnect
+-            @needs_reconnect = false
++          # As ThreadMonitor#synchronize does: an interrupt cannot arrive
++          # between the failure and the rescue that deals with it.
++          Thread.handle_interrupt(Object => :never) do
++            Thread.handle_interrupt(Object => :immediate) do
++              attempt_configure_connection do
++                @allow_preconnect = false
+ 
+-            enable_lazy_transactions!
+-            @raw_connection_dirty = false
+-            @last_activity = @connected_since = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+-            @verified = true
+-            @allow_preconnect = true
++                reconnect
++                @needs_reconnect = false
+ 
+-            reset_transaction(restore: restore_transactions) do
+-              clear_cache!(new_connection: true)
+-              configure_connection
+-            end
+-          rescue => original_exception
+-            translated_exception = translate_exception_class(original_exception, nil, nil)
++                enable_lazy_transactions!
++                @raw_connection_dirty = false
++                @last_activity = @connected_since = Process.clock_gettime(Process::CLOCK_MONOTONIC)
++                @verified = true
++                @allow_preconnect = true
+ 
+-            if retryable_connection_error?(translated_exception) && budget.consume
+-              backoff(budget.attempts_used)
+-              retry
+-            end
++                reset_transaction(restore: restore_transactions) do
++                  clear_cache!(new_connection: true)
++                  configure_connection
++                end
++              rescue => original_exception
++                translated_exception = translate_exception_class(original_exception, nil, nil)
++
++                if retryable_connection_error?(translated_exception) && budget.consume
++                  backoff(budget.attempts_used)
++                  retry
++                end
+ 
+-            raise translated_exception
++                raise translated_exception
++              end
++            end
++          rescue Exception
++            if transactions
++              # The failed reconnect disconnected, which dropped the
++              # transactions. The block they belong to is still running: it
++              # keeps them, or what it does next would run outside any
++              # transaction. They may say materialized of a connection that
++              # got no BEGIN, so the next query reconnects and restores them.
++              @transaction_manager = transactions
++              @needs_reconnect = true
++            end
++            raise
+           end
+         end
+       end
+@@ -943,8 +969,15 @@ def reset!
+ 
+       # Removes the connection from the pool and disconnect it.
+       def throw_away!
+-        pool.remove self
+-        disconnect!
++        # All of it or none: an interrupt in between would leave a connected
++        # connection that no pool has, or a pool with a connection that
++        # refuses to connect.
++        Thread.handle_interrupt(Object => :never) do
++          pool.remove self
++          # The pinned connection stays the pool's, and connects again.
++          @thrown_away = true unless pinned
++          disconnect!
++        end
+       end
+ 
+       # Clear any caching the database adapter may be doing.

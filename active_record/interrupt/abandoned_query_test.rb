@@ -6,9 +6,10 @@
 #
 #   PGDATABASE=activerecord_unittest bin/test test/cases/abandoned_query_test.rb
 #
-# On 640e7706a24 (main) the first three, the one of flush and the last fail,
-# on c8d588726c5 (#60105) the last four, and with a cancel before reset and
-# close only the last. README.md has the change that one passes with.
+# On 640e7706a24 (main) the first three, the one of flush and the last fail.
+# On 873ed8c533f6 (#60105) the one of flush, the one of the backends and the
+# one of the abandoned UPDATE fail: they pass with a cancel before reset and
+# close, as #60105 had it at 6ad658931228.
 require_relative "postgresql_helper"
 
 class AbandonedQueryTest < ActiveRecord::TestCase
