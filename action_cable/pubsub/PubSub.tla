@@ -1,6 +1,6 @@
 ------------------------------- MODULE PubSub -------------------------------
 (* The pub/sub of Action Cable with the Redis, the PostgreSQL and the async
-   subscription adapters, as of rails/rails c7c03a3c608: SubscriberMap::Async,
+   subscription adapters, as of rails/rails 6b44454ea38: SubscriberMap::Async,
    the Listener of the Redis adapter and of the PostgreSQL one, and the
    confirmation of a channel that streams.
    README.md maps actions to methods.
@@ -128,9 +128,10 @@
                PostgreSQL#subscribe with "adapter", and by
                Listener#add_subscriber with "listener", as #60450
 
-   OnRaise is the designs of #60480, which is open, for an add_channel
-   that raises, and {} is the code as it is, where the subscriber stays in
-   @subscribers. The pull request is {"forget", "rescue"}:
+   #60480 is OnRaise = {"forget", "rescue", "reraise", "pop"}, for an
+   add_channel that raises, and {} is the code before it, where the
+   subscriber stays in @subscribers. {"forget", "rescue"} is its first
+   commit, and "close" with "reads_once" the design it was not:
    "forget"  SubscriberMap#add_subscriber rescues what add_channel raises,
              deletes the channel from @subscribers, still under @sync, and
              raises it again
@@ -139,17 +140,16 @@
              writes when there is a client, and returns: the callback
              stays in @subscribe_callbacks and the subscriber in
              @subscribers
-   "close"   not in the pull request: that rescue also closes the client
-             and forgets it, so that the listener's read raises and it
-             connects and subscribes again
+   "reraise" that rescue lets a TimeoutError out, as a connection whose
+             write timed out stays open
+   "pop"     and it first takes its callback back out of
+             @subscribe_callbacks. Any other exception leaves the callback
+   "close"   that rescue also closes the client and forgets it, so that
+             the listener's read raises and it connects and subscribes
+             again
    "reads_once"  not in redis-client: RedisClient::PubSub#next_event reads
              its connection once. As it is, it tests it and then calls
              read on it, and close writes nil to it in between
-   "reraise" not in the pull request: that rescue lets a TimeoutError out,
-             as a connection whose write timed out stays open
-   "pop"     not in the pull request: Listener#add_channel takes its
-             callback back out of @subscribe_callbacks before it lets an
-             exception out
 
    AddFails is how add_channel may raise, besides the ConnectionError of a
    write to a connection that dropped:
@@ -202,6 +202,7 @@ ASSUME ~({"adapter", "listener"} \subseteq PgStops)
 ASSUME PgStops # {} => Adapter = "postgresql"
 ASSUME OnRaise \subseteq {"forget", "rescue", "close", "reads_once", "reraise", "pop"}
 ASSUME "close" \in OnRaise => "rescue" \in OnRaise
+ASSUME "pop" \in OnRaise => "reraise" \in OnRaise
 ASSUME AddFails \subseteq {"thread", "timeout", "after"}
 
 Redis == Adapter = "redis"
@@ -445,12 +446,12 @@ Fin(T) ==
   /\ slock' = Released(slock, T)
 
 \* add_channel raises: the task leaves @subscription_lock, and still has
-\* @sync. With "pop" in OnRaise it first takes back the callback it added
-\* last, under that lock
-Raises(T) ==
+\* @sync. With pop it first takes back the callback it added last, under
+\* that lock
+Raises(T, pop) ==
   /\ task' = [task EXCEPT ![T] = "unwind"]
   /\ slock' = Released(slock, T)
-  /\ cbs' = IF "pop" \in OnRaise THEN [cbs EXCEPT ![Stream(T[2])] = SubSeq(@, 1, Len(@) - 1)] ELSE cbs
+  /\ cbs' = IF pop THEN [cbs EXCEPT ![Stream(T[2])] = SubSeq(@, 1, Len(@) - 1)] ELSE cbs
   /\ UNCHANGED <<serq, sync>>
 
 \* and the exception leaves add_subscriber, and the task with it, which the
@@ -607,7 +608,9 @@ Send(T) ==
         /\ Fin(T)
         /\ UNCHANGED <<cbs, client, connok, lpc>>
      \* ConnectionError: "rescue" has add_channel return, and "close"
-     \* close the client and forget it
+     \* close the client and forget it. A write that timed out, on a
+     \* connection that is still open, raises with "reraise", and "pop"
+     \* takes the callback back first
      \/ /\ add
         /\ IF connok
              THEN "timeout" \in AddFails
@@ -622,10 +625,10 @@ Send(T) ==
                             /\ \/ UNCHANGED lpc
                                \/ lpc = "next" /\ "reads_once" \notin OnRaise /\ lpc' = "nextnil"
                        ELSE UNCHANGED <<client, connok, rsub, acks, lpc>>
-             ELSE Raises(T) /\ UNCHANGED <<client, connok, rsub, acks, lpc>>
+             ELSE Raises(T, connok /\ "pop" \in OnRaise) /\ UNCHANGED <<client, connok, rsub, acks, lpc>>
      \/ /\ add /\ connok /\ "after" \in AddFails
         /\ written
-        /\ Raises(T)
+        /\ Raises(T, FALSE)
         /\ UNCHANGED <<client, connok, lpc>>
   /\ UNCHANGED <<wpc, chan, map, wc, lcur, lsnap, lpost, attempt, up, drops, sd, pubv, pg>>
 

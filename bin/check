@@ -234,11 +234,26 @@ check action_cable/pubsub PubSub pg_shutdown_then_subscribe      pass
 check action_cable/pubsub PubSub pg_no_confirmation_after_shutdown pass
 check action_cable/pubsub PubSub pg_leaves_shutdown              pass
 check action_cable/pubsub PubSub pg_quiet_shutdown               pass
-# what is still open in it: an add_channel that raises, which rails/rails#60480 is open for
-check action_cable/pubsub PubSub add_channel_raises             violation ConfirmedListens
-check action_cable/pubsub PubSub add_channel_raises_timeout     violation ConfirmedListens
-check action_cable/pubsub PubSub pg_add_channel_raises          violation ConfirmedListens
-check action_cable/pubsub PubSub add_channel_raises_after       pass
+# an add_channel that raises, as rails/rails#60480 has it: Thread.new, a SUBSCRIBE
+# to a dropped connection, and one whose write times out
+check action_cable/pubsub PubSub thread_raises                   pass
+check action_cable/pubsub PubSub thread_raises_two_streams       pass
+check action_cable/pubsub PubSub thread_raises_drops             pass
+check action_cable/pubsub PubSub thread_raises_shutdown          pass
+check action_cable/pubsub PubSub subscribe_drop_rescued          pass
+check action_cable/pubsub PubSub subscribe_timeout               pass
+check action_cable/pubsub PubSub subscribe_timeout_drop          pass
+check action_cable/pubsub PubSub raises_leaves                   pass
+check action_cable/pubsub PubSub raises_shutdown                 pass
+check action_cable/pubsub PubSub raises_settles                  pass
+check action_cable/pubsub PubSub pg_thread_raises                pass
+check action_cable/pubsub PubSub pg_thread_raises_leaves         pass
+check action_cable/pubsub PubSub pg_thread_raises_shutdown       pass
+# what the code does with an add_channel that raises once the backend has the
+# channel, which no code path does
+check action_cable/pubsub PubSub raises_after                    violation ConfirmedListens
+check action_cable/pubsub PubSub pg_raises_after                 violation ConfirmedListens
+check action_cable/pubsub PubSub raises_after_idle               violation NoIdleChannel
 # what the code does: the PostgreSQL listener does not reconnect
 check action_cable/pubsub PubSub pg_drop                         violation NoCrash
 # fixed bugs, replayed
@@ -269,6 +284,9 @@ check action_cable/pubsub PubSub before_60472                    violation Stays
 check action_cable/pubsub PubSub before_60472_subscribe          violation NoSubscribeAfterShutdown
 check action_cable/pubsub PubSub before_60472_confirmation       violation NoConfirmationAfterShutdown
 check action_cable/pubsub PubSub before_60472_restart            violation NoCrash
+check action_cable/pubsub PubSub before_60480                    violation ConfirmedListens
+check action_cable/pubsub PubSub before_60480_timeout            violation ConfirmedListens
+check action_cable/pubsub PubSub before_60480_pg                 violation ConfirmedListens
 # what the code allows: a subscription added before a shutdown returned is
 # confirmed after it, with the designs below too
 check action_cable/pubsub PubSub sent_after_shutdown             violation NothingSentAfterShutdown
@@ -313,44 +331,23 @@ check action_cable/pubsub PubSub fix_pg_stopped_settles          pass
 check action_cable/pubsub PubSub fix_pg_stopped_alone            violation NoConfirmationAfterShutdown
 check action_cable/pubsub PubSub pg_listener_alone               violation NoConfirmationAfterShutdown
 check action_cable/pubsub PubSub pg_guard_alone                  violation StaysShutDown
-# rails/rails#60480 as it is open, which is not in rails/rails, with its halves alone
-check action_cable/pubsub PubSub fix_60480                      pass
-check action_cable/pubsub PubSub fix_60480_two_streams          pass
-check action_cable/pubsub PubSub fix_60480_rescue               pass
-check action_cable/pubsub PubSub fix_60480_drops                pass
-check action_cable/pubsub PubSub fix_60480_leaves               pass
-check action_cable/pubsub PubSub fix_60480_shutdown             pass
-check action_cable/pubsub PubSub fix_60480_shutdown_two_streams pass
-check action_cable/pubsub PubSub fix_60480_settles              pass
-check action_cable/pubsub PubSub pg_fix_60480                   pass
-check action_cable/pubsub PubSub pg_fix_60480_shutdown          pass
-check action_cable/pubsub PubSub pg_fix_60480_leaves            pass
-check action_cable/pubsub PubSub fix_60480_forget_alone         violation AllConfirmed
-check action_cable/pubsub PubSub fix_60480_forget_alone_stale   violation ConfirmedListens
-check action_cable/pubsub PubSub fix_60480_rescue_alone         violation ConfirmedListens
-# what it leaves: a SUBSCRIBE whose write times out on a connection that stays open
-check action_cable/pubsub PubSub fix_60480_timeout              violation ConfirmedListens
-check action_cable/pubsub PubSub fix_60480_timeout_unconfirmed  violation AllConfirmed
-check action_cable/pubsub PubSub fix_60480_timeout_shutdown     pass
-# two designs for it: the rescue lets the timeout out and takes the callback back, or closes the
+# each half of rails/rails#60480 alone: the map forgets, Listener#add_channel rescues
+# ConnectionError, which is also its first commit, and lets a timeout out without
+# taking its callback back
+check action_cable/pubsub PubSub forget_alone                    violation AllConfirmed
+check action_cable/pubsub PubSub forget_alone_stale              violation ConfirmedListens
+check action_cable/pubsub PubSub rescue_alone                    violation ConfirmedListens
+check action_cable/pubsub PubSub timeout_rescued                 violation ConfirmedListens
+check action_cable/pubsub PubSub timeout_rescued_unconfirmed     violation AllConfirmed
+check action_cable/pubsub PubSub reraise_no_pop                  violation ConfirmedListens
+# the design rails/rails#60480 was not, which is not in rails/rails: the rescue closes the
 # client, which needs a next_event of redis-client that reads its connection once
-check action_cable/pubsub PubSub fix_60480_close                pass
-check action_cable/pubsub PubSub fix_60480_close_drop           pass
-check action_cable/pubsub PubSub fix_60480_close_leaves         pass
-check action_cable/pubsub PubSub fix_60480_close_shutdown       pass
-check action_cable/pubsub PubSub fix_60480_close_settles        pass
-check action_cable/pubsub PubSub fix_60480_close_crash          violation NoCrash
-check action_cable/pubsub PubSub fix_60480_reraise              pass
-check action_cable/pubsub PubSub fix_60480_reraise_drop         pass
-check action_cable/pubsub PubSub fix_60480_reraise_leaves       pass
-check action_cable/pubsub PubSub fix_60480_reraise_shutdown     pass
-check action_cable/pubsub PubSub fix_60480_reraise_settles      pass
-check action_cable/pubsub PubSub fix_60480_reraise_no_pop       violation ConfirmedListens
-# an add_channel that raises once the backend has the channel, which no code path does
-check action_cable/pubsub PubSub fix_60480_after                violation ConfirmedListens
-check action_cable/pubsub PubSub pg_fix_60480_after             violation ConfirmedListens
-check action_cable/pubsub PubSub fix_60480_after_pop            pass
-check action_cable/pubsub PubSub fix_60480_after_pop_idle       violation NoIdleChannel
+check action_cable/pubsub PubSub fix_close                       pass
+check action_cable/pubsub PubSub fix_close_drop                  pass
+check action_cable/pubsub PubSub fix_close_leaves                pass
+check action_cable/pubsub PubSub fix_close_shutdown              pass
+check action_cable/pubsub PubSub fix_close_settles               pass
+check action_cable/pubsub PubSub fix_close_crash                 violation NoCrash
 
 if [ ${#failed[@]} -eq 0 ]; then
   echo "$total of $total configurations as expected"

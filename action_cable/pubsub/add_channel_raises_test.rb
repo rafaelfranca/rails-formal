@@ -1,16 +1,16 @@
 # frozen_string_literal: true
 
-# What an add_channel that raises leaves behind, which rails/rails#60480 is
-# open for: the configurations add_channel_raises, fix_60480_timeout and
-# fix_60480_after. Stand-ins for Redis. Copy this file and listener_fakes.rb
-# into actioncable/test/subscription_adapter/ and run:
+# An add_channel that raises, which rails/rails#60480 fixed (6b44454ea38): the
+# configurations before_60480, before_60480_timeout and raises_after. Stand-ins
+# for Redis. Copy this file and listener_fakes.rb into
+# actioncable/test/subscription_adapter/ and run:
 #
 #   cd actioncable && bin/test test/subscription_adapter/add_channel_raises_test.rb
 #
-# On c7c03a3c608 the first two fail and the third passes. With #60480 applied
-# (916be9b77f5) the first passes and the other two fail. With the rescue of
-# #60480 closing the client too, or letting a TimeoutError out once it has
-# taken the callback back, the first two pass.
+# The first two replay the fix: they pass on 6b44454ea38 and fail on its first
+# parent, b4eacc76e43. The third states what the code does with an add_channel
+# that raises once Redis was sent the SUBSCRIBE, which #60480 leaves: it passes
+# on 6b44454ea38 and fails on b4eacc76e43, where that subscriber stayed.
 require_relative "listener_fakes"
 
 class AddChannelRaisesTest < ActionCable::TestCase
@@ -41,8 +41,8 @@ class AddChannelRaisesTest < ActionCable::TestCase
 
   teardown { listener_thread&.kill }
 
-  # add_channel_raises: the first subscriber stays in @subscribers, so the
-  # second one is confirmed without the channel ever being added
+  # before_60480: the first subscriber stayed in @subscribers, so the second
+  # one was confirmed without the channel ever being added
   test "the next subscriber adds a channel whose add_channel raised" do
     map = FailingMap.new
     assert_raises(RuntimeError) { map.add_subscriber("a", ->(_message) { }, nil) }
@@ -54,11 +54,14 @@ class AddChannelRaisesTest < ActionCable::TestCase
     assert confirmed
   end
 
-  # fix_60480_timeout: a SUBSCRIBE whose write times out leaves the connection
-  # open, so the listener's read does not raise and it never subscribes again.
-  # Redis is never sent the channel: its first subscriber is never confirmed,
-  # and the next one is, at once. Whether the first is confirmed in the end
-  # is the choice of a design: the one that closes the client has it
+  # before_60480_timeout: a SUBSCRIBE whose write times out leaves the
+  # connection open, so the listener's read does not raise and it never
+  # subscribes again. Redis was never sent the channel: its first subscriber
+  # was never confirmed, and the next one was, at once. Since #60480 the
+  # rescue takes the first one's callback back and lets the timeout out, so
+  # the map forgets it and the next one adds the channel. Whether the first
+  # is confirmed in the end is the choice of a design: the one that closes
+  # the client has it
   test "a subscriber of a channel whose SUBSCRIBE timed out is confirmed once Redis has the channel" do
     build_listener
     @listener.instance_variable_set(:@executor, DroppingExecutor.new)
@@ -93,10 +96,12 @@ class AddChannelRaisesTest < ActionCable::TestCase
     assert_equal confirmed.sort, received.map(&:first).sort, "the confirmed subscribers are the ones sent the broadcast"
   end
 
-  # fix_60480_after: add_channel raises once Redis was sent the SUBSCRIBE. The
-  # callback stays in @subscribe_callbacks, and the acknowledgement confirms a
-  # subscriber that #60480 has taken out of @subscribers
-  test "a subscriber that is confirmed is sent the broadcasts of its channel" do
+  # raises_after: add_channel raises once Redis was sent the SUBSCRIBE, which
+  # no code path does. The map forgets the subscriber and the callback stays
+  # in @subscribe_callbacks, so the acknowledgement confirms a subscriber that
+  # is sent no broadcast. Before #60480 the subscriber stayed in @subscribers
+  # and was sent them
+  test "a subscriber whose add_channel raised once Redis had the channel is confirmed and sent no broadcast" do
     build_listener
     @listener.instance_variable_set(:@executor, DroppingExecutor.new)
     @listener.add_subscriber("other", ->(_message) { }, nil)
@@ -112,8 +117,11 @@ class AddChannelRaisesTest < ActionCable::TestCase
     @listener.add_subscriber("a", ->(message) { received << message }, -> { confirmed = true })
     @events << ["subscribe", "a", 2]
     @events << ["message", "a", "hello"]
-    wait_until("the listener did not read the message") { @events.empty? && @pubsub.idle.size >= 2 }
+    # the listener takes this one only once it has handled the broadcast
+    @events << ["message", "no subscriber", "end"]
+    wait_until("the listener did not handle the events") { @events.empty? }
 
-    assert_equal ["hello"], received if confirmed
+    assert confirmed
+    assert_empty received
   end
 end
