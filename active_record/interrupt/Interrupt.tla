@@ -1,13 +1,16 @@
 ----------------------------- MODULE Interrupt -----------------------------
 (* A query that an exception which is not a StandardError abandons, in
    ActiveRecord::ConnectionAdapters::AbstractAdapter, PostgreSQLAdapter and
-   ConnectionPool as of rails/rails d02ce181e085, with the server's side of
+   ConnectionPool as of rails/rails 8b2071180a6a, with the server's side of
    each connection: a backend that goes on running the statement, in its
    transaction and with its lock, until the statement ends or is cancelled.
    rails/rails#60066 is the bug, and rails/rails#60105, merged as
    bd1d29a32690, the fix this model was used to check, with
-   rails/rails#60545, #60561, #60562 and #60564, merged as 599c887858bc,
-   2a215b2ee499, 96a9114192cb and d02ce181e085. It also checks the cancel
+   rails/rails#60545, #60561, #60562, #60564, #60594 and #60598, merged as
+   599c887858bc, 2a215b2ee499, 96a9114192cb, d02ce181e085, c1c937c7c141 and
+   8b2071180a6a.
+   rails/rails#60593, merged as bc6dccadaa84, is a finding of Adapter.tla,
+   and a step here (Fix60593). It also checks the cancel
    #60105 had at 6ad658931228 and left out. README.md maps actions to
    methods.
 
@@ -79,19 +82,23 @@
               disconnect!, pool.remove, the mark without it.
               "invalidate" has no mark: the block invalidates the
               transactions around it, so that their rollback sends nothing
-   FixG       a design, whose mask is rails/rails#60594, open: the outer ensure of
-              within_new_transaction, which throws away a connection whose
-              transaction is not completed, runs with interrupts deferred.
+   FixG       the outer ensure of within_new_transaction, which throws away
+              a connection whose transaction is not completed, runs with
+              interrupts deferred. "masked" is what #60594 merged alone:
               Thread.handle_interrupt(Object => :never) is its first
               statement, around the test, throw_away! and incomplete!, so
               no method is called in the ensure before the mask begins.
-              "masked" is that. "popped" is the design: the ensure also
-              takes the block's transaction off the @stack, where an
-              interrupt outside the block's rescue left it, so that the
-              block around it does not commit it in place of its own.
-              "exception" masks Exception, which does not hold back
-              Thread#kill; "none" is main, where the mask begins inside
-              throw_away!, two method calls later
+              "popped" is main, with what #60598 merged on top of it: the
+              ensure also takes the block's transaction off the @stack,
+              where an interrupt outside the block's rescue left it, so
+              that the block around it does not commit it in place of its
+              own. "exception" masks Exception, which does not hold back
+              Thread#kill; "none" is the code before #60594, where the mask
+              begins inside throw_away!, two method calls later
+   Fix60593   #60593: materialize_transactions calls verify! first when a
+              transaction on the stack is restoring, which a reconnect that
+              failed inside its restore leaves. The finding, a BEGIN sent
+              twice, is Adapter.tla's: no property here sees it
 
    The environment:
    Rescues    the exceptions the application may rescue inside a transaction
@@ -133,7 +140,7 @@ EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS Clients, Idlers, Reaper, Conns, None, Backends,
           Mysql, Fix60105, Cancel, CancelBounded, CancelLate, FixA, FixB, FixC, FixD, FixE, FixF, FixG,
-          Rescues, Kills, Outside, MaxInt, MaxKill, Stalls, ReaperOps, Shapes, FixStall
+          Rescues, Kills, Outside, MaxInt, MaxKill, Stalls, ReaperOps, Shapes, FixStall, Fix60593
 
 VARIABLES pool,      \* @connections
           owner,     \* AbstractAdapter#owner of each connection, or None
@@ -309,11 +316,21 @@ Dirtied(a) == IF a.detached \/ OnStack(a) = {} THEN a.txs
 \* downgrade_connection_after_error
 Downgraded(a, needs) == [a EXCEPT !.verified = FALSE, !.recent = FALSE, !.needs = @ \/ needs]
 
-\* with_raw_connection, or execute_intent: materialize_transactions
+\* with_raw_connection, or execute_intent: materialize_transactions. Since
+\* #60593 it calls verify! first when a transaction is restoring; what that
+\* raises leaves the query
 QStart(t) ==
   /\ At(t, "q", "start")
-  /\ th' = [th EXCEPT ![t].stk = IF Top(t).mt /\ Unmat(ad[C(t)]) # {}
-                                   THEN Call(t, "ready", F("mat")) ELSE Goto(t, "ready")]
+  /\ LET a == ad[C(t)]  unmat == Top(t).mt /\ Unmat(a) # {}
+     IN th' = [th EXCEPT ![t].stk = IF unmat /\ Fix60593 /\ \E i \in OnStack(a) : a.txs[i].restoring
+                                      THEN Call(t, "start2", F("verify"))
+                                    ELSE IF unmat THEN Call(t, "ready", F("mat")) ELSE Goto(t, "ready")]
+  /\ UNCHANGED <<poolv, ad, be, committed, env, hist>>
+
+\* ... and then each materialize! that is still to do
+QStart2(t) ==
+  /\ At(t, "q", "start2")
+  /\ th' = [th EXCEPT ![t].stk = IF Unmat(ad[C(t)]) # {} THEN Call(t, "ready", F("mat")) ELSE Goto(t, "ready")]
   /\ UNCHANGED <<poolv, ad, be, committed, env, hist>>
 
 \* ensure_connection_ready: connect! if !connected? && reconnect_can_restore_state?
@@ -731,7 +748,7 @@ TaEnd ==
   \E t \in Threads :
     /\ At(t, "ta", "end")
     /\ ad' = [ad EXCEPT ![C(t)].txs = IF FixF = "invalidate" THEN [i \in DOMAIN @ |-> [@[i] EXCEPT !.inval = TRUE]]
-                                      \* FixG "popped": the block takes its own transaction off the stack
+                                      \* FixG "popped", #60598: the block takes its own transaction off the stack
                                       ELSE IF FixG = "popped" /\ th[t].pc = "tai" THEN SubSeq(@, 1, 1) ELSE @]
     /\ \E d \in IF FixF = "masked" \/ FixG # "none" THEN Deferred("none") ELSE {<<"none", 0>>} :
          /\ th' = [th EXCEPT ![t].stk = Pop(t), ![t].exc = d[1]]
@@ -1172,7 +1189,7 @@ Adapter == QReady \/ QReady2 \/ QVerified \/ QSend \/ QWait \/ QRescued \/ MLoop
            \/ RSet \/ RFinish \/ RDone \/ RRescued \/ REnsure \/ TaStart \/ TaRemove \/ TaMark \/ TaEnd \/ DFlags \/ DClose
            \/ RbInStart \/ RbInDrain \/ RbInCheck \/ RbInPop
            \/ RbOutStart \/ RbOutPop \/ Unwind
-           \/ \E t \in Threads : QStart(t) \/ CancelStep(t, "reconnect", "reset") \/ CancelStep(t, "disc", "flags")
+           \/ \E t \in Threads : QStart(t) \/ QStart2(t) \/ CancelStep(t, "reconnect", "reset") \/ CancelStep(t, "disc", "flags")
 Client(t) == Checkout(t) \/ BgWait(t) \/ Release(t) \/ Body(t) \/ Tx1(t) \/ Tx2(t) \/ In1(t) \/ In2(t)
              \/ In3(t) \/ Tx3(t) \/ Tx4(t) \/ TxStale(t) \/ Tx5(t) \/ Rc(t) \/ AppRaise(t) \/ AfterRollback(t) \/ Interrupt(t)
              \/ InterruptOutsideRescue(t)

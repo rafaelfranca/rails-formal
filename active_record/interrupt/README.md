@@ -1,10 +1,10 @@
 # `active_record/interrupt`
 
-A query abandoned by an exception that is not a `StandardError`: `Timeout.timeout`, `Thread#raise`, a fiber scheduler's cancel, `Thread#kill`. The model covers `AbstractAdapter`, `PostgreSQLAdapter` and `ConnectionPool` as of rails/rails `d02ce181e085`, together with the server's side of each connection.
+A query abandoned by an exception that is not a `StandardError`: `Timeout.timeout`, `Thread#raise`, a fiber scheduler's cancel, `Thread#kill`. The model covers `AbstractAdapter`, `PostgreSQLAdapter` and `ConnectionPool` as of rails/rails `8b2071180a6a`, together with the server's side of each connection.
 
-[rails/rails#60066](https://github.com/rails/rails/issues/60066) is the bug. [#60105](https://github.com/rails/rails/pull/60105) fixes it, and merged as `bd1d29a32690` with three changes this model was used to design (A, B and D below). [#60545](https://github.com/rails/rails/pull/60545) is the fourth, C, and merged as `599c887858bc`. Three more findings of the model are fixed: [#60561](https://github.com/rails/rails/pull/60561) keeps a `COMMIT` from reconnecting while a query is in flight, which widens B, and merged as `2a215b2ee499`; [#60562](https://github.com/rails/rails/pull/60562) keeps a transaction block in its transaction when a reconnect fails, E below, and merged as `96a9114192cb`; and [#60564](https://github.com/rails/rails/pull/60564) keeps a connection that a transaction block threw away from being connected again, F below, and merged as `d02ce181e085`.
+[rails/rails#60066](https://github.com/rails/rails/issues/60066) is the bug. [#60105](https://github.com/rails/rails/pull/60105) fixes it, and merged as `bd1d29a32690` with three changes this model was used to design (A, B and D below). [#60545](https://github.com/rails/rails/pull/60545) is the fourth, C, and merged as `599c887858bc`. Five more findings of the model are fixed: [#60561](https://github.com/rails/rails/pull/60561) keeps a `COMMIT` from reconnecting while a query is in flight, which widens B, and merged as `2a215b2ee499`; [#60562](https://github.com/rails/rails/pull/60562) keeps a transaction block in its transaction when a reconnect fails, E below, and merged as `96a9114192cb`; [#60564](https://github.com/rails/rails/pull/60564) keeps a connection that a transaction block threw away from being connected again, F below, and merged as `d02ce181e085`; [#60594](https://github.com/rails/rails/pull/60594) defers interrupts for all of the `ensure` that throws a connection away, G below, and merged as `c1c937c7c141`; and [#60598](https://github.com/rails/rails/pull/60598) takes a transaction that an interrupt left on the stack off it there, and merged as `8b2071180a6a`.
 
-The model covers main only. The backports to 8-1-stable of #60105, #60545, #60561 and #60562 merged ([#60555](https://github.com/rails/rails/pull/60555), [#60560](https://github.com/rails/rails/pull/60560), [#60567](https://github.com/rails/rails/pull/60567), [#60568](https://github.com/rails/rails/pull/60568)), and that of #60564, [#60575](https://github.com/rails/rails/pull/60575), is open; none was checked here.
+The model covers main only. The backports to 8-1-stable of #60105, #60545, #60561 and #60562 merged ([#60555](https://github.com/rails/rails/pull/60555), [#60560](https://github.com/rails/rails/pull/60560), [#60567](https://github.com/rails/rails/pull/60567), [#60568](https://github.com/rails/rails/pull/60568)), and that of #60564, [#60575](https://github.com/rails/rails/pull/60575), is open, and those of #60594 and #60598 are to come; none was checked here.
 
 ## Findings
 
@@ -21,12 +21,11 @@ The model covers main only. The backports to 8-1-stable of #60105, #60545, #6056
 | A second interrupt keeps the transaction clean, and its `COMMIT` reconnects | `before_60561` | fixed; it came with #60105 | #60561 | `interrupted_transaction_test.rb` |
 | A block that rescues a failed connect goes on outside any transaction | `before_60562`, `before_60562_failed_connect` | fixed | E, which is #60562 | `interrupted_transaction_test.rb` |
 | A connection that was thrown away is connected again by the outer rollback | `before_60564`, `before_60564_rescues_thrown` | fixed | F, which is #60564 | `interrupted_transaction_test.rb` |
-| An interrupt in the `ensure` of `within_new_transaction`, before `throw_away!` defers interrupts, leaves the transaction open | `main_two_interrupts_after_block`, `main_three_interrupts_begin` | main, with two interrupts | `whole_ensure`, in `designs.diff` | `interrupted_transaction_test.rb` |
-| An interrupt once a block with `requires_new: true` returned leaves its savepoint on the stack, and the outer block returns with nothing committed | `main_inner_block_left` | main | `whole_ensure`, in `designs.diff` | `interrupted_transaction_test.rb` |
+| An interrupt in the `ensure` of `within_new_transaction`, before `throw_away!` defers interrupts, leaves the transaction open | `before_60594`, `before_60594_three_interrupts` | fixed | G, which is #60594 | `interrupted_transaction_test.rb` |
+| An interrupt once a block with `requires_new: true` returned leaves its savepoint on the stack, and the outer block returns with nothing committed | `before_60598` | fixed | #60598 | `interrupted_transaction_test.rb` |
 | Inside a transaction block, after a rescued timeout, the next statement waits for the abandoned one | `main_waits_in_tx`, `fixed_waits_in_tx` | main, and with every change | none | |
 | A checkout waits behind a `preconnect` that the server does not answer, and raises ([#58990](https://github.com/rails/rails/issues/58990)) | `stalled_main`, `stalled_main_raises` | main | [#59172](https://github.com/rails/rails/pull/59172), which is open: the wait stays, bounded, and no longer raises (`stalled_59172`) | `stalled_server_test.rb` |
 
-`designs.diff` is against `d02ce181e085`: the design for the two findings of the `ensure` of `within_new_transaction`. [#60594](https://github.com/rails/rails/pull/60594), open, is its mask, for the first of them.
 
 ## The model
 
@@ -40,7 +39,7 @@ One step is one half of a round trip (a statement sent, its result read), a canc
 
 `Unwind` does for each frame what its `rescue` and `ensure` clauses do; a kill runs the `ensure` clauses only. A `rescue` clause that has more than one step is steps here too, so an interrupt can arrive inside it: the one of `perform_sync_attempt` before it dirties the transaction, and the `disconnect!` that `attempt_configure_connection` calls from its own. Timeouts have no clock.
 
-The pool model keeps its pin: nothing it models changed up to `d02ce181e085`. `Adapter.tla` is at `d02ce181e085` too and replays #60105, #60562 and #60564 without interrupts; it has two findings of its own in a block that rescued a failed reconnect.
+The pool model keeps its pin: nothing it models changed up to `8b2071180a6a`. `Adapter.tla` is at `d02ce181e085` too and replays #60105, #60562 and #60564 without interrupts; it has two findings of its own in a block that rescued a failed reconnect.
 
 ### The code
 
@@ -138,7 +137,8 @@ In `abandoned` libpq has a command in progress, and `query_in_progress?` is true
 | `FixD` | #60105: `reap` calls `disconnect!` on the connection it removes |
 | `FixE` | #60562, `keep_transactions_on_failure`: a `reconnect!(restore_transactions: true)` that fails puts the `TransactionManager` back and sets `@needs_reconnect`. `"masked"` is what merged: interrupts are deferred outside the `attempt_configure_connection` block, so while the rescue runs, and only with `restore_transactions: true`. `"unmasked"` has no mask |
 | `FixF` | #60564: `throw_away!` marks the adapter, and `reconnect!` refuses a marked one. `"masked"` is what merged: interrupts are deferred for all of `throw_away!`, and the pinned connection and one without a pool (`NullPool`) are not marked, neither of which the model has; `"thrown"` and `"closed"` are two orders of its steps without that; `"invalidate"` has no mark |
-| `FixG` | a design, `"popped"`: the `ensure` of `within_new_transaction` that throws the connection away runs with interrupts deferred, `Thread.handle_interrupt(Object => :never)` as its first statement, and takes the block's transaction off the stack. `"masked"` is the mask alone, and `"exception"` masks `Exception`, which does not hold back `Thread#kill` |
+| `FixG` | `"masked"`, #60594: the `ensure` of `within_new_transaction` that throws the connection away runs with interrupts deferred, `Thread.handle_interrupt(Object => :never)` as its first statement. `"popped"`, #60598, is main: the `ensure` also takes the block's transaction off the stack. `"exception"` masks `Exception`, which does not hold back `Thread#kill` |
+| `Fix60593` | [#60593](https://github.com/rails/rails/pull/60593), merged as `bc6dccadaa84`: `materialize_transactions` calls `verify!` first when a transaction on the stack is restoring. Its finding, a `BEGIN` sent twice, is `Adapter.tla`'s, and no property here sees it |
 | `Outside` | not a fix: whether an interrupt may arrive in `within_new_transaction` outside its rescue. Off in the configurations of the cancel, which are as they were checked |
 | `Cancel`, `CancelBounded`, `CancelLate` | the cancel #60105 had at `6ad658931228`: in `reconnect` and `disconnect!`, in `reconnect` only, nowhere, or skipped in the rollbacks too; with a deadline or blocking; and one that may give up on a server that answers late |
 | `FixStall` | [#59172](https://github.com/rails/rails/pull/59172), which is open, as `5b8127060d0c`: `@maintaining` maps each connection under maintenance to its start time, `try_to_queue_for_background_connection` counts those that have run for less than `checkout_timeout`, and a wait behind them that runs out goes on to `try_to_checkout_new_connection` instead of raising. The wait may run out at any moment, which covers one deadline for the whole checkout (`712e09c2b351`) too. [`Pool.tla`](../pool/README.md) has the design with `remove`, `flush` and the group operations |
@@ -148,7 +148,7 @@ In `abandoned` libpq has a command in progress, and `query_in_progress?` is true
 
 | Model action | Ruby |
 |---|---|
-| `QStart`, `QReady`, `QReady2`, `QVerified` | `#with_raw_connection` and `#execute_intent`: `materialize_transactions`, `#ensure_connection_ready`, `#reconnect_can_restore_state?` and `#skip_verification?`, with the override of #60105. What `verify!` raises there leaves the query without the rescue of `perform_sync_attempt`; `QVerified` is the step from its return into `perform_sync_attempt` |
+| `QStart`, `QStart2`, `QReady`, `QReady2`, `QVerified` | `#with_raw_connection` and `#execute_intent`: `materialize_transactions`, `#ensure_connection_ready`, `#reconnect_can_restore_state?` and `#skip_verification?`, with the override of #60105. What `verify!` raises there leaves the query without the rescue of `perform_sync_attempt`; `QVerified` is the step from its return into `perform_sync_attempt` |
 | `QSend`, `QWait`, `QRescued` | `perform_query`: `discard_results`, which waits for a command in progress, and `send_query`; then `get_result`, `verified!`, `downgrade_connection_after_error` and `dirty_current_transaction`, which the `rescue Exception` of `perform_sync_attempt` reaches in a step of its own. No retry: `connection_retries` is left to `Adapter.tla` |
 | `MLoop`, `MSet` | `materialize_transactions`: `BEGIN` or `SAVEPOINT`, and after it `@materialized = true`, a step of its own |
 | `Active`, `Pong` | `PostgreSQLAdapter#active?`: `query ";"`, or false at once with #60105 while `PQTRANS_ACTIVE` |
@@ -193,16 +193,17 @@ The `pool_` and `stalled_` configurations have two clients and two connections, 
 
 Every configuration of `bin/check` was checked with TLC and with manyan, with the same result and, where it holds, the same number of states.
 
-### Current main (`d02ce181e085`)
+### Current main (`8b2071180a6a`)
 
 | Configuration | Meaning | Result |
 |---|---|---|
-| `main` | `NoWaitOutsideTx`, `CommitReachesTransaction`, `CommitMeansCommitted`, `RolledBackStaysOut`, `NoLeakedSocket`, `ThrownAwayIsRemoved`, `NoAutocommit`, `NoStrayTransaction`, `CheckedInClean`, `HolderOwns` and the three of checkouts and `disconnect!` | holds, 49,227 states |
-| `main_two_interrupts`, `main_lost_connection` | two interrupts, without `NoStrayTransaction` and `CheckedInClean`, which they break (below); and a backend the server ends, where the application may rescue a `StandardError`: the same as `main` | hold, 683,969 and 216,172 states |
-| `main_lost_transactions`, `main_failed_connect` | the application may rescue the interrupt of a reconnect that failed; and no interrupt: the server ends the connection being configured, and the application rescues the error. `NoAutocommit` | hold, 49,227 and 10,303 states |
-| `main_reconnect`, `main_reconnect_two_interrupts` | the application also calls `reconnect!` itself (`restore_transactions: false`), and may rescue the interrupt of a reconnect that failed: every property of `main`, and with two interrupts but `NoStrayTransaction` and `CheckedInClean` | hold, 53,122 and 738,376 states |
-| `main_rescues_thrown` | two interrupts, where the application may also rescue the interrupt of a reconnect that failed, and around a block that threw the connection away: every property of `main` but those two and `CommitMeansCommitted`, which it breaks too (below) | holds, 688,465 states |
-| `main_four_interrupts` | four interrupts or kills in transaction blocks, where the application may rescue the interrupt of a reconnect that failed: `NoAutocommit` and `CommitMeansCommitted` | holds, 8,289,568 states |
+| `main` | `NoWaitOutsideTx`, `CommitReachesTransaction`, `CommitMeansCommitted`, `RolledBackStaysOut`, `NoLeakedSocket`, `ThrownAwayIsRemoved`, `NoAutocommit`, `NoStrayTransaction`, `CheckedInClean`, `HolderOwns` and the three of checkouts and `disconnect!` | holds, 49,215 states |
+| `main_two_interrupts`, `main_lost_connection` | two interrupts; and a backend the server ends, where the application may rescue a `StandardError`: the same | hold, 661,533 and 208,494 states |
+| `main_lost_transactions`, `main_failed_connect` | the application may rescue the interrupt of a reconnect that failed; and no interrupt: the server ends the connection being configured, and the application rescues the error. `NoAutocommit` | hold, 49,215 and 10,303 states |
+| `main_reconnect`, `main_reconnect_two_interrupts` | the application also calls `reconnect!` itself (`restore_transactions: false`), and may rescue the interrupt of a reconnect that failed: every property of `main`, also with two interrupts | hold, 53,110 and 714,902 states |
+| `main_rescues_thrown` | two interrupts, where the application may also rescue the interrupt of a reconnect that failed, and around a block that threw the connection away: every property of `main` | holds, 665,587 states |
+| `main_three_interrupts` | three interrupts: those of `main` but `CommitReachesTransaction`, which three interrupts break, and `RolledBackStaysOut`, which the model cannot say of three | holds, 6,283,228 states |
+| `main_four_interrupts`, `main_four_interrupts_clean` | four interrupts or kills in transaction blocks, where the application may rescue the interrupt of a reconnect that failed: `NoAutocommit` and `CommitMeansCommitted`; and four where it may not: `NoStrayTransaction` and `CheckedInClean` | hold, 7,054,847 and 41,384,781 states |
 | `pool_main`, `pool_stalled_main` | two clients, and a server that may stop answering: `NoWaitOutsideTx`, `NoCheckoutBehindAbandoned`, `HolderOwns`, `DisconnectNeverWaits` | hold, 3,273,919 and 6,547,838 states |
 
 ### Open on main
@@ -211,8 +212,6 @@ Every configuration of `bin/check` was checked with TLC and with manyan, with th
 |---|---|---|
 | `main_orphan`, `main_backends`, `main_orphan_lock`, `pool_main_backends` | each reconnect leaves the statement running | `NoOrphan`, `BackendsBounded`, `OrphanNeverBlocks` and `BackendsBounded` violated in 34, 39, 58 and 51 states |
 | `main_no_flush_orphan`, `main_no_flush_backends`, `main_no_flush_orphan_lock` | the same without `flush` | violated in 35, 39 and 58 states |
-| `main_two_interrupts_after_block`, `main_three_interrupts_begin` | an interrupt in the `ensure` of `within_new_transaction`, before `throw_away!` defers interrupts: after one once the block returned, before `commit_transaction` is called; and after two, one after `BEGIN` and one in the rollback | `NoStrayTransaction` violated in 55 and 51 states |
-| `main_inner_block_left` | two interrupts, where the application rescues around the inner block: one once a block with `requires_new: true` returned, before its `commit_transaction` is called, and one before `throw_away!` defers interrupts | `CommitMeansCommitted` violated in 66 states |
 | `main_four_interrupts_commit` | four interrupts around a `COMMIT`, which lose nothing the block was told it wrote | `CommitReachesTransaction` violated in 77 states |
 | `main_waits_in_tx` | a rescued timeout inside a transaction | `NoWaitInTx` violated in 47 states |
 | `stalled_main`, `stalled_main_raises` | the server may stop answering | `NoCheckoutBehindStall` and `NoTimeoutBehindStall` violated in 13 and 14 states |
@@ -282,19 +281,9 @@ sequenceDiagram
 | `before_60561` | `599c887858bc`: two interrupts, B as #60105 has it | `CommitReachesTransaction` violated in 68 states |
 | `before_60562`, `before_60562_failed_connect` | `2a215b2ee499`, without E: `main_lost_transactions` and `main_failed_connect` | `NoAutocommit` violated in 46 and 53 states |
 | `before_60564`, `before_60564_rescues_thrown` | `b838d9f53831`, without F: two interrupts; and an application that rescues around a block that threw the connection away, as `main_rescues_thrown` | `NoLeakedSocket` and `NoAutocommit` violated in 39 and 75 states |
-
-### The design: the `ensure` that throws the connection away, with interrupts deferred
-
-`FixG = "popped"` on current main. [#60594](https://github.com/rails/rails/pull/60594), open, is its mask alone, `FixG = "masked"`; taking the transaction off the stack is to follow in a pull request of its own.
-
-| Configuration | Meaning | Result |
-|---|---|---|
-| `whole_ensure`, `whole_ensure_two_interrupts` | every property of `main`, with one interrupt and with two, `NoStrayTransaction` and `CheckedInClean` included | hold, 49,215 and 661,533 states |
-| `whole_ensure_lost_connection`, `whole_ensure_reconnect`, `whole_ensure_rescues_thrown` | a backend the server ends; two interrupts and the application's own `reconnect!`; two interrupts and an application that rescues around a block that threw the connection away: every property of `main` | hold, 208,494, 714,902 and 665,587 states |
-| `whole_ensure_three_interrupts` | three interrupts: those of `main` but `CommitReachesTransaction`, which three interrupts break on main too, and `RolledBackStaysOut`, which the model cannot say of three | holds, 6,283,408 states |
-| `whole_ensure_four_interrupts` | four interrupts: `NoStrayTransaction` | holds, 41,392,515 states |
-| `whole_ensure_exception_mask` | the mask as `Exception => :never`: a kill is not deferred | `CheckedInClean` violated in 49 states |
-| `whole_ensure_mask_only` | the mask without taking the transaction off the stack, as `main_inner_block_left` | `CommitMeansCommitted` violated in 66 states |
+| `before_60594`, `before_60594_three_interrupts` | `bc6dccadaa84`, without G: an interrupt in the `ensure` of `within_new_transaction`, before `throw_away!` defers interrupts, after one once the block returned, before `commit_transaction` is called; and after two, one after `BEGIN` and one in the rollback, with no kill and an application that rescues nothing | `NoStrayTransaction` violated in 55 and 51 states |
+| `exception_mask` | G with `Exception => :never`, which does not defer a kill | `CheckedInClean` violated in 49 states |
+| `before_60598` | `3d88a5c20e4f`, G as #60594 has it: two interrupts, where the application rescues around the inner block, one of them once a block with `requires_new: true` returned, before its `commit_transaction` is called | `CommitMeansCommitted` violated in 66 states |
 
 ### #60562 and #60564 on the cancel
 
@@ -327,26 +316,26 @@ sequenceDiagram
 
 | Configuration | Meaning | Result |
 |---|---|---|
-| `mysql` | the two adapters as the request describes them, with B, C, D and E, which are in code every adapter shares (B as #60561 has it, where `query_in_progress?` is false): `NoWaitOutsideTx`, `NoWaitInTx`, `RolledBackStaysOut`, `CommitReachesTransaction`, `CommitMeansCommitted`, `NoStrayTransaction`, `NoLeakedSocket` and the checkouts | holds, 80,938 states |
+| `mysql` | the two adapters as the request describes them, with B, C, D and E, which are in code every adapter shares (B as #60561 has it, where `query_in_progress?` is false): `NoWaitOutsideTx`, `NoWaitInTx`, `RolledBackStaysOut`, `CommitReachesTransaction`, `CommitMeansCommitted`, `NoStrayTransaction`, `NoLeakedSocket` and the checkouts | holds, 80,936 states |
 | `mysql_orphan`, `mysql_backends`, `mysql_orphan_lock` | the same | `NoOrphan`, `BackendsBounded` and `OrphanNeverBlocks` violated in 34, 39 and 58 states |
 
 
 ### Checked once, not in `bin/check`
 
-These have more than a million states, so they are not in `bin/check`. Each was checked once with manyan when it was moved out; the tables above say what each checks.
+These have more than a million states, so they are not in `bin/check`. Each was checked with manyan when it was moved out, and again on `8b2071180a6a`; the tables above say what each checks.
 
 | Configuration | Result |
 |---|---|
-| `main_four_interrupts` | holds, 8,289,568 states |
+| `main_four_interrupts` | holds, 7,054,847 states |
 | `pool_main` | holds, 3,273,919 states |
 | `pool_stalled_fixed` | holds, 2,057,470 states |
 | `pool_stalled_main` | holds, 6,547,838 states |
 | `stalled_cancel_on_reconnect` | holds, 5,232,554 states |
 | `stalled_59172` | holds, 15,520,682 states |
-| `whole_ensure_three_interrupts` | holds, 6,283,408 states, with TLC too |
-| `whole_ensure_four_interrupts` | holds, 41,392,515 states |
+| `main_three_interrupts` | holds, 6,283,228 states, with TLC too |
+| `main_four_interrupts_clean` | holds, 41,384,781 states |
 
-## Replayed: #60105, #60545, #60561, #60562 and #60564
+## Replayed: #60105, #60545, #60561, #60562, #60564, #60594 and #60598
 
 ### #60105 and #60545
 
@@ -537,9 +526,9 @@ sequenceDiagram
 
 An interrupt while the reply of `BEGIN` is on its way was the same finding before #60105, and #60105 fixed it without C: the connection goes back to the pool with a command in progress, so its next use reconnects, and the backend that got the `BEGIN` ends when the socket closes. With interrupts only at that step the model holds `NoStrayTransaction` without C on `bd1d29a32690` and not before #60105 (checked once, with a guard on `Interrupt` that is not committed).
 
-With three interrupts C is not enough (`main_three_interrupts_begin`): one after `BEGIN`, one at the start of the rollback, before it sends `ROLLBACK`, and one in the `ensure` of `within_new_transaction` before `throw_away!` defers interrupts. Nothing of `throw_away!` runs, and the connection goes back to the pool inside the transaction. #60564 does not cover the third: its mask begins inside `throw_away!`. Two interrupts are enough when the first arrives once the block returned (`main_two_interrupts_after_block`). Both are [open](#an-interrupt-before-throw_away-defers-interrupts-leaves-the-transaction-open), with a design.
+With three interrupts C was not enough (`before_60594_three_interrupts`): one after `BEGIN`, one at the start of the rollback, before it sends `ROLLBACK`, and one in the `ensure` of `within_new_transaction` before `throw_away!` defers interrupts. Nothing of `throw_away!` ran, and the connection went back to the pool inside the transaction. #60564 did not cover the third: its mask begins inside `throw_away!`. Two interrupts were enough when the first arrives once the block returned (`before_60594`). [#60594](#60594-an-interrupt-before-throw_away-deferred-interrupts-left-the-transaction-open) fixes both.
 
-`main_three_interrupts_begin`, on current main:
+`before_60594_three_interrupts`, on `bc6dccadaa84`:
 
 ```mermaid
 sequenceDiagram
@@ -810,7 +799,206 @@ sequenceDiagram
 
 **The shape the model checked, and two exemptions it does not have.** The merge is `FixF = "masked"`. It leaves two connections unmarked: the pinned one, which the pool keeps after `remove`, and one whose pool is a `NullPool`, a standalone connection that belongs to its caller; both connect again. The design had only the first, and Rails' `standalone_connection_test.rb` gained a statement after `throw_away!` for the second. Every connection of the model has a pool and none is pinned, so it has neither exemption, and marks every connection a block throws away. On main `NoLeakedSocket` and `ThrownAwayIsRemoved` hold with two interrupts (`main_two_interrupts`, `main_rescues_thrown`), after a lost connection (`main_lost_connection`), and with the application's own `reconnect!` (`main_reconnect_two_interrupts`).
 
-An interrupt that arrives before the mask begins, in the `ensure` of `within_new_transaction` before `throw_away!` runs, finds nothing done yet: the connection stays in the pool and connected, as with no `throw_away!` at all. That is the last interrupt of `main_three_interrupts_begin` and of `main_two_interrupts_after_block`, which #60564 leaves [open](#an-interrupt-before-throw_away-defers-interrupts-leaves-the-transaction-open).
+An interrupt that arrives before the mask begins, in the `ensure` of `within_new_transaction` before `throw_away!` runs, finds nothing done yet: the connection stays in the pool and connected, as with no `throw_away!` at all. That was the last interrupt of `before_60594_three_interrupts` and of `before_60594`, which #60564 left and [#60594](#60594-an-interrupt-before-throw_away-deferred-interrupts-left-the-transaction-open) fixes.
+
+### #60594: an interrupt before `throw_away!` deferred interrupts left the transaction open
+
+`before_60594`, `before_60594_three_interrupts`, on `bc6dccadaa84`. `within_new_transaction` ends with an `ensure` that throws the connection away when its transaction is not completed. It is what is left when a rollback was interrupted, and when nothing rolled back at all. #60564 defers interrupts inside `throw_away!`. Between the start of that `ensure` and the mask were two method calls, `transaction&.state&.completed?` and the call of `throw_away!` itself, and an interrupt that arrived there left the `ensure`: nothing of `throw_away!` ran, the connection was checked in, and the server still had the transaction.
+
+Two interrupts were enough (`before_60594`). The first arrives once the block returned, in the inner `ensure` before `commit_transaction` is called. No `rescue` is around that, so nothing rolls back. The next request got the connection inside the transaction of the block that raised, and with that block's transaction still on the stack of its `TransactionManager`, which `checkin` does not clear. Its statements ran in that transaction; a `transaction do` of its own joined it, sent no `BEGIN` and no `COMMIT`, and returned with nothing committed (run once on `d02ce181e085`: `open_transactions` is 1 at the checkout and after the block, and no row is there). The model empties the stack at `checkin`, and says only that the statement ran in a transaction it should not be in.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant T as application thread<br/>transaction do, then the next request
+  participant B as backend<br/>on the server
+  Note over T: holds @lock
+  T->>B: BEGIN and a write
+  B-->>T: their results
+  T->>T: the block returns
+  T->>T: interrupt 1, in the inner ensure before<br/>commit_transaction is called: no rescue runs
+  T->>T: the outer ensure: transaction.state.completed? is false,<br/>@connection.throw_away!
+  T->>T: interrupt 2, as throw_away! is called,<br/>before Thread.handle_interrupt
+  Note over T: holds no lock
+  T->>T: release_connection: checkin conn,<br/>and the checkout of the next request
+  Note over T: holds @lock
+  rect rgb(255, 225, 225)
+    T->>B: a query outside any transaction block:<br/>perform_query
+    Note over T,B: ✗ NoStrayTransaction: it runs in the transaction<br/>of the block that raised, with its write
+  end
+```
+
+With an interrupt inside the block it took three (`before_60594_three_interrupts`, drawn under #60545 above): the `rescue Exception` rolls back, a second interrupt has to stop that rollback before its `ROLLBACK` is sent, and the third arrived before the mask. That configuration has no kill and an application that rescues nothing, so that it finds this trace and not the shorter one.
+
+The first `ensure` is not the only way in. An interrupt as `begin_transaction` is called reaches the outer `ensure` with `transaction` nil, which throws the connection away too. The model has both (`InterruptOutsideRescue`).
+
+**How wide the window was.** Ruby raises an asynchronous exception only where it checks for interrupts, and a method call is such a place. A thread that runs the `ensure` in a loop, with two threads that call `Thread#raise` on it, on Ruby 3.4.13:
+
+| The `ensure` | Blocks | Left the `ensure` before its mask |
+|---|---|---|
+| a method call, then the mask, as before #60594 | 9,054,278 | 17 |
+| the mask is its first statement, as #60594 has it | 10,101,626 | 0 |
+| the mask begins before the block, with `:immediate` around the block | 6,411,031 | 0 |
+
+**The fix**, merged as `c1c937c7c141` with the shape the model checked (`FixG = "masked"`): the change to `activerecord/lib` is this and nothing else. The mask is the first statement of the `ensure`, around the test, `throw_away!` and `incomplete!`:
+
+```ruby
+ensure
+  # First thing, so that an interrupt cannot keep throw_away! from running.
+  Thread.handle_interrupt(Object => :never) do
+    unless transaction&.state&.completed?
+      @connection.throw_away!
+      transaction&.incomplete!
+    end
+  end
+end
+```
+
+`Thread.handle_interrupt` is a method of the VM, and between the start of the `ensure` and its call Ruby runs two constant lookups and builds a hash: no method call, no branch backwards, no return. It is `Object`, as in #60562 and #60564, because `Exception` does not defer `Thread#kill` (`exception_mask`). An interrupt that arrives while the `ensure` runs is raised when the mask ends, in place of the exception on its way, with the connection thrown away.
+
+The `ensure` before #60594, with an interrupt before the mask:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant TM as TransactionManager<br/>within_new_transaction
+  participant Ad as AbstractAdapter<br/>throw_away!
+  participant Pool as ConnectionPool
+  participant PG as PostgreSQL
+  Note over TM,Ad: holds @lock, no interrupt mask
+  TM->>TM: ensure: transaction.state.completed? is false
+  TM->>Ad: @connection.throw_away!
+  rect rgb(255, 225, 225)
+    Note over TM,Ad: an interrupt, before the next line
+  end
+  Note over Ad,Pool: Thread.handle_interrupt(Object => :never) would begin here
+  Ad--xPool: pool.remove self never runs
+  Ad--xPG: disconnect! never runs
+  TM-->>TM: the interrupt leaves the ensure
+  Note over Pool,PG: the pool has the connection,<br/>and the server its transaction
+```
+
+and after:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant TM as TransactionManager<br/>within_new_transaction
+  participant Ad as AbstractAdapter<br/>throw_away!
+  participant Pool as ConnectionPool
+  participant PG as PostgreSQL
+  Note over TM,Ad: holds @lock
+  Note over TM,Ad: ensure: Thread.handle_interrupt(Object => :never),<br/>its first statement
+  TM->>TM: transaction.state.completed? is false
+  TM->>Ad: @connection.throw_away!
+  Note over TM,Ad: an interrupt here is deferred
+  Ad->>Pool: pool.remove self
+  Ad->>Ad: @thrown_away = true
+  Ad->>PG: disconnect!: close, the server rolls back
+  TM->>TM: transaction.incomplete!
+  Note over TM,Ad: the mask ends: the deferred interrupt is raised here,<br/>in place of the exception on its way
+```
+
+**It does not move the window,** for `Thread#raise`, `Timeout.timeout` and `Thread#kill`, which is what `handle_interrupt` defers. On main the model allows no interrupt in the `ensure` and one at each end of it, and `NoStrayTransaction` and `CheckedInClean`, which says it without a next request, hold with two, three and four interrupts or kills (`main_two_interrupts`, `main_three_interrupts`, `main_four_interrupts_clean`). No count of them wins: what an interrupt does before the `ensure` leaves a transaction that is not completed, which the `ensure` throws away, and after it the connection is gone.
+
+What the model takes as given is that no interrupt is raised between the start of the `ensure` and the mask. That is a property of the VM and not of the language: the table above measured it, and nothing promises it. The shape that needs no such promise begins the mask before `begin_transaction`, with `Thread.handle_interrupt(Object => :immediate)` around the block and its rescue, as `ThreadMonitor#synchronize` and `keep_transactions_on_failure` do. It was applied to `d02ce181e085` and run too, and does the same in the model. It indents all of `within_new_transaction`, and its `:immediate` lifts a mask of the caller's for the length of every transaction block, where what merged changes nothing outside the `ensure`.
+
+Three things no mask holds back, measured on Ruby 3.4.13 and not in the model: an exception that a signal handler raises in the main thread, `Fiber#raise`, and so the cancel of a fiber scheduler.
+
+**With three interrupts** main holds every property of `main` but two (`main_three_interrupts`). `CommitReachesTransaction` is broken by three, away from this `ensure`: two abandon the first statement and keep the transaction clean, and the third stops the reconnect of the next statement, so the `COMMIT` reconnects (87 states, checked once on `d02ce181e085`). `RolledBackStaysOut` the model cannot say of three.
+
+**What it left.** The savepoint that the same interrupt leaves on the stack of a block with `requires_new: true`, which needs no interrupt in the outer `ensure`: #60598, next.
+
+### #60598: an interrupt left the savepoint of an inner block on the stack
+
+`before_60598`, on `3d88a5c20e4f`, which has #60594. A block with `requires_new: true` returns, and an interrupt arrives in its `ensure` before its `commit_transaction` is called. No `rescue` is around that, and nothing popped the savepoint. The outer `ensure` of the inner block calls `throw_away!`, which closes the connection and gives the adapter a new `TransactionManager`; the outer block is a method of the old one, whose stack still ended with the savepoint. An application that rescues the interrupt around the inner block goes on, and the `commit_transaction` of the outer block committed `@stack.last`, the savepoint, in place of its own transaction. No `COMMIT` was sent, the outer `ensure` found its transaction not completed and threw the connection away again, and `transaction do` returned as if it had committed.
+
+The Ruby test needs one interrupt, with an inner block that sent nothing. In the model the inner block has a statement, so its savepoint is materialized, and the `RELEASE SAVEPOINT` of the outer block raises on the closed connection; it takes a second interrupt, which the application rescues inside the inner block and which keeps that statement from being sent.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant T as application thread<br/>transaction do
+  participant TM as TransactionManager<br/>of the outer block
+  participant Ad as AbstractAdapter
+  participant B as backend<br/>on the server
+  Note over T: holds @lock
+  T->>B: BEGIN and a write
+  T->>TM: transaction(requires_new: true): begin_transaction,<br/>@stack is the real transaction and the savepoint
+  T->>T: the inner block returns, having sent nothing
+  T->>T: an interrupt, in the inner ensure before<br/>commit_transaction is called: nothing pops the savepoint
+  T->>Ad: the outer ensure of the inner block: throw_away!
+  Ad--xB: disconnect!: close, the server rolls back.<br/>@transaction_manager is a new one
+  T->>T: the application rescues the interrupt around the inner block
+  T->>TM: the outer block returns: commit_transaction
+  TM->>TM: transaction = @stack.last is the savepoint:<br/>@stack.pop, and no COMMIT
+  T->>Ad: the outer ensure: its transaction is not completed, throw_away!
+  rect rgb(255, 225, 225)
+    T->>T: transaction do returns
+    Note over T,B: ✗ CommitMeansCommitted: the block returned,<br/>and what it wrote is not committed
+  end
+```
+
+#60594 did not change it: this needs no interrupt in the outer `ensure`, and the test fails on `c1c937c7c141` and on `3d88a5c20e4f` as before.
+
+**The fix**, merged as `8b2071180a6a` with the shape the model checked (`FixG = "popped"`): the change to `activerecord/lib` is these lines, inside the mask of #60594, and nothing else. The `ensure` takes the block's transaction, and what is above it, off the stack:
+
+```ruby
+ensure
+  # First thing, so that an interrupt cannot keep throw_away! from running.
+  Thread.handle_interrupt(Object => :never) do
+    unless transaction&.state&.completed?
+      @connection.throw_away!
+      transaction&.incomplete!
+
+      # An interrupt can leave the block before it popped its
+      # transaction: the block around it must not take it for its own.
+      if transaction && (index = @stack.index(transaction))
+        @stack.slice!(index..)
+      end
+    end
+  end
+end
+```
+
+The outer `commit_transaction` then commits its own transaction, whose `COMMIT` raises `ConnectionNotEstablished` on the connection that was thrown away, and the block raises. On main `CommitMeansCommitted` holds with two interrupts where the application rescues around the inner block, with every other property (`main_rescues_thrown`), and with three (`main_three_interrupts`). An interrupt inside the fix has nothing to break: it runs inside the mask.
+
+The outer block before #60598:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant T as application thread<br/>transaction do
+  participant TM as TransactionManager<br/>of the outer block
+  participant Ad as AbstractAdapter
+  Note over T: holds @lock. The inner block threw the connection away,<br/>and its savepoint is still on @stack
+  T->>TM: the outer block returns: commit_transaction
+  TM->>TM: transaction = @stack.last is the savepoint, @stack.pop
+  TM->>TM: the savepoint sent nothing: no RELEASE, and no COMMIT
+  Note over T,Ad: Thread.handle_interrupt(Object => :never)
+  T->>Ad: the outer ensure: its transaction is not completed, throw_away!
+  rect rgb(255, 225, 225)
+    T->>T: transaction do returns
+  end
+```
+
+and after:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant T as application thread<br/>transaction do
+  participant TM as TransactionManager<br/>of the outer block
+  participant Ad as AbstractAdapter
+  Note over T: holds @lock. The ensure of the inner block threw the connection away,<br/>and took its savepoint off @stack
+  T->>TM: the outer block returns: commit_transaction
+  TM->>TM: transaction = @stack.last is its own real transaction, @stack.pop
+  TM->>Ad: transaction.commit: commit_db_transaction
+  Ad--xTM: ConnectionNotEstablished: the connection was thrown away
+  Note over T,Ad: Thread.handle_interrupt(Object => :never)
+  T->>Ad: the outer ensure: its transaction is not completed, throw_away!
+  T->>T: transaction do raises
+```
 
 ## Open findings
 
@@ -881,151 +1069,6 @@ Change D adds no orphan: before it `reap` dropped the adapter and the garbage co
 - Skipped, it is main again (`fixed_skipped_cancel`). The rollbacks cancel nothing then either, and wait for the statement to end.
 - An interrupt inside `cancel_query` either sent the request or did not: nothing more comes of it than of a cancel that gave up.
 
-### An interrupt before `throw_away!` defers interrupts leaves the transaction open
-
-`within_new_transaction` ends with an `ensure` that throws the connection away when its transaction is not completed. It is what is left when a rollback was interrupted, and when nothing rolled back at all. #60564 defers interrupts inside `throw_away!`. Between the start of that `ensure` and the mask are two method calls, `transaction&.state&.completed?` and the call of `throw_away!` itself, and an interrupt that arrives there leaves the `ensure`: nothing of `throw_away!` runs, the connection is checked in, and the server still has the transaction.
-
-Two interrupts are enough (`main_two_interrupts_after_block`). The first arrives once the block returned, in the inner `ensure` before `commit_transaction` is called. No `rescue` is around that, so nothing rolls back. The next request gets the connection inside the transaction of the block that raised, and with that block's transaction still on the stack of its `TransactionManager`, which `checkin` does not clear. Its statements run in that transaction; a `transaction do` of its own joins it, sends no `BEGIN` and no `COMMIT`, and returns with nothing committed (run once: `open_transactions` is 1 at the checkout and after the block, and no row is there). The model empties the stack at `checkin`, and says only that the statement ran in a transaction it should not be in.
-
-```mermaid
-sequenceDiagram
-  autonumber
-  participant T as application thread<br/>transaction do, then the next request
-  participant B as backend<br/>on the server
-  Note over T: holds @lock
-  T->>B: BEGIN and a write
-  B-->>T: their results
-  T->>T: the block returns
-  T->>T: interrupt 1, in the inner ensure before<br/>commit_transaction is called: no rescue runs
-  T->>T: the outer ensure: transaction.state.completed? is false,<br/>@connection.throw_away!
-  T->>T: interrupt 2, as throw_away! is called,<br/>before Thread.handle_interrupt
-  Note over T: holds no lock
-  T->>T: release_connection: checkin conn,<br/>and the checkout of the next request
-  Note over T: holds @lock
-  rect rgb(255, 225, 225)
-    T->>B: a query outside any transaction block:<br/>perform_query
-    Note over T,B: ✗ NoStrayTransaction: it runs in the transaction<br/>of the block that raised, with its write
-  end
-```
-
-With an interrupt inside the block it takes three (`main_three_interrupts_begin`, drawn under #60545 above): the `rescue Exception` rolls back, a second interrupt has to stop that rollback before its `ROLLBACK` is sent, and the third arrives before the mask.
-
-The first `ensure` is not the only way in. An interrupt as `begin_transaction` is called reaches the outer `ensure` with `transaction` nil, which throws the connection away too. The model has both (`InterruptOutsideRescue`), and without them `main_two_interrupts` held `NoStrayTransaction`.
-
-**How wide the window is.** Ruby raises an asynchronous exception only where it checks for interrupts, and a method call is such a place. A thread that runs the `ensure` in a loop, with two threads that call `Thread#raise` on it, on Ruby 3.4.13:
-
-| The `ensure` | Blocks | Left the `ensure` before its mask |
-|---|---|---|
-| a method call, then the mask, as on main | 9,054,278 | 17 |
-| the mask is its first statement | 10,101,626 | 0 |
-| the mask begins before the block, with `:immediate` around the block | 6,411,031 | 0 |
-
-**#60594, open, mask only.** At its head `c182d73ddd01` the change to `activerecord/lib` is the mask of the design below and nothing else, line for line: `FixG = "masked"`. With that every property of main holds with two interrupts (`whole_ensure_two_interrupts` and `whole_ensure_reconnect` with `"masked"`, 662,037 and 715,406 states, run once), and the two tests of this finding pass on that head, three runs each, where the one of the savepoint below still fails. The change to the stack is to follow in a second pull request.
-
-**The design** (`whole_ensure`, `designs.diff`). The mask is the first statement of the `ensure`, around the test, `throw_away!` and `incomplete!`, and the `ensure` takes the block's transaction off the stack, for the finding below:
-
-```ruby
-ensure
-  # First thing, so that an interrupt cannot keep throw_away! from running.
-  Thread.handle_interrupt(Object => :never) do
-    unless transaction&.state&.completed?
-      @connection.throw_away!
-      transaction&.incomplete!
-      # An interrupt can leave the block before it popped its
-      # transaction: the block around it must not take it for its own.
-      if transaction && (index = @stack.index(transaction))
-        @stack.slice!(index..)
-      end
-    end
-  end
-end
-```
-
-`Thread.handle_interrupt` is a method of the VM, and between the start of the `ensure` and its call Ruby runs two constant lookups and builds a hash: no method call, no branch backwards, no return. It is `Object`, as in #60562 and #60564, because `Exception` does not defer `Thread#kill` (`whole_ensure_exception_mask`). An interrupt that arrives while the `ensure` runs is raised when the mask ends, in place of the exception on its way, with the connection thrown away.
-
-The `ensure` on main, with an interrupt before the mask:
-
-```mermaid
-sequenceDiagram
-  autonumber
-  participant TM as TransactionManager<br/>within_new_transaction
-  participant Ad as AbstractAdapter<br/>throw_away!
-  participant Pool as ConnectionPool
-  participant PG as PostgreSQL
-  Note over TM,Ad: holds @lock, no interrupt mask
-  TM->>TM: ensure: transaction.state.completed? is false
-  TM->>Ad: @connection.throw_away!
-  rect rgb(255, 225, 225)
-    Note over TM,Ad: an interrupt, before the next line
-  end
-  Note over Ad,Pool: Thread.handle_interrupt(Object => :never) would begin here
-  Ad--xPool: pool.remove self never runs
-  Ad--xPG: disconnect! never runs
-  TM-->>TM: the interrupt leaves the ensure
-  Note over Pool,PG: the pool has the connection,<br/>and the server its transaction
-```
-
-and with the design:
-
-```mermaid
-sequenceDiagram
-  autonumber
-  participant TM as TransactionManager<br/>within_new_transaction
-  participant Ad as AbstractAdapter<br/>throw_away!
-  participant Pool as ConnectionPool
-  participant PG as PostgreSQL
-  Note over TM,Ad: holds @lock
-  Note over TM,Ad: ensure: Thread.handle_interrupt(Object => :never),<br/>its first statement
-  TM->>TM: transaction.state.completed? is false
-  TM->>Ad: @connection.throw_away!
-  Note over TM,Ad: an interrupt here is deferred
-  Ad->>Pool: pool.remove self
-  Ad->>Ad: @thrown_away = true
-  Ad->>PG: disconnect!: close, the server rolls back
-  TM->>TM: transaction.incomplete!,<br/>and off the @stack if it is still there
-  Note over TM,Ad: the mask ends: the deferred interrupt is raised here,<br/>in place of the exception on its way
-```
-
-**Does it move the window?** Not for `Thread#raise`, `Timeout.timeout` and `Thread#kill`, which is what `handle_interrupt` defers. With the design the model allows no interrupt in the `ensure` and one at each end of it, and `NoStrayTransaction` holds with two, three and four interrupts or kills (`whole_ensure_two_interrupts`, `whole_ensure_three_interrupts`, `whole_ensure_four_interrupts`), with every other property of main with two. `CheckedInClean` says it without a next request: no connection waits in the pool with a transaction open. No count of them wins: what an interrupt does before the `ensure` leaves a transaction that is not completed, which the `ensure` throws away, and after it the connection is gone.
-
-What the model takes as given is that no interrupt is raised between the start of the `ensure` and the mask. That is a property of the VM and not of the language: the table above measured it, and nothing promises it. The shape that needs no such promise begins the mask before `begin_transaction`, with `Thread.handle_interrupt(Object => :immediate)` around the block and its rescue, as `ThreadMonitor#synchronize` and `keep_transactions_on_failure` do. It was applied and run too, and does the same in the model. It indents all of `within_new_transaction`, and its `:immediate` lifts a mask of the caller's for the length of every transaction block, where the design changes nothing outside the `ensure`.
-
-Three things no mask holds back, measured on Ruby 3.4.13 and not in the model: an exception that a signal handler raises in the main thread, `Fiber#raise`, and so the cancel of a fiber scheduler.
-
-**With three interrupts** the design holds what main holds, and `NoStrayTransaction`. `CommitReachesTransaction` is broken by three on main and with the design alike, away from this `ensure`: two abandon the first statement and keep the transaction clean, and the third stops the reconnect of the next statement, so the `COMMIT` reconnects (87 states, checked once).
-
-### An interrupt leaves the savepoint of an inner block on the stack
-
-`main_inner_block_left`. The same place in a block with `requires_new: true`: the inner block returns, and an interrupt arrives in its `ensure` before its `commit_transaction` is called. Nothing popped the savepoint. The outer `ensure` of the inner block calls `throw_away!`, which closes the connection and gives the adapter a new `TransactionManager`; the outer block is a method of the old one, whose stack still ends with the savepoint. An application that rescues the interrupt around the inner block goes on, and the `commit_transaction` of the outer block commits `@stack.last`, the savepoint, in place of its own transaction. No `COMMIT` is sent, the outer `ensure` finds its transaction not completed and throws the connection away again, and `transaction do` returns as if it had committed.
-
-The Ruby test needs one interrupt, with an inner block that sent nothing. In the model the inner block has a statement, so its savepoint is materialized, and the `RELEASE SAVEPOINT` of the outer block raises on the closed connection; it takes a second interrupt, which the application rescues inside the inner block and which keeps that statement from being sent.
-
-```mermaid
-sequenceDiagram
-  autonumber
-  participant T as application thread<br/>transaction do
-  participant TM as TransactionManager<br/>of the outer block
-  participant Ad as AbstractAdapter
-  participant B as backend<br/>on the server
-  Note over T: holds @lock
-  T->>B: BEGIN and a write
-  T->>TM: transaction(requires_new: true): begin_transaction,<br/>@stack is the real transaction and the savepoint
-  T->>T: the inner block returns, having sent nothing
-  T->>T: an interrupt, in the inner ensure before<br/>commit_transaction is called: nothing pops the savepoint
-  T->>Ad: the outer ensure of the inner block: throw_away!
-  Ad--xB: disconnect!: close, the server rolls back.<br/>@transaction_manager is a new one
-  T->>T: the application rescues the interrupt around the inner block
-  T->>TM: the outer block returns: commit_transaction
-  TM->>TM: transaction = @stack.last is the savepoint:<br/>@stack.pop, and no COMMIT
-  T->>Ad: the outer ensure: its transaction is not completed, throw_away!
-  rect rgb(255, 225, 225)
-    T->>T: transaction do returns
-    Note over T,B: ✗ CommitMeansCommitted: the block returned,<br/>and what it wrote is not committed
-  end
-```
-
-The mask alone does not help (`whole_ensure_mask_only`): this needs no interrupt in the outer `ensure`. So the design's `ensure` also takes the block's transaction, and what is above it, off the stack. The outer `commit_transaction` then commits its own transaction, whose `COMMIT` raises `ConnectionNotEstablished` on the connection that was thrown away, and the block raises. `CommitMeansCommitted` holds with two and three interrupts (`whole_ensure_rescues_thrown`, `whole_ensure_three_interrupts`).
-
 ### Inside a transaction, the next statement waits
 
 `main_waits_in_tx`, `fixed_waits_in_tx`: inside a transaction, after a rescued timeout, the next statement waits for the abandoned one, as before #60105. It cannot reconnect, and a cancel would abort the transaction.
@@ -1064,30 +1107,31 @@ Give them a server nothing else uses: they drop and create a table, terminate th
 
 They assert what should hold, so they fail where the finding exists:
 
-| Test | before #60105 | before #60545 | before #60561 | before #60562 | before #60564 | `d02ce181e085` | `6ad658931228` |
-|---|---|---|---|---|---|---|---|
-| the next query, the preconnect, the pinned checkout | fail | pass | pass | pass | pass | pass | pass |
-| `reap` and the open socket | fails (it waits) | passes | passes | passes | passes | passes | passes |
-| the connection lost inside a transaction | fails | passes | passes | passes | passes | passes | passes |
-| the interrupt during `BEGIN` | fails | passes | passes | passes | passes | passes | passes |
-| the interrupt after `BEGIN` | fails | fails | passes | passes | passes | passes | passes |
-| the savepoint block committed, the block that returns uncommitted | pass | pass | pass | pass | pass | pass | pass |
-| `flush` leaves the query running | fails | fails | fails | fails | fails | fails | passes |
-| backends after three timeouts, the abandoned `UPDATE` that lands last | pass | fail | fail | fail | fail | fail | pass |
-| the block that returns uncommitted after two interrupts | passes | fails | fails | passes | passes | passes | fails |
-| the rescued interrupt of a connect, the rescued failure of one | fail | fail | fail | fail | pass | pass | fail |
-| the connection thrown away and connected again | fails | fails | fails | fails | fails | passes | fails |
-| the interrupt before `throw_away!` defers interrupts, after one and after two; the savepoint an interrupt leaves on the stack | fail | fail | fail | fail | fail | fail | fail |
-| a checkout behind a preconnect the server does not answer | fails | fails | fails | fails | fails | fails | fails |
-| `disconnect!` and the cancel the server does not answer | passes | passes | passes | passes | passes | passes | fails (it waits 1 s) |
+| Test | before #60105 | before #60545 | before #60561 | before #60562 | before #60564 | before #60594 | before #60598 | `8b2071180a6a` | `6ad658931228` |
+|---|---|---|---|---|---|---|---|---|---|
+| the next query, the preconnect, the pinned checkout | fail | pass | pass | pass | pass | pass | pass | pass | pass |
+| `reap` and the open socket | fails (it waits) | passes | passes | passes | passes | passes | passes | passes | passes |
+| the connection lost inside a transaction | fails | passes | passes | passes | passes | passes | passes | passes | passes |
+| the interrupt during `BEGIN` | fails | passes | passes | passes | passes | passes | passes | passes | passes |
+| the interrupt after `BEGIN` | fails | fails | passes | passes | passes | passes | passes | passes | passes |
+| the savepoint block committed, the block that returns uncommitted | pass | pass | pass | pass | pass | pass | pass | pass | pass |
+| `flush` leaves the query running | fails | fails | fails | fails | fails | fails | fails | fails | passes |
+| backends after three timeouts, the abandoned `UPDATE` that lands last | pass | fail | fail | fail | fail | fail | fail | fail | pass |
+| the block that returns uncommitted after two interrupts | passes | fails | fails | passes | passes | passes | passes | passes | fails |
+| the rescued interrupt of a connect, the rescued failure of one | fail | fail | fail | fail | pass | pass | pass | pass | fail |
+| the connection thrown away and connected again | fails | fails | fails | fails | fails | passes | passes | passes | fails |
+| the interrupt before `throw_away!` defers interrupts, after one and after two | fail | fail | fail | fail | fail | fail | pass | pass | fail |
+| the savepoint an interrupt leaves on the stack | fails | fails | fails | fails | fails | fails | fails | passes | fails |
+| a checkout behind a preconnect the server does not answer | fails | fails | fails | fails | fails | fails | fails | fails | fails |
+| `disconnect!` and the cancel the server does not answer | passes | passes | passes | passes | passes | passes | passes | passes | fails (it waits 1 s) |
 
 The checkout behind a preconnect fails on `49f86d702664` too, and passes with #59172 on it (`5b8127060d0c`).
 
-"Before #60105" is `5431776e9964`, the first parent of its merge, "before #60545" is `bda154313d6a`, "before #60561" is `599c887858bc`, "before #60562" is `2a215b2ee499` and "before #60564" is `b838d9f53831`, each the first parent of its merge; `b838d9f53831` differs from `96a9114192cb` in `activerecord/lib` only in the text of deprecation warnings. The first four rows are the replay of #60105: they fail before it and pass after. The fifth is the replay of #60545, the ninth that of #60561, the tenth that of #60562 and the eleventh that of #60564. The sixth passes everywhere here, since A and B fix what only the first commit of #60105 had: its two tests fail on `9df8cafbd96e`. Each column was run three times, with the same result.
+"Before #60105" is `5431776e9964`, the first parent of its merge, "before #60545" is `bda154313d6a`, "before #60561" is `599c887858bc`, "before #60562" is `2a215b2ee499`, "before #60564" is `b838d9f53831`, "before #60594" is `bc6dccadaa84` and "before #60598" is `3d88a5c20e4f`, each the first parent of its merge; `b838d9f53831` differs from `96a9114192cb` in `activerecord/lib` only in the text of deprecation warnings. The first four rows are the replay of #60105: they fail before it and pass after. The fifth is the replay of #60545, the ninth that of #60561, the tenth that of #60562, the eleventh that of #60564, the twelfth that of #60594 and the thirteenth that of #60598. The sixth passes everywhere here, since A and B fix what only the first commit of #60105 had: its two tests fail on `9df8cafbd96e`. Each column was run three times, with the same result.
 
 Rails' own tests were run on PostgreSQL, with Rails' own test helper and the gems of this repository's runner, on `599c887858bc` and on it with the change for a connection that was thrown away together with what became #60561 and #60562: `transactions_test.rb`, `adapter_test.rb`, `connection_pool_test.rb`, `reaper_test.rb`, `connection_management_test.rb`, `disconnected_test.rb`, `transaction_callbacks_test.rb`, `transaction_isolation_test.rb`, `standalone_connection_test.rb` and the PostgreSQL adapter's `connection_test.rb`, `transaction_test.rb`, `transaction_nested_test.rb`, `interrupted_query_test.rb` and `interrupted_transaction_test.rb`. They pass. They were not run again on `96a9114192cb` or `d02ce181e085`, where #60564 has the exemption for a `NullPool` that the design had not.
 
-With `designs.diff` on `d02ce181e085` those three tests pass, and every other row is as in the column of `d02ce181e085`; run three times. Rails' own tests were run on it once, the same way: the files above, with `transaction_instrumentation_test.rb`, `query_cache_test.rb` and `fixtures_test.rb`. They pass. The shape that begins the mask before `begin_transaction` was run on the same files, without the change to the stack: the two tests of the interrupt before the mask pass on it.
+With the two changes that became #60594 and #60598 on `d02ce181e085`, Rails' own tests were run once more, the same way: the files above, with `transaction_instrumentation_test.rb`, `query_cache_test.rb` and `fixtures_test.rb`. They pass. They were not run again on the merges.
 
 `ractor_connection_handling_test.rb` runs nothing on Ruby 3.4, so the proxy adapter of the Ractor handler was not run. #60564 does not cover it: its `throw_away!` marks the proxy and not the connection behind it.
 
@@ -1112,7 +1156,7 @@ With `designs.diff` on `d02ce181e085` those three tests pass, and every other ro
 - `reset!` as more than its effect, and the `reset!` of MySQL and SQLite, which is `reconnect!`;
 - the application's own `reconnect!` inside a transaction block, which drops the block's transactions by design;
 - an interrupt between the start of the `ensure` of `within_new_transaction` and a mask that is its first statement, which Ruby 3.4 does not raise, and one inside `begin_transaction` after it pushed the transaction;
-- the `TransactionManager` of a connection that is checked in with a transaction on its stack: `checkin` empties it here, and in Rails the next request's `transaction do` joins what is left;
+- the `TransactionManager` of a connection that is checked in with a transaction on its stack, which no configuration of main reaches: `checkin` empties it here, and in Rails the next request's `transaction do` joins what is left;
 - a `Thread#kill` between the block's return and the test of `Thread.current.status`, as anything but an interrupt there; and what `commit_transaction` and `rollback_transaction` do with a savepoint that is left on the stack, beyond `RELEASE` and `ROLLBACK TO`: its records and callbacks;
 - an exception a signal handler raises, and `Fiber#raise`, which `Thread.handle_interrupt` does not defer;
 - `RolledBackStaysOut` with more than two interrupts: a thread's writes have the same names in every request, so a `COMMIT` that a kill abandoned and that ends after the next checkout counts against the next block;

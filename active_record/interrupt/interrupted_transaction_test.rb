@@ -18,10 +18,11 @@
 # connect fail on 2a215b2ee499 and pass on it. rails/rails#60564 merged as
 # d02ce181e085: the last one fails on its first parent, b838d9f53831, and
 # passes on it.
-#
-# The two of interrupts that leave a transaction open, and the one of an
-# interrupt of an inner block, are open on d02ce181e085: they fail there,
-# and pass with designs.diff.
+# rails/rails#60594 merged as c1c937c7c141: the two of interrupts
+# that leave a transaction open fail on its first parent, bc6dccadaa84, and
+# pass on it. rails/rails#60598 merged as 8b2071180a6a: the one of an
+# interrupt of an inner block fails on its first parent, 3d88a5c20e4f, and
+# passes on it.
 require_relative "postgresql_helper"
 
 class InterruptedTransactionTest < ActiveRecord::TestCase
@@ -253,11 +254,11 @@ class InterruptedTransactionTest < ActiveRecord::TestCase
     assert_not_predicate connection, :connected?, "the pool does not have the connection, and it is connected"
   end
 
-  # NoStrayTransaction with three interrupts (main_three_interrupts_begin),
-  # open on d02ce181e085: the first arrives once the server has the BEGIN,
+  # NoStrayTransaction with three interrupts (before_60594_three_interrupts),
+  # before rails/rails#60594: the first arrives once the server has the BEGIN,
   # the second in the rollback, and the third in the ensure of
   # within_new_transaction, as throw_away! is called and before it defers
-  # interrupts. Nothing of throw_away! runs, and the connection goes back to
+  # interrupts. Nothing of throw_away! ran, and the connection went back to
   # the pool inside the transaction.
   #
   # The interrupts are Thread#raise, which Thread.handle_interrupt defers, so
@@ -328,7 +329,7 @@ class InterruptedTransactionTest < ActiveRecord::TestCase
     assert_equal [2], ids, "the next request's row was not committed"
   end
 
-  # CommitMeansCommitted (main_inner_block_left): a block with requires_new
+  # CommitMeansCommitted (before_60598), before rails/rails#60598: a block with requires_new
   # returns, and an interrupt arrives in the ensure before its
   # commit_transaction is called, which the application rescues around that
   # block. Its savepoint stays on the stack, so the commit_transaction of
