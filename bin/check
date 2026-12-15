@@ -115,10 +115,15 @@ check active_record/adapter Adapter before_60349                violation Savepo
 check active_record/adapter Adapter before_60349_raises         violation NoInternalError
 check active_record/adapter Adapter before_60351                violation NoAutocommit
 
-# rails/rails 599c887858bc, where an interrupt can abandon a query: the code as it is
+# rails/rails 96a9114192cb, where an interrupt can abandon a query: the code as it is
 check active_record/interrupt Interrupt main                                    pass
 check active_record/interrupt Interrupt main_two_interrupts                     pass
 check active_record/interrupt Interrupt main_lost_connection                    pass
+check active_record/interrupt Interrupt main_lost_transactions                  pass
+check active_record/interrupt Interrupt main_failed_connect                     pass
+check active_record/interrupt Interrupt main_reconnect                          pass
+check active_record/interrupt Interrupt main_reconnect_two_interrupts           pass
+check active_record/interrupt Interrupt main_four_interrupts                    pass
 check active_record/interrupt Interrupt pool_main                               pass
 check active_record/interrupt Interrupt pool_stalled_main                       pass
 # open on main: the wait inside a transaction, the statement each reconnect leaves running, with flush and without
@@ -130,13 +135,11 @@ check active_record/interrupt Interrupt pool_main_backends                      
 check active_record/interrupt Interrupt main_no_flush_orphan                    violation NoOrphan
 check active_record/interrupt Interrupt main_no_flush_backends                  violation BackendsBounded
 check active_record/interrupt Interrupt main_no_flush_orphan_lock               violation OrphanNeverBlocks
-# open on main: a second interrupt before the transaction is dirty, a failed connect, a connection thrown away, a third interrupt after BEGIN, a server that stops answering
-check active_record/interrupt Interrupt main_two_interrupts_commit              violation CommitReachesTransaction
-check active_record/interrupt Interrupt main_lost_transactions                  violation NoAutocommit
-check active_record/interrupt Interrupt main_failed_connect                     violation NoAutocommit
+# open on main: a connection thrown away, a third interrupt after BEGIN, a server that stops answering, and four interrupts around a COMMIT, which lose nothing more
 check active_record/interrupt Interrupt main_leak                               violation NoLeakedSocket
 check active_record/interrupt Interrupt main_three_interrupts_begin             violation NoStrayTransaction
 check active_record/interrupt Interrupt stalled_main                            violation NoCheckoutBehindStall
+check active_record/interrupt Interrupt main_four_interrupts_commit             violation CommitReachesTransaction
 # replays: before rails/rails#60105, and it without one of the changes it merged with
 check active_record/interrupt Interrupt before_60105                            violation NoWaitOutsideTx
 check active_record/interrupt Interrupt before_60105_starved                    violation NoCheckoutBehindAbandoned
@@ -150,16 +153,14 @@ check active_record/interrupt Interrupt before_60105_no_flush                   
 check active_record/interrupt Interrupt before_60105_two_interrupts_commit      pass
 # replay: before rails/rails#60545
 check active_record/interrupt Interrupt before_60545                            violation NoStrayTransaction
-# a design: the COMMIT does not reconnect while a query is in flight either
-check active_record/interrupt Interrupt commit_in_flight                        pass
-check active_record/interrupt Interrupt commit_in_flight_two_interrupts         pass
-check active_record/interrupt Interrupt commit_in_flight_lost_connection        pass
-check active_record/interrupt Interrupt commit_materialized_two_interrupts      pass
-# a design: a failed reconnect keeps the transactions
+# replays: before rails/rails#60561, a second interrupt before the transaction is dirty, and before #60562, a failed connect
+check active_record/interrupt Interrupt before_60561                            violation CommitReachesTransaction
+check active_record/interrupt Interrupt before_60562                            violation NoAutocommit
+check active_record/interrupt Interrupt before_60562_failed_connect             violation NoAutocommit
+# #60562 on the cancel that is left out, and the shapes of it that do not hold
 check active_record/interrupt Interrupt keep_transactions                       pass
 check active_record/interrupt Interrupt keep_transactions_two_interrupts        pass
 check active_record/interrupt Interrupt keep_transactions_lost_connection       pass
-check active_record/interrupt Interrupt keep_transactions_failed_connect        pass
 check active_record/interrupt Interrupt keep_transactions_four_interrupts       pass
 check active_record/interrupt Interrupt keep_transactions_unmasked              violation NoAutocommit
 check active_record/interrupt Interrupt keep_transactions_thrown                violation NoAutocommit
@@ -176,10 +177,10 @@ check active_record/interrupt Interrupt thrown_away_mark_last                   
 check active_record/interrupt Interrupt thrown_away_invalidate_only             violation NoLeakedSocket
 check active_record/interrupt Interrupt fixed_two_interrupts_leak               violation NoLeakedSocket
 check active_record/interrupt Interrupt fixed_lost_connection_leak              violation NoLeakedSocket
-# the designs together
+# the design with #60562, on the cancel and on main
 check active_record/interrupt Interrupt fixed_all                               pass
 check active_record/interrupt Interrupt fixed_all_two_interrupts                pass
-check active_record/interrupt Interrupt main_designs                            pass
+check active_record/interrupt Interrupt thrown_away_on_main                     pass
 # the cancel before reset and close, which is left out of Rails (6ad658931228): bounded, blocking, late or skipped
 check active_record/interrupt Interrupt fixed                                   pass
 check active_record/interrupt Interrupt fixed_two_interrupts                    pass
