@@ -1,7 +1,7 @@
 ------------------------------ MODULE Adapter ------------------------------
 (* Queries, verify! and reconnect! of
    ActiveRecord::ConnectionAdapters::AbstractAdapter with its
-   TransactionManager, as of rails/rails d02ce181e085. One thread, so there
+   TransactionManager, as of rails/rails bc6dccadaa84. One thread, so there
    are no interleavings: what is explored is which round trip to the server
    fails. One step of the model is one round trip (a query, a ping, a
    connect) with the Ruby around it. README.md maps actions to methods.
@@ -81,9 +81,9 @@
                        checkout of a pinned connection called verify! there
                        too
 
-   These three are TRUE for the code as it is, and FALSE replays the code
+   These four are TRUE for the code as it is, and FALSE replays the code
    before the fix. Each needs an application that rescues an error inside a
-   transaction block (Rescues), and the first and the last a COMMIT that is
+   transaction block (Rescues), and the first and the third a COMMIT that is
    a query (CommitQueries).
    CommitGuard         #60105: restorable? is false while commit_transaction
                        commits a transaction that is dirty?
@@ -94,15 +94,15 @@
    RefusesThrownAway   #60564: throw_away! marks the adapter, and reconnect!
                        raises ConnectionNotEstablished for one that is
                        marked
+   RestoresFirst       #60593: materialize_transactions calls verify! first
+                       when a transaction is @restoring, which a failed
+                       reconnect left it (#60562)
 
-   These two are fixes for what the model finds on the code as it is, checked
-   as designs. Neither is in rails/rails: FALSE is the code as it is.
+   This one is a fix for what the model finds on the code as it is, checked
+   as a design. It is not in rails/rails: FALSE is the code as it is.
    VerifiesBeforeCommit commit_transaction calls verify before it pops a
                        transaction that is materialized?, so a reconnect
                        restores that one too
-   RestoresFirst       materialize_transactions calls verify! first when a
-                       transaction is @restoring, which a failed reconnect
-                       left it (#60562)
 
    The others choose the environment. With Rescues the application may
    rescue the connection error of a call inside the transaction blocks it is in,
@@ -335,7 +335,7 @@ MStart ==
   /\ IF tms[Top.tm].busy \/ ~tms[Top.tm].unmat
        THEN Finish("none") /\ UNCHANGED tms
      ELSE IF RestoresFirst /\ ~Top.r /\ \E i \in 1..Len(Txs(Top.tm)) : Txs(Top.tm)[i].pending
-       \* a design: a transaction a failed reconnect left @restoring is
+       \* #60593: a transaction a failed reconnect left @restoring is
        \* restored, by verify!, before anything is materialized
        \* (r: it has done so)
        THEN Call([Top EXCEPT !.r = TRUE], Verify) /\ UNCHANGED <<exc, result, tms>>

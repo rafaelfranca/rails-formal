@@ -1,17 +1,19 @@
 # frozen_string_literal: true
 
 # Replays on the real adapter the trace TLC finds for NoInternalError
-# (restoring_begin_twice.cfg). Copy into activerecord/test/cases/ of a
-# rails/rails checkout and run:
+# (before_60593.cfg). Copy into activerecord/test/cases/ of a rails/rails
+# checkout and run:
 #
 #   cd activerecord && bin/test test/cases/rescued_reconnect_test.rb
 #
-# The assertions describe what should hold, so the test fails on
-# rails/rails d02ce181e085, where the finding is open. Since
+# The assertions describe the fixed behaviour. Since
 # https://github.com/rails/rails/pull/60562 a reconnect that fails keeps the
 # transactions of the block. One that failed inside its restore leaves a
 # transaction that is neither materialized nor restored (@restoring), and
-# materialize_transactions sends the BEGIN of that one itself.
+# materialize_transactions sent the BEGIN of that one itself, a second time.
+# https://github.com/rails/rails/pull/60593 has materialize_transactions
+# reconnect first, so the restore sends it. The test passes on its merge
+# bc6dccadaa84 and fails on the first parent, a027a82d39cf.
 require "cases/helper"
 
 class RescuedReconnectTest < ActiveRecord::TestCase
