@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Checks that every Mermaid diagram of the READMEs parses, by rendering each:
+#   bin/diagrams                              every README.md of the repository
+#   bin/diagrams action_cable/pubsub/README.md
+# Set OUT to keep the images: OUT=/tmp/diagrams bin/diagrams writes
+# <directory>-<number>.png there. Set MMDC to use another mermaid-cli command.
+cd "$(dirname "$0")/.." || exit 1
+out=${OUT:-$(mktemp -d)}
+[ -n "$OUT" ] || trap 'rm -rf "$out"' EXIT
+mkdir -p "$out"
+[ $# -gt 0 ] || set -- README.md PROPOSAL.md */*/README.md
+for file in "$@"; do
+  name=$(dirname "$file" | tr / -)
+  [ "$name" = . ] && name=$(basename "$file" .md)
+  awk -v prefix="$out/$name" '
+    /^```mermaid$/ { n++; f = sprintf("%s-%02d.mmd", prefix, n); print "%% " FILENAME ":" NR > f; next }
+    /^```$/ { if (f) close(f); f = ""; next }
+    f { print > f }' "$file"
+done
+total=0 failed=0
+for mmd in "$out"/*.mmd; do
+  [ -e "$mmd" ] || break
+  total=$((total + 1))
+  if ! log=$(${MMDC:-mmdc} -q -b white -s 2 -i "$mmd" -o "${mmd%.mmd}.png" 2>&1) || [ ! -s "${mmd%.mmd}.png" ]; then
+    failed=$((failed + 1))
+    echo "FAILED $(head -1 "$mmd" | cut -c4-)"
+    echo "$log" | grep -m 3 -i 'error\|expecting' | sed 's/^/  /'
+  fi
+done
+echo "$total diagrams, $failed failed"
+[ "$failed" -eq 0 ]
