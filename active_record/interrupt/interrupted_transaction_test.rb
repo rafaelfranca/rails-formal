@@ -18,6 +18,10 @@
 # connect fail on 2a215b2ee499 and pass on it. rails/rails#60564 merged as
 # d02ce181e085: the last one fails on its first parent, b838d9f53831, and
 # passes on it.
+#
+# The two of interrupts that leave a transaction open, and the one of an
+# interrupt of an inner block, are open on d02ce181e085: they fail there,
+# and pass with designs.diff.
 require_relative "postgresql_helper"
 
 class InterruptedTransactionTest < ActiveRecord::TestCase
@@ -247,6 +251,122 @@ class InterruptedTransactionTest < ActiveRecord::TestCase
 
     assert_not_includes pool.connections, connection
     assert_not_predicate connection, :connected?, "the pool does not have the connection, and it is connected"
+  end
+
+  # NoStrayTransaction with three interrupts (main_three_interrupts_begin),
+  # open on d02ce181e085: the first arrives once the server has the BEGIN,
+  # the second in the rollback, and the third in the ensure of
+  # within_new_transaction, as throw_away! is called and before it defers
+  # interrupts. Nothing of throw_away! runs, and the connection goes back to
+  # the pool inside the transaction.
+  #
+  # The interrupts are Thread#raise, which Thread.handle_interrupt defers, so
+  # a mask that begins before the ensure holds the third back.
+  def test_three_interrupts_leave_no_transaction_open
+    pool = new_pool
+    points = [[:return, :begin_db_transaction], [:call, :rollback_db_transaction], [:call, :throw_away!]]
+    result = Thread.new do
+      Thread.current.report_on_exception = false
+      trace = TracePoint.new(:call, :return) do |tp|
+        if points.first == [tp.event, tp.method_id]
+          points.shift
+          Thread.current.raise(Interrupted)
+        end
+      end
+      pool.with_connection do |connection|
+        connection.select_value("SELECT 1")
+        trace.enable(target_thread: Thread.current)
+        connection.transaction { connection.execute("INSERT INTO rf_rows VALUES (1, 'never')") }
+      ensure
+        trace.disable
+      end
+    rescue Interrupted
+      :interrupted
+    end.value
+    assert_equal :interrupted, result
+    assert_empty points, "an interrupt never arrived"
+
+    # a backend whose socket was closed takes a moment to end
+    wait_until("the connection went back to the pool inside a transaction", timeout: 2) { backends("state LIKE 'idle in transaction%'").empty? }
+    pool.with_connection { |connection| connection.execute("INSERT INTO rf_rows VALUES (2, 'the next request')") }
+    assert_equal [2], ids, "the next request's row was not committed"
+  end
+
+  # The same with two: the block returns, and the first interrupt arrives in
+  # the ensure before commit_transaction is called, where no rescue rolls
+  # back. What the block wrote is still in the transaction the next request
+  # joins.
+  def test_two_interrupts_after_the_block_leave_no_transaction_open
+    pool = new_pool
+    points = [[:c_call, :status], [:call, :throw_away!]]
+    result = Thread.new do
+      Thread.current.report_on_exception = false
+      trace = TracePoint.new(:call, :c_call) do |tp|
+        if points.first == [tp.event, tp.method_id] && (tp.event == :call || Thread === tp.self)
+          points.shift
+          Thread.current.raise(Interrupted)
+        end
+      end
+      pool.with_connection do |connection|
+        connection.select_value("SELECT 1")
+        connection.transaction do
+          connection.execute("INSERT INTO rf_rows VALUES (1, 'never')")
+          trace.enable(target_thread: Thread.current)
+        end
+      ensure
+        trace.disable
+      end
+    rescue Interrupted
+      :interrupted
+    end.value
+    assert_equal :interrupted, result
+    assert_empty points, "an interrupt never arrived"
+
+    # a backend whose socket was closed takes a moment to end
+    wait_until("the connection went back to the pool inside a transaction", timeout: 2) { backends("state LIKE 'idle in transaction%'").empty? }
+    pool.with_connection { |connection| connection.execute("INSERT INTO rf_rows VALUES (2, 'the next request')") }
+    assert_equal [2], ids, "the next request's row was not committed"
+  end
+
+  # CommitMeansCommitted (main_inner_block_left): a block with requires_new
+  # returns, and an interrupt arrives in the ensure before its
+  # commit_transaction is called, which the application rescues around that
+  # block. Its savepoint stays on the stack, so the commit_transaction of
+  # the outer block takes it for its own and sends no COMMIT, and the
+  # ensure then throws the connection away: the outer block returns, and
+  # nothing is committed. Here the inner block sent nothing, and one
+  # interrupt is enough; the model, whose inner block sends a statement,
+  # takes two.
+  def test_a_block_that_returns_after_an_interrupt_of_an_inner_block_is_committed
+    pool = new_pool
+    interrupt = true
+    returned = false
+    Thread.new do
+      Thread.current.report_on_exception = false
+      trace = TracePoint.new(:c_call) do |tp|
+        if interrupt && tp.method_id == :status && Thread === tp.self
+          interrupt = false
+          Thread.current.raise(Interrupted)
+        end
+      end
+      pool.with_connection do |connection|
+        connection.transaction do
+          connection.execute("INSERT INTO rf_rows VALUES (1, 'outer')")
+          begin
+            connection.transaction(requires_new: true) { trace.enable(target_thread: Thread.current) }
+          rescue Interrupted
+          ensure
+            trace.disable
+          end
+        end
+        returned = true
+      end
+    rescue ActiveRecord::ActiveRecordError
+      # raising is fine: the block did not return as if committed
+    end.join
+    assert_not interrupt, "the interrupt never arrived"
+
+    assert_equal [1], ids, "the block returned, and nothing was committed" if returned
   end
 
   private

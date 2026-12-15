@@ -136,8 +136,12 @@ check active_record/interrupt Interrupt pool_main_backends                      
 check active_record/interrupt Interrupt main_no_flush_orphan                    violation NoOrphan
 check active_record/interrupt Interrupt main_no_flush_backends                  violation BackendsBounded
 check active_record/interrupt Interrupt main_no_flush_orphan_lock               violation OrphanNeverBlocks
-# open on main: a third interrupt after BEGIN, a server that stops answering, and four interrupts around a COMMIT, which lose nothing more
+# open on main: an interrupt in the ensure that throws the connection away, after one once the block returned or two after BEGIN,
+# and a savepoint that an interrupt left on the stack, which the outer block commits in place of its own transaction;
+# a server that stops answering; and four interrupts around a COMMIT, which lose nothing more
+check active_record/interrupt Interrupt main_two_interrupts_after_block         violation NoStrayTransaction
 check active_record/interrupt Interrupt main_three_interrupts_begin             violation NoStrayTransaction
+check active_record/interrupt Interrupt main_inner_block_left                   violation CommitMeansCommitted
 check active_record/interrupt Interrupt stalled_main                            violation NoCheckoutBehindStall
 check active_record/interrupt Interrupt main_four_interrupts_commit             violation CommitReachesTransaction
 # replays: before rails/rails#60105, and it without one of the changes it merged with
@@ -160,6 +164,16 @@ check active_record/interrupt Interrupt before_60562_failed_connect             
 # replays: before rails/rails#60564, a connection thrown away and connected again, and an application that rescues around the block that threw it away
 check active_record/interrupt Interrupt before_60564                            violation NoLeakedSocket
 check active_record/interrupt Interrupt before_60564_rescues_thrown             violation NoAutocommit
+# a design: the ensure of within_new_transaction defers interrupts and takes its transaction off the stack;
+# the mask that does not hold back a kill, and the mask alone
+check active_record/interrupt Interrupt whole_ensure                            pass
+check active_record/interrupt Interrupt whole_ensure_two_interrupts             pass
+check active_record/interrupt Interrupt whole_ensure_three_interrupts           pass
+check active_record/interrupt Interrupt whole_ensure_lost_connection            pass
+check active_record/interrupt Interrupt whole_ensure_reconnect                  pass
+check active_record/interrupt Interrupt whole_ensure_rescues_thrown             pass
+check active_record/interrupt Interrupt whole_ensure_exception_mask             violation CheckedInClean
+check active_record/interrupt Interrupt whole_ensure_mask_only                  violation CommitMeansCommitted
 # #60562 on the cancel that is left out, and the shapes of it that do not hold
 check active_record/interrupt Interrupt keep_transactions                       pass
 check active_record/interrupt Interrupt keep_transactions_two_interrupts        pass

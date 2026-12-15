@@ -1,0 +1,25 @@
+diff --git a/activerecord/lib/active_record/connection_adapters/abstract/transaction.rb b/activerecord/lib/active_record/connection_adapters/abstract/transaction.rb
+index e90c23939678..422fb94c98c0 100644
+--- a/activerecord/lib/active_record/connection_adapters/abstract/transaction.rb
++++ b/activerecord/lib/active_record/connection_adapters/abstract/transaction.rb
+@@ -731,9 +731,17 @@ def within_new_transaction(isolation: nil, joinable: true)
+             end
+           end
+         ensure
+-          unless transaction&.state&.completed?
+-            @connection.throw_away!
+-            transaction&.incomplete!
++          # First thing, so that an interrupt cannot keep throw_away! from running.
++          Thread.handle_interrupt(Object => :never) do
++            unless transaction&.state&.completed?
++              @connection.throw_away!
++              transaction&.incomplete!
++              # An interrupt can leave the block before it popped its
++              # transaction: the block around it must not take it for its own.
++              if transaction && (index = @stack.index(transaction))
++                @stack.slice!(index..)
++              end
++            end
+           end
+         end
+       end
