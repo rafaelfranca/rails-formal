@@ -6,7 +6,7 @@
 
 ## What was found
 
-- **Fourteen windows**, each reproduced by a Ruby test on the real pool. None was reported by a user. Eleven were on main as of `5a40ffd1034`. Three came later: one a review of #60262 found and the model then reproduced, one the model found when it was moved to the code after the fixes, and one it found once an assumption about pinned connections was dropped.
+- **Fourteen windows**, each reproduced by a Ruby test on the real pool. None was reported by a user. Eleven were found on main as of `5a40ffd1034`. Three were found later: one a review of #60262 found and the model then reproduced, one the model found when it was moved to the code after the fixes, and one it found once an assumption about pinned connections was dropped.
   - **Fixed, ten.** Each fix is a switch in the model: with it off, TLC finds the bug again in 12 to 22 steps.
     - A checkout waits for its whole timeout and raises on a pool that has room: when it races a `disconnect`, and when `flush` takes the connection it was signalled for ([#60249](https://github.com/rails/rails/pull/60249)).
     - The same for the life of the pool after a `disconnect!` during maintenance ([#60256](https://github.com/rails/rails/pull/60256)).
@@ -19,7 +19,7 @@
     - A unit of work in flight at unpin keeps a connection another thread can check out ([#60250](https://github.com/rails/rails/pull/60250), merged, closes the system test case that reaches it; the pool still allows it).
     - Under fiber isolation an abandoned fiber's connection is never reaped, which may be a known limit.
     - A checkout that was connecting when the pool is discarded by hand returns a connection nobody owns.
-    - An unpin while another thread runs `disconnect`: the two deadlock, the unpin raises, or the `disconnect` closes a connection a third thread checked out since. A design the model holds with: `unpin_connection!` takes the reaper lock, and the pinned connection is disconnected only while it is still pinned.
+    - An unpin while another thread runs `disconnect`: the two deadlock, the unpin raises, or the `disconnect` closes a connection a third thread checked out since. A design the model holds with: `unpin_connection!` takes the reaper lock, and the pinned connection is disconnected only while it is still pinned. It can cost a `disconnect` its timeout, and does not cover a pin without a lock.
 - **A deadlock a user reported, fixed** ([#58478](https://github.com/rails/rails/issues/58478)): a checkout that read the pinned connection's lock just before an unpin and a new pin held the old pin's lock and the monitor, and waited for the new pin's lock, held by a thread that waited for the monitor. The model sees it once each pin has its own lock, and a Ruby test reproduces it. The fix, [#58490](https://github.com/rails/rails/pull/58490), held in the model before it was merged, with the Ruby test ported to it, and is replayed like the others.
 - **In the adapter, eight more**, each reproduced by a Ruby test. There the model has one thread, and explores which round trip to the server fails.
   - **Fixed, all eight.** The first three as the model proposed.

@@ -307,7 +307,7 @@ sequenceDiagram
 | `pinned` | a thread may pin its connection, and each pin has a lock of its own, under the assumptions below | holds, 466,321 states |
 | `pinned_group` | `pinned` with group operations while a connection is pinned, under the assumptions below | holds for every invariant but `NoStrandedWaiter`, 591,537 states |
 | `pinned_tx` | `pinned_group` where a thread may hold the pinned connection's lock, as inside a transaction on it, and call a group operation from there | holds for the same invariants, 700,713 states |
-| `pinned_tx_any` | the same where any thread runs a group operation, `NoReaperLockCycle`, `NoLockCycle` and `LockExcludes` only | holds, 6,008,743 states |
+| `pinned_tx_any` | the same where any thread runs a group operation, `NoReaperLockCycle`, `NoLockCycle` and `LockExcludes` only | holds, 11,924,386 states |
 | `fibers` | under fiber isolation, with `GroupSignalledFirst` | holds, 81,347 states |
 | `group_signalled_first` | under thread isolation, with `GroupSignalledFirst` | holds |
 | `dead_reclaimed` | two clients under `ReaperSpec`, `DeadReclaimed` only | holds |
@@ -548,7 +548,7 @@ sequenceDiagram
   participant T as another thread<br/>ConnectionPool#35;checkout
   participant D as database
   Note over G: holds @reaper_lock and the monitor
-  G->>G: the block: pinned_connection = @pinned_connection,<br/>@connections = [pinned_connection]
+  G->>G: the block: pinned_connection = @pinned_connection,<br/>conn.steal!, @connections = [pinned_connection]
   Note over G: holds no lock
   Note over P: holds the pinned connection's lock
   P->>P: unpin_connection!: @pinned_connection = nil,<br/>connection.steal!, connection.lock_thread = nil
@@ -651,7 +651,14 @@ Each change is needed. On `late_unpin` with every invariant of `pinned_group`, `
 
 In Ruby, on a clone of `fe38b17a171` with the two changes: the three tests of `late_unpin_test.rb` no longer reach their hazard (two time out waiting for an unpin that now waits for the `disconnect`, and the third finds its connection still connected), the other tests of this directory pass, and so do `connection_pool_test.rb`, `test_fixtures_test.rb`, `fixtures_test.rb`, `connection_handler_test.rb`, `transactions_test.rb` and `connection_management_test.rb` of Rails, on SQLite. A test written for the design, run and not kept, has the unpin wait for the `disconnect` and leaves the connection in the queue, usable.
 
-What it costs: `unpin_connection!` waits for a pass of the reaper thread, or for a group operation, to end. Without an async executor the reaper thread does the maintenance under `@reaper_lock`, pings and connects included. `pin_connection!` is left alone: the model holds with a pin at any time.
+What it costs:
+
+- `unpin_connection!` waits for a pass of the reaper thread, or for a group operation, to end. Without an async executor the reaper thread does the maintenance under `@reaper_lock`, pings and connects included.
+- A `disconnect` that succeeds today can time out. It waits for a connection a thread holds, the thread pins that connection and unpins it, and the unpin waits for `@reaper_lock` while the `disconnect` waits for the connection. Today the unpin checks the connection in and the `disconnect` goes on. With the design it raises `ExclusiveConnectionTimeoutError` after twice the checkout timeout, as it does for a thread that keeps its connection, and the unpin goes on then. The model reaches that state in 13 states, and no property is about it: a group operation may time out at any moment in the model.
+- With `lock_threads = false`, as `parallelize(with: :threads)` sets it, the pin has a `NullLock`. The check of `disconnect_pinned_connection` and its `disconnect!` are then not one critical section, and an unpin and a checkout between the two leave the third outcome open. The model gives every pin a real lock.
+- `discard!` takes `@reaper_lock` and then, in the MySQL adapters, the connection's lock. An unpin now takes them in the other order. The two already wait for each other through the monitor today, and `discard!` is for the child of a fork.
+
+`pin_connection!` is left alone: the model holds with a pin at any time.
 
 ## Replays
 
@@ -1180,6 +1187,8 @@ It passes on main, and fails with `LeaseRecorded` when the fix of 4992df6324f is
 - a lock for each pin in the replays but `before_58490`;
 - two checkouts waiting for the lock of the same pin that ended, which are not kept apart;
 - the `reset!` that `reap` did on a pinned connection whose owner ended, before #60262;
+- a pin without a lock (`lock_threads = false`): every pin has a real lock here;
+- whether a group operation gets every connection before its timeout: it may time out at any moment;
 - units of work on the pinned connection (see [`pinned_lease`](../pinned_lease/README.md));
 - anything a discarded pool does besides finishing a connect;
 - `discard!` after a fork, or while a thread holds a connection's lock;
