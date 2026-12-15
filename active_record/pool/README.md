@@ -429,7 +429,7 @@ sequenceDiagram
 
 ### A checkout waiting for a connection under maintenance is not woken by a failed connect
 
-`faults_maintenance`: a thread that waits for a connection under maintenance (`try_to_queue_for_background_connection`) is not woken by a connect that fails, since that method waits while the pool has room by design. When the connection it waited for is removed and the one `remove` makes for it fails to establish, it waits for its timeout on an empty pool.
+`faults_maintenance`: a thread that waits for a connection under maintenance (`try_to_queue_for_background_connection`) is not woken by a connect that fails, since that method waits while the pool has room by design. When the connection it waited for is taken away and the one made for the waiting thread fails to establish, it waits for its timeout on an empty pool. In the trace a `disconnect` takes the connection, and the connect that fails is the one of `bulk_make_new_connections`, at the end of `with_new_connections_blocked`.
 
 `faults_maintenance`, in the trace TLC finds, where a `disconnect` takes the connection and the one it makes for the waiting thread fails to establish:
 
@@ -671,7 +671,7 @@ sequenceDiagram
 
 **Fix.** [#60257](https://github.com/rails/rails/pull/60257) counts the pinned connection up front and takes the others from the queue. [#60262](https://github.com/rails/rails/pull/60262) disconnects the pinned connection outside the monitor and leaves it out of `reap`. `pinned_disconnect_test.rb` replays all three.
 
-`before_60257`, in the case above: the thread that pinned calls `disconnect` while another thread uses a second connection. The shortest trace TLC finds for it is another one, a pin and an unpin during the `disconnect`.
+`before_60257`, in the case above: the thread that pinned calls `disconnect` while another thread uses a second connection. The shortest trace TLC finds for the configuration is another one, 12 states: another thread pins and unpins while the `disconnect` collects. That trace does not need the code before #60257. The configuration allows a pin during a group operation (`PinStable = FALSE`), and with the switch of #60257 on (`CountPinnedOnce = TRUE`) it still violates `GroupWaits`, in 11 states. The case above is the trace with `PinStable = TRUE`, 15 states, run once. So `before_60257` and `before_60257_spins` fail as expected, but not only because of what #60257 fixed.
 
 ```mermaid
 sequenceDiagram
@@ -909,8 +909,8 @@ sequenceDiagram
 1. A thread checks out a connection and pins it.
 2. Another thread starts a checkout and reads the pinned connection's lock.
 3. The pin ends. The next pin is on the same connection, by another thread, with a new lock.
-4. A third thread checks out. It takes the new pin's lock and is about to take the monitor.
-5. The second thread takes the old pin's lock, which nobody holds now, then the monitor. A connection is pinned, and `verify` waits for the new pin's lock with the monitor. The third thread waits for the monitor.
+4. A third checkout starts, in the trace by the thread that made the first pin. It takes the new pin's lock and is about to take the monitor.
+5. The second thread takes the old pin's lock, which nobody holds now, then the monitor. A connection is pinned, and `verify` waits for the new pin's lock with the monitor. The thread of step 4 waits for the monitor.
 
 Neither wait has a timeout. Pinning another connection gives the same deadlock: what matters is the lock, not the connection.
 
