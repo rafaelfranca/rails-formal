@@ -6,7 +6,6 @@
 # <directory>-<number>.png there. Set MMDC to use another mermaid-cli command.
 cd "$(dirname "$0")/.." || exit 1
 out=${OUT:-$(mktemp -d)}
-[ -n "$OUT" ] || trap 'rm -rf "$out"' EXIT
 mkdir -p "$out"
 [ $# -gt 0 ] || set -- README.md PROPOSAL.md */*/README.md
 for file in "$@"; do
@@ -17,6 +16,14 @@ for file in "$@"; do
     /^```$/ { if (f) close(f); f = ""; next }
     f { print > f }' "$file"
 done
+# a line on stderr every minute, so a slow render does not look like a stall
+# to a caller that captures stdout
+(
+  trap 'kill $s 2>/dev/null; exit' TERM
+  while :; do sleep 60 & s=$!; wait $s; echo "...   diagrams: still rendering" >&2; done
+) &
+beat=$!
+trap 'kill $beat 2>/dev/null; [ -n "$OUT" ] || rm -rf "$out"' EXIT
 total=0 failed=0
 for mmd in "$out"/*.mmd; do
   [ -e "$mmd" ] || break
