@@ -13,6 +13,8 @@ This is an experiment. A model describes a design, not the Ruby code, so a passi
 
 Each model is pinned to a rails/rails commit, and its directory has a README with the action map, the properties, every configuration, the findings and what the model leaves out.
 
+Each of those READMEs has diagrams of the Ruby the model stands for: the threads and the locks, the main call flow, the trace of every finding, and the call flow before and after every fix. [Diagrams](#diagrams) says how to read and check them.
+
 | Model | Rails code | Pinned to |
 |---|---|---|
 | [`active_record/pinned_lease`](active_record/pinned_lease/README.md) | the lease and pin protocol of `ConnectionPool`, as transactional system tests use it | `442cd549ef8`, where its Ruby test was run |
@@ -32,8 +34,25 @@ A fixed finding stays in its model as a replay: a `before_*` configuration turns
 | `pool` | [#60249](https://github.com/rails/rails/pull/60249), [#60256](https://github.com/rails/rails/pull/60256), [#60257](https://github.com/rails/rails/pull/60257), [#60258](https://github.com/rails/rails/pull/60258), [#60259](https://github.com/rails/rails/pull/60259), [#60262](https://github.com/rails/rails/pull/60262), [#60263](https://github.com/rails/rails/pull/60263), [#60268](https://github.com/rails/rails/pull/60268), [#58490](https://github.com/rails/rails/pull/58490), and three earlier commits | the same unpin in flight; an abandoned fiber keeps its connection; a checkout that was connecting when the pool is discarded; a checkout waiting for a connection under maintenance |
 | `adapter` | [#59567](https://github.com/rails/rails/pull/59567), [#60298](https://github.com/rails/rails/pull/60298), [#60301](https://github.com/rails/rails/pull/60301), [#60312](https://github.com/rails/rails/pull/60312), [#60315](https://github.com/rails/rails/pull/60315), [#60319](https://github.com/rails/rails/pull/60319), [#60330](https://github.com/rails/rails/pull/60330), [#60349](https://github.com/rails/rails/pull/60349), [#60351](https://github.com/rails/rails/pull/60351) | nothing |
 | `interrupt` | [#60105](https://github.com/rails/rails/pull/60105), with the three changes it merged with, [#60545](https://github.com/rails/rails/pull/60545), [#60561](https://github.com/rails/rails/pull/60561), [#60562](https://github.com/rails/rails/pull/60562) and [#60564](https://github.com/rails/rails/pull/60564) | each reconnect leaves the abandoned statement running on the server; the wait inside a transaction |
-| `parallelization` | [#57052](https://github.com/rails/rails/pull/57052), [#59730](https://github.com/rails/rails/pull/59730), [#60320](https://github.com/rails/rails/pull/60320), [#60323](https://github.com/rails/rails/pull/60323), [#60331](https://github.com/rails/rails/pull/60331), [#60363](https://github.com/rails/rails/pull/60363) | with work stealing, a worker whose setup raised may record no result; the tests left in a dead worker's queue get no result |
+| `parallelization` | [#57053](https://github.com/rails/rails/pull/57053), [#59730](https://github.com/rails/rails/pull/59730), [#60320](https://github.com/rails/rails/pull/60320), [#60323](https://github.com/rails/rails/pull/60323), [#60331](https://github.com/rails/rails/pull/60331), [#60363](https://github.com/rails/rails/pull/60363) | with work stealing, a worker whose setup raised may record no result; the tests left in a dead worker's queue get no result |
 | `pubsub` | [#59751](https://github.com/rails/rails/pull/59751), [#59969](https://github.com/rails/rails/pull/59969), [#59023](https://github.com/rails/rails/pull/59023), [#59043](https://github.com/rails/rails/pull/59043), [#60422](https://github.com/rails/rails/pull/60422), [#60441](https://github.com/rails/rails/pull/60441), [#60442](https://github.com/rails/rails/pull/60442), [#60450](https://github.com/rails/rails/pull/60450), [#60472](https://github.com/rails/rails/pull/60472), [#60480](https://github.com/rails/rails/pull/60480) | nothing |
+
+## Diagrams
+
+The diagrams are [Mermaid](https://mermaid.js.org), which GitHub renders, and they are of the Ruby, with its names, so that a finding can be reviewed without reading TLA+.
+
+- **The code of a model** is a flowchart of the threads and the locks each takes, a sequence diagram of the main call flow, and a state diagram of what the properties talk about.
+- **A finding** is a sequence diagram of its trace. A participant is a thread, or what it talks to. A note says which locks a thread holds from there on. The step that breaks the property is in red, with the name of the property after a ✗.
+- **A fix** is the same scenario before and after it: two diagrams, or one with an `alt` block when the two share most of their steps.
+
+`bin/diagrams` renders every diagram of the READMEs with [mermaid-cli](https://github.com/mermaid-js/mermaid-cli) and fails if one does not parse:
+
+```sh
+nix shell nixpkgs#mermaid-cli -c bin/diagrams
+OUT=/tmp/diagrams nix shell nixpkgs#mermaid-cli -c bin/diagrams action_cable/pubsub/README.md
+```
+
+The second keeps the images in `OUT`.
 
 ## Running the checks
 

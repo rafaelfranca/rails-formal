@@ -40,6 +40,189 @@ One step of the model is one critical section of the pool's monitor (`synchroniz
 
 Each fix is a constant of the model: `TRUE` is the code as it is, and `FALSE` in a `before_*` configuration replays the bug.
 
+### The code
+
+The diagrams of this page are of the Ruby, with its names. A participant is a thread or what it talks to, a note says which locks the thread holds from there on, and the step that breaks a property is in red, with the name of the property.
+
+**The threads and the locks.** The pool is a `MonitorMixin`: "the monitor" below is what `synchronize` takes, and `@available` waits on a condition of the same monitor. The order is the pinned connection's lock, then `@reaper_lock`, then the monitor. A thread inside a transaction on the pinned connection that calls a group operation takes them in that order too.
+
+```mermaid
+flowchart LR
+  C["client thread<br/>lease_connection, with_connection,<br/>checkout, checkin"]
+  G["thread of a group operation<br/>disconnect, clear_reloadable_connections"]
+  R["reaper thread<br/>reap, flush, prepopulate"]
+  X["executor thread<br/>sequential_maintenance"]
+  plock[["@pinned_connection.lock<br/>one thread at a time uses<br/>the pinned connection"]]
+  rlock[["@reaper_lock<br/>one pass of the reaper<br/>or one group operation at a time"]]
+  mon[["the monitor, synchronize<br/>guards @connections, @available,<br/>@now_connecting, @maintaining,<br/>@threads_blocking_new_connections,<br/>and the owner of each connection"]]
+  C -- "first, when a<br/>connection is pinned" --> plock
+  C -- "second, or alone" --> mon
+  G -- "first" --> rlock
+  G -- "second" --> mon
+  G -- "last, holding no other:<br/>disconnect_pinned_connection" --> plock
+  R -- "first" --> rlock
+  R -- "second" --> mon
+  X -- "alone" --> mon
+```
+
+**A `with_connection` on an empty pool,** on current main. The connection is established outside the monitor, between two critical sections.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant T as client thread<br/>with_connection
+  participant D as database
+  T->>T: lease = connection_lease
+  Note over T: checkout: holds the monitor,<br/>a synchronize for each step
+  T->>T: @available.poll is nil
+  T->>T: try_to_checkout_new_connection:<br/>can_establish_new_connection?, @now_connecting += 1
+  Note over T: holds no lock
+  T->>D: new_connection
+  Note over T: holds the monitor
+  T->>T: @now_connecting -= 1,<br/>adopt_connection(conn), conn.lease
+  Note over T: holds no lock
+  T->>T: checkout_and_verify: conn.clean!
+  T->>T: checkout_lease: lease.connection = connection
+  T->>D: yield lease.connection
+  T->>T: release_connection: connection_lease.release
+  Note over T: checkin: holds conn.lock and the monitor
+  T->>T: connection_lease.clear(conn), conn.expire
+  T->>T: @available.add conn: @cond.signal
+```
+
+**A checkout that waits,** on a pool that is full. The wait starts in the critical section that finds no room, and `@cond.wait` gives the monitor up.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant A as checkout thread<br/>acquire_connection
+  participant B as another thread<br/>checkin
+  Note over A: holds the monitor,<br/>a synchronize for each step
+  A->>A: @available.poll is nil
+  A->>A: try_to_checkout_new_connection is nil:<br/>can_establish_new_connection? is false
+  A->>A: reap, then both again
+  Note over A: holds the monitor
+  A->>A: try_to_checkout_new_connection(checkout_timeout):<br/>@available.poll(checkout_timeout), @num_waiting += 1
+  Note over A: holds no lock
+  A->>A: @cond.wait(timeout - elapsed)
+  Note over B: holds conn.lock and the monitor
+  B->>B: connection_lease.clear(conn), conn.expire
+  B->>A: @available.add conn: @cond.signal
+  Note over B: holds no lock
+  Note over A: holds the monitor
+  A->>A: return remove if any?, conn.lease
+  Note over A: holds no lock
+  A->>A: checkout_and_verify: conn.clean!
+```
+
+**A connection.** `ExclusiveLease`, `HolderOwns`, `IdleIsAvailable`, `AvailIsIdle`, `PinnedHeld` and `MaintainingCounts` are about where it is.
+
+```mermaid
+stateDiagram-v2
+  direction LR
+  [*] --> connecting: try_to_checkout_new_connection,<br/>@now_connecting += 1
+  connecting --> in_use: adopt_connection,<br/>conn.lease
+  in_use --> available: checkin, conn.expire,<br/>@available.add
+  available --> in_use: @available.poll,<br/>conn.lease
+  available --> maintained: checkout_for_maintenance,<br/>@maintaining += 1
+  maintained --> available: return_from_maintenance,<br/>@maintaining -= 1
+  in_use --> pinned: pin_connection!
+  pinned --> available: the last unpin_connection!,<br/>steal!, checkin
+  available --> [*]: flush, disconnect,<br/>clear_reloadable_connections
+  in_use --> [*]: remove
+```
+
+In `in_use` the connection has an owner, and `steal!` gives it to the thread of `reap` or of a group operation without leaving that state. `pinned` is `in_use` too, and every checkout returns that connection.
+
+**A checkout.** `CheckoutEnds`, `NoStrandedWaiter` and `CheckoutReturnsLeased` are about where it is.
+
+```mermaid
+stateDiagram-v2
+  direction LR
+  [*] --> polling: checkout
+  polling --> holding: @available.poll,<br/>conn.lease
+  polling --> connecting: can_establish_new_connection?
+  connecting --> holding: adopt_connection,<br/>conn.lease
+  polling --> waiting: @available.poll(checkout_timeout),<br/>@cond.wait
+  waiting --> woken: @cond.signal,<br/>@available.wake_all
+  woken --> holding: remove, conn.lease
+  woken --> waiting: the queue is empty
+  woken --> connecting: can_establish_new_connection?
+  waiting --> timed_out: checkout_timeout
+  timed_out --> [*]: ConnectionTimeoutError
+  holding --> [*]: checkin
+```
+
+A thread in `woken` has been signalled and does not have the monitor yet: another thread may take the connection it was signalled for. A connect that raises ends the checkout with that exception.
+
+**A group operation,** here `disconnect` while another thread holds a connection. `clear_reloadable_connections` is the same around another block.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant G as disconnect thread<br/>ConnectionPool#35;disconnect
+  participant T as client thread<br/>checkin
+  participant D as database
+  Note over G: holds @reaper_lock, and the monitor<br/>in each step
+  G->>G: with_new_connections_blocked:<br/>@threads_blocking_new_connections += 1
+  G->>G: attempt_to_checkout_all_existing_connections: reap,<br/>collected_conns = its own and the pinned one
+  G->>G: @available.with_a_bias_for(context)
+  G->>G: checkout_for_exclusive_access: @cond.wait
+  T->>G: checkin: @available.add conn, @cond.signal
+  G->>G: collected_conns << conn, and<br/>collected_conns.size == @connections.size: return
+  G->>D: the block: conn.disconnect! but for the pinned one
+  G->>G: @connections = pinned_connection ? [pinned_connection] : [],<br/>@leases.clear, @available.clear
+  G->>G: ensure: @threads_blocking_new_connections -= 1,<br/>num_new_conns_required = num_waiting_in_queue
+  G->>D: bulk_make_new_connections for the threads that wait:<br/>new_connection, checkin(new_conn)
+  Note over G: holds the pinned connection's lock
+  G->>D: disconnect_pinned_connection(pinned_connection),<br/>if a connection is pinned
+```
+
+**The reaper thread and maintenance.** With an `@async_executor` the three kinds of maintenance run on its threads, outside `@reaper_lock`. Without one the reaper thread runs them itself.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant R as reaper thread<br/>pool.reaper_lock
+  participant X as executor thread<br/>sequential_maintenance
+  participant D as database
+  Note over R: holds @reaper_lock, and the monitor<br/>in the first part of each step
+  R->>R: reap: conn.steal! for each connection in use<br/>whose owner is not alive?
+  R->>D: then conn.reset! and checkin conn, or remove conn
+  R->>D: flush: @available.delete conn, @connections.delete conn,<br/>then conn.disconnect!
+  R->>D: prepopulate: try_to_checkout_new_connection,<br/>checkin(new_conn)
+  R->>X: retire_old_connections, keep_alive, preconnect:<br/>@async_executor.post(&perform_work)
+  Note over R: holds no lock
+  Note over X: holds the monitor
+  X->>X: checkout_for_maintenance: @maintaining += 1,<br/>@available.delete(conn), conn.lease
+  Note over X: holds no lock
+  X->>D: maintenance_work.call conn
+  Note over X: holds the monitor
+  X->>X: return_from_maintenance: conn.expire(false),<br/>@available.add_back(conn), ensure @maintaining -= 1
+```
+
+**A pinned connection.** Each pin installs a lock of its own, and a checkout uses the connection only when that connection and that lock are still the pinned ones once it has the lock and the monitor.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant P as pinning thread<br/>pin_connection!, unpin_connection!
+  participant T as another thread<br/>ConnectionPool#35;checkout
+  Note over P: holds no lock
+  P->>P: pin_connection!(true):<br/>connection.lock_thread = context
+  P->>P: @pinned_connection = connection,<br/>@pinned_connections_depth += 1
+  T->>T: connection = @pinned_connection,<br/>lock = connection.lock
+  Note over T: holds the pinned connection's lock<br/>and the monitor
+  T->>T: @pinned_connection.equal?(connection)<br/>and connection.lock.equal?(lock)
+  T->>T: connection.verify, return connection
+  Note over T: holds no lock
+  Note over P: holds the pinned connection's lock
+  P->>P: unpin_connection!: @pinned_connections_depth -= 1,<br/>@pinned_connection = nil
+  P->>P: connection.steal!, connection.lock_thread = nil
+  Note over P: holds the pinned connection's lock<br/>and the monitor
+  P->>P: checkin(connection): conn.expire, @available.add conn
+```
+
 ### Actions
 
 | Model action | Ruby |
@@ -135,7 +318,7 @@ The pinned configurations hold only under assumptions:
 Two things the model shows about group operations on a pinned pool, which no Ruby test here confirms:
 
 - A group operation by a thread other than the one that pinned steals the pinned connection and keeps owning it, since `checkin` does nothing for the pinned connection.
-- A pin or an unpin during a group operation changes what it has to collect under its feet.
+- A pin or an unpin during a group operation changes what it has to collect under its feet. Without that assumption `pinned_group` violates `GroupWaits` in 11 states: a thread pins the connection it holds once a `disconnect` has started, the `disconnect` counts it as the pinned one, and the thread unpins it, taking it back, while the `disconnect` works.
 
 ### Open on current main
 
@@ -156,7 +339,7 @@ Two things the model shows about group operations on a pinned pool, which no Rub
 | `before_60249` | #60249 | `NoStrandedWaiter` violated in 15 states |
 | `before_60249_flush` | the second half of #60249, with `flush(0)` at any time | `NoStrandedWaiter` violated in 22 states |
 | `before_60256` | #60256, with `disconnect!` during maintenance | `MaintainingCounts` violated in 17 states |
-| `before_60257` | #60257, with group operations while a connection is pinned | `GroupWaits` violated in 12 states |
+| `before_60257` | #60257, with group operations while a connection is pinned, under the assumptions of `pinned_group` | `GroupWaits` violated in 15 states |
 | `before_60257_spins` | the same, `CollectedBounded` only | violated in 14 states |
 | `before_60258` | #60258 | `AvailIsIdle` violated in 15 states |
 | `before_60259` | #60259, under fiber isolation | `GroupSignalledFirst` violated in 18 states |
@@ -167,11 +350,54 @@ Two things the model shows about group operations on a pinned pool, which no Rub
 
 The replays but `before_58490` have one lock for every pin (`Repin` off), as the model had when they were written, and keep the traces they had.
 
+`before_60257` and `before_60257_spins` have the assumptions of `pinned_group` and the fix of #60258, so that #60257 alone decides them: with its fix both hold, 500,514 states. Without them both violate with the fix as well, through the orphan of #60258, a group operation by another thread keeping the pinned connection, or a pin and an unpin during the `disconnect`.
+
 ## Open findings
+
+`pinned_unpin_in_flight`, an unpin while another thread has the pinned connection from `lease_connection`:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant P as pinning thread<br/>unpin_connection!
+  participant T as another thread<br/>lease_connection
+  Note over P: holds no lock
+  P->>P: pin_connection!: @pinned_connection = connection,<br/>which it owns
+  T->>T: checkout: connection = @pinned_connection,<br/>lock = connection.lock
+  Note over T: holds the pinned connection's lock<br/>and the monitor
+  T->>T: connection.verify, return connection
+  Note over T: holds no lock
+  T->>T: checkout_lease: lease.connection = connection
+  Note over P: holds the pinned connection's lock
+  rect rgb(255, 225, 225)
+    P->>P: unpin_connection!: @pinned_connections_depth -= 1,<br/>@pinned_connection = nil
+    Note over P,T: ✗ HolderOwns: the other thread holds<br/>a connection the pinning thread owns
+  end
+  Note over P: holds the pinned connection's lock<br/>and the monitor
+  P->>P: connection.steal!, checkin(connection):<br/>@available.add conn
+```
+
+The trace ends at the unpin, and the last step is the rest of `unpin_connection!`: the connection is in the queue while the other thread's lease still has it.
 
 ### An abandoned fiber keeps its connection
 
 `fibers_abandoned`: `reap` takes back the connections whose owner is not `alive?`. A thread that ended is not. A fiber that was abandoned while suspended still is, so its connection is never reaped.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant F as fiber<br/>lease_connection
+  participant R as reaper thread<br/>ConnectionPool#35;reap
+  F->>F: checkout: conn.lease,<br/>@owner = IsolatedExecutionState.context, the fiber
+  F->>F: Fiber.yield, and nothing resumes it
+  loop every pass of the reaper
+    Note over R: holds @reaper_lock and the monitor
+    rect rgb(255, 225, 225)
+      R->>R: reap: conn.in_use? is true,<br/>!conn.owner.alive? is false
+      Note over F,R: ✗ DeadReclaimed: the connection is never stolen
+    end
+  end
+```
 
 `fiber_isolation_test.rb` shows it next to the same scenario under thread isolation. It may be a known limit and not a bug. Not seen in the wild.
 
@@ -179,15 +405,144 @@ The replays but `before_58490` have one lock for every pin (`Repin` off), as the
 
 `discard_during_connect`: `try_to_checkout_new_connection` finds the pool discarded in its second critical section, calls `conn.discard!`, does not lease the connection, and still returns it. `discard_during_connect_test.rb` reproduces it.
 
+```mermaid
+sequenceDiagram
+  autonumber
+  participant T as checkout thread<br/>try_to_checkout_new_connection
+  participant S as another thread<br/>ConnectionPool#35;discard!
+  participant D as database
+  Note over T: holds the monitor
+  T->>T: can_establish_new_connection?,<br/>@now_connecting += 1
+  Note over T: holds no lock
+  T->>D: new_connection
+  Note over S: holds @reaper_lock and the monitor
+  S->>S: @connections = @available = @leases = nil
+  Note over S: holds no lock
+  D-->>T: conn
+  Note over T: holds the monitor
+  T->>T: @now_connecting -= 1,<br/>self.discarded?: conn.discard!
+  rect rgb(255, 225, 225)
+    T->>T: returns conn, without conn.lease
+    Note over T,S: ✗ CheckoutReturnsLeased
+  end
+```
+
 `discard!` is meant for the child of a fork, where no other thread survives, so it takes a `discard!` called by hand while another thread connects.
 
 ### A checkout waiting for a connection under maintenance is not woken by a failed connect
 
-`faults_maintenance`: a thread that waits for a connection under maintenance (`try_to_queue_for_background_connection`) is not woken by a connect that fails, since that method waits while the pool has room by design. When the connection it waited for is removed and the one `remove` makes for it fails to establish, it waits for its timeout on an empty pool.
+`faults_maintenance`: a thread that waits for a connection under maintenance (`try_to_queue_for_background_connection`) is not woken by a connect that fails, since that method waits while the pool has room by design. When the connection it waited for is taken away and the one made for the waiting thread fails to establish, it waits for its timeout on an empty pool. In the trace a `disconnect` takes the connection, and the connect that fails is the one of `bulk_make_new_connections`, at the end of `with_new_connections_blocked`.
+
+`faults_maintenance`, in the trace TLC finds, where a `disconnect` takes the connection and the one it makes for the waiting thread fails to establish:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant A as checkout thread<br/>try_to_queue_for_background_connection
+  participant X as executor thread<br/>sequential_maintenance
+  participant G as disconnect thread<br/>ConnectionPool#35;disconnect
+  participant D as database
+  Note over X: holds the monitor
+  X->>X: checkout_for_maintenance: @maintaining += 1,<br/>conn.lease
+  Note over X: holds no lock
+  Note over A: holds the monitor
+  A->>A: @maintaining > @available.num_waiting:<br/>@available.poll(checkout_timeout)
+  Note over A: holds no lock
+  A->>A: @cond.wait
+  Note over G: holds @reaper_lock, and the monitor<br/>except in @cond.wait
+  G->>G: checkout_for_exclusive_access: @cond.wait
+  X->>G: return_from_maintenance: @available.add_back(conn),<br/>@cond.signal, @maintaining -= 1
+  G->>A: the block: checkin conn signals, conn.disconnect!,<br/>@connections = [], @available.clear
+  G->>G: ensure of with_new_connections_blocked:<br/>num_new_conns_required = num_waiting_in_queue, 1
+  G->>D: bulk_make_new_connections: new_connection raises
+  G->>A: @available.wake_all
+  Note over A: holds the monitor
+  rect rgb(255, 225, 225)
+    A->>A: wait_poll: any? is false, and it gave<br/>no block to poll: @cond.wait again
+    Note over A,G: ✗ NoStrandedWaiter: the pool is empty and has room
+  end
+```
 
 #60268 leaves this case and says so. No Ruby test here confirms it.
 
 ## Replays
+
+`before_4992df6`, a `disconnect` between the `connection_lease` and the `checkout` of a `lease_connection`:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant T as client thread<br/>lease_connection
+  participant G as disconnect thread<br/>ConnectionPool#35;disconnect
+  participant D as database
+  T->>T: lease = connection_lease
+  Note over T: checkout: holds the monitor
+  T->>T: @available.poll is nil
+  Note over T: holds no lock
+  Note over G: holds @reaper_lock and the monitor
+  G->>G: the block of disconnect: @leases.clear
+  Note over G: holds no lock
+  T->>D: try_to_checkout_new_connection: new_connection
+  Note over T: holds the monitor
+  T->>T: adopt_connection(conn), conn.lease
+  Note over T: holds no lock
+  alt before 4992df6324f
+    rect rgb(255, 225, 225)
+      T->>T: lease.connection ||= checkout,<br/>on the Lease that @leases no longer holds
+      Note over T,G: ✗ LeaseRecorded
+    end
+  else since 4992df6324f
+    T->>T: checkout_lease: lease.terminated? is true,<br/>lease = connection_lease
+    T->>T: lease.connection = connection
+  end
+```
+
+`before_fb13445`, a `reset!` that raises in `reap`:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant R as reaper thread<br/>ConnectionPool#35;reap
+  participant D as database
+  Note over R: holds @reaper_lock and the monitor
+  R->>R: conn.in_use? and !conn.owner.alive?:<br/>conn.steal!, @owner is the reaper thread
+  Note over R: holds @reaper_lock
+  R->>D: conn.active? is true, conn.reset!
+  D-->>R: raises
+  alt before fb134455f47
+    rect rgb(255, 225, 225)
+      R->>R: reap ends with the exception,<br/>checkin conn is not reached
+      Note over R,D: ✗ NoLeak: the reaper thread owns the connection
+    end
+  else since fb134455f47
+    R->>R: error_reporter.handle returns false:<br/>remove conn
+    R->>D: conn.disconnect!
+  end
+```
+
+`before_9dbbff9`, a nested pin while a checkout is inside the pinned connection's lock:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant P as pinning thread<br/>pin_connection!
+  participant A as checkout thread<br/>ConnectionPool#35;checkout
+  participant B as another checkout thread<br/>ConnectionPool#35;checkout
+  P->>P: pin_connection!(true):<br/>@pinned_connection.lock_thread = context
+  Note over A: holds the pinned connection's lock
+  A->>A: @pinned_connection.lock.synchronize
+  alt before 9dbbff98885
+    P->>P: a nested pin_connection!(true): lock_thread = context<br/>again, @lock is a new ThreadMonitor
+    Note over B: holds the new lock
+    rect rgb(255, 225, 225)
+      B->>B: @pinned_connection.lock.synchronize
+      Note over A,B: ✗ LockExcludes: two threads, each inside<br/>a lock of the pinned connection
+    end
+  else since 9dbbff98885
+    P->>P: a nested pin_connection!(true):<br/>lock.equal?(NullLock) is false, the lock stays
+    B->>A: @pinned_connection.lock.synchronize<br/>waits for the first checkout
+  end
+```
 
 ### A checkout can wait for its timeout on a pool that has room
 
@@ -200,6 +555,71 @@ The replays but `before_58490` have one lock for every pin (`Repin` off), as the
 `before_60249_flush`: a checkin signals a waiting thread, and `flush` takes that connection before the thread has the monitor again. `#remove` makes a connection for a waiting thread when it takes one away, `#flush` did not.
 
 **Fix.** [#60249](https://github.com/rails/rails/pull/60249) fixed both: `try_to_checkout_new_connection(checkout_timeout)` starts the wait in the critical section that finds it cannot connect, and `flush` calls `bulk_make_new_connections` for the waiting threads. `stranded_waiter_test.rb` replays both on the real pool.
+
+`before_60249`, a checkout that races the end of a `disconnect` on an empty pool:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant A as checkout thread<br/>acquire_connection
+  participant G as disconnect thread<br/>with_new_connections_blocked
+  participant D as database
+  Note over G: holds @reaper_lock, and the monitor in each step
+  G->>G: @threads_blocking_new_connections += 1
+  Note over A: holds the monitor
+  A->>A: @available.poll is nil, and<br/>@threads_blocking_new_connections.zero? is false
+  alt before #35;60249
+    Note over A: holds no lock
+    G->>G: ensure: @threads_blocking_new_connections -= 1,<br/>num_new_conns_required = num_waiting_in_queue, 0
+    Note over A: holds the monitor
+    rect rgb(255, 225, 225)
+      A->>A: @available.poll(checkout_timeout):<br/>@num_waiting += 1, @cond.wait
+      Note over A,G: ✗ NoStrandedWaiter: the pool is empty and has room
+    end
+  else since #35;60249
+    A->>A: in the same synchronize, @available.poll(checkout_timeout):<br/>@num_waiting += 1, @cond.wait
+    Note over A: holds no lock
+    G->>G: ensure: @threads_blocking_new_connections -= 1,<br/>num_new_conns_required = num_waiting_in_queue, 1
+    G->>D: bulk_make_new_connections: new_connection
+    G->>A: checkin(new_conn): @available.add conn, @cond.signal
+    Note over A: holds the monitor
+    A->>A: return remove if any?, conn.lease
+  end
+```
+
+`before_60249_flush`, where the checkin is the one of a `bulk_make_new_connections` and the reaper thread flushes with an `idle_timeout` of 0:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant A as checkout thread<br/>Queue#35;wait_poll
+  participant B as another thread<br/>ConnectionPool#35;checkin
+  participant R as reaper thread<br/>ConnectionPool#35;flush
+  participant D as database
+  Note over A: holds no lock
+  A->>A: @cond.wait(timeout - elapsed)
+  Note over B: holds conn.lock and the monitor
+  B->>A: @available.add conn: @cond.signal
+  Note over R: holds @reaper_lock and the monitor
+  R->>R: conn.lease, @available.delete conn,<br/>@connections.delete conn
+  alt before #35;60249
+    Note over R: holds @reaper_lock
+    R->>D: conn.disconnect!
+    Note over A: holds the monitor
+    rect rgb(255, 225, 225)
+      A->>A: any? is false: @cond.wait again
+      Note over A,R: ✗ NoStrandedWaiter: the pool is empty and has room
+    end
+  else since #35;60249
+    R->>R: new_connections_needed =<br/>[idle_connections.size, @available.num_waiting - @maintaining].min, 1
+    Note over R: holds @reaper_lock
+    R->>D: conn.disconnect!
+    R->>D: bulk_make_new_connections: new_connection
+    R->>A: checkin(new_conn): @available.add conn, @cond.signal
+    Note over A: holds the monitor
+    A->>A: return remove if any?, conn.lease
+  end
+```
 
 Since #60268 the woken thread that finds room establishes its own connection, which closes the second case by itself: `before_60249_flush` has `WakeOnFailedConnect` off too.
 
@@ -215,6 +635,34 @@ Since #60268 the woken thread that finds room establishes its own connection, wh
 
 **Fix.** [#60256](https://github.com/rails/rails/pull/60256) counts `@maintaining` down in an `ensure`. `maintenance_leak_test.rb` replays it.
 
+`before_60256`:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant X as executor thread<br/>sequential_maintenance
+  participant G as disconnect! thread<br/>ConnectionPool#35;disconnect
+  participant D as database
+  Note over X: holds the monitor
+  X->>X: checkout_for_maintenance: @maintaining += 1,<br/>@available.delete(conn), conn.lease
+  Note over X: holds no lock
+  X->>D: maintenance_work.call conn
+  Note over G: holds @reaper_lock, and the monitor<br/>except in @cond.wait
+  G->>G: checkout_for_exclusive_access raises<br/>ExclusiveConnectionTimeoutError, which is rescued
+  G->>D: the block: conn.steal!, checkin conn, conn.disconnect!
+  G->>G: @connections = [], @available.clear
+  Note over X: holds the monitor
+  X->>X: return_from_maintenance: conn.expire(false) raises,<br/>the connection is not leased
+  alt before #35;60256
+    rect rgb(255, 225, 225)
+      X->>X: @maintaining -= 1 is not reached
+      Note over X,G: ✗ MaintainingCounts: @maintaining stays at 1
+    end
+  else since #35;60256
+    X->>X: ensure: @maintaining -= 1
+  end
+```
+
 ### With a pinned connection, `disconnect` does not wait for the other connections, and deadlocks with a checkout
 
 `attempt_to_checkout_all_existing_connections` has every connection once `collected_conns.size == @connections.size`, and added what `checkout` returned to `collected_conns` without looking at it. With a pinned connection every `checkout` returns that one.
@@ -224,6 +672,86 @@ Since #60268 the woken thread that finds room establishes its own connection, wh
 - **`before_60262`:** `checkout` takes the pinned connection's lock, then the pool's monitor. `disconnect` called `disconnect!` on the pinned connection with the monitor held, so it took them in the other order. A `disconnect` and a checkout in another thread could each hold one and wait for the other.
 
 **Fix.** [#60257](https://github.com/rails/rails/pull/60257) counts the pinned connection up front and takes the others from the queue. [#60262](https://github.com/rails/rails/pull/60262) disconnects the pinned connection outside the monitor and leaves it out of `reap`. `pinned_disconnect_test.rb` replays all three.
+
+`before_60257`, in the case above: the thread that pinned calls `disconnect` while another thread uses a second connection. The shortest trace TLC finds for the configuration is another one, 12 states: another thread pins and unpins while the `disconnect` collects. That trace does not need the code before #60257. The configuration allows a pin during a group operation (`PinStable = FALSE`), and with the switch of #60257 on (`CountPinnedOnce = TRUE`) it still violates `GroupWaits`, in 11 states. The case above is the trace with `PinStable = TRUE`, 15 states, run once. So `before_60257` and `before_60257_spins` fail as expected, but not only because of what #60257 fixed.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant P as pinning thread<br/>ConnectionPool#35;disconnect
+  participant T as another thread<br/>owns a second connection
+  P->>P: pin_connection!: @pinned_connection = connection
+  Note over P: holds @reaper_lock and the monitor
+  P->>P: attempt_to_checkout_all_existing_connections:<br/>collected_conns.size is 1, @connections.size is 2
+  alt before #35;60257
+    P->>P: checkout_for_exclusive_access: checkout(checkout_timeout)<br/>returns @pinned_connection
+    P->>P: collected_conns << conn, and<br/>collected_conns.size == @connections.size: return
+    rect rgb(255, 225, 225)
+      P->>T: the block of disconnect: conn.steal!, checkin conn,<br/>conn.disconnect! on the second connection
+      Note over P,T: ✗ GroupWaits
+    end
+  else since #35;60257
+    P->>P: checkout_for_exclusive_access:<br/>checkout_and_verify(acquire_connection(checkout_timeout))
+    Note over P: holds @reaper_lock
+    P->>P: @cond.wait
+    T->>P: checkin: @available.add conn, @cond.signal
+    Note over P: holds @reaper_lock and the monitor
+    P->>P: collected_conns << conn, and<br/>collected_conns.size == @connections.size: return
+  end
+```
+
+`before_60257_spins`, where the other thread is establishing its connection:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant P as pinning thread<br/>ConnectionPool#35;disconnect
+  participant T as another thread<br/>try_to_checkout_new_connection
+  participant D as database
+  P->>P: pin_connection!: @pinned_connection = connection
+  Note over T: holds the monitor
+  T->>T: @now_connecting += 1
+  Note over T: holds no lock
+  T->>D: new_connection
+  Note over P: holds @reaper_lock and the monitor
+  P->>P: collected_conns.size == @connections.size,<br/>1 and 1, and @now_connecting == 0 is false
+  P->>P: checkout_for_exclusive_access returns @pinned_connection:<br/>collected_conns.size is 2
+  rect rgb(255, 225, 225)
+    P->>P: the loop again: collected_conns.size is 3
+    Note over P,T: ✗ CollectedBounded: the sizes are never equal again
+  end
+```
+
+`before_60262`, the two locks taken in the two orders:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant P as pinning thread<br/>ConnectionPool#35;disconnect
+  participant T as another thread<br/>ConnectionPool#35;checkout
+  P->>P: pin_connection!: @pinned_connection = connection
+  Note over P: holds @reaper_lock, and the monitor in each step
+  P->>P: attempt_to_checkout_all_existing_connections:<br/>it has every connection
+  Note over T: holds the pinned connection's lock
+  T->>T: @pinned_connection.lock.synchronize
+  alt before #35;60262
+    Note over P: holds @reaper_lock and the monitor
+    rect rgb(255, 225, 225)
+      P->>T: the block of disconnect: conn.disconnect! on the pinned<br/>connection, @lock.synchronize waits
+      T->>P: synchronize waits
+      Note over P,T: ✗ NoLockCycle
+    end
+  else since #35;60262
+    Note over P: holds @reaper_lock and the monitor
+    P->>P: the block of disconnect:<br/>next if conn.equal?(pinned_connection)
+    Note over P: holds @reaper_lock
+    Note over T: holds the pinned connection's lock<br/>and the monitor
+    T->>T: synchronize: @pinned_connection.verify,<br/>returns the pinned connection
+    Note over T: holds no lock
+    Note over P: holds @reaper_lock and<br/>the pinned connection's lock
+    P->>P: pinned_connection.lock.synchronize<br/>{ pinned_connection.disconnect! }
+  end
+```
 
 ### A group operation inside the pinned connection's lock deadlocks with a `disconnect` in another thread
 
@@ -237,17 +765,99 @@ Neither wait had a timeout. #60262 left this one and said so.
 
 **Fix.** [#60263](https://github.com/rails/rails/pull/60263) disconnects the pinned connection after the reaper lock is released. The model checked that design before the fix was written: with it there is no cycle between the reaper lock and the pinned connection's lock (`pinned_tx_any`). `reaper_lock_test.rb` replays it.
 
+`before_60263`:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant P as pinning thread<br/>a transaction, clear_reloadable_connections
+  participant G as disconnect thread<br/>ConnectionPool#35;disconnect
+  P->>P: pin_connection!: @pinned_connection = connection
+  Note over G: holds @reaper_lock, and the monitor in each step
+  G->>G: with_exclusively_acquired_all_connections:<br/>it has every connection
+  Note over P: holds the pinned connection's lock
+  P->>P: within_new_transaction:<br/>@connection.lock.synchronize
+  P->>G: clear_reloadable_connections:<br/>@reaper_lock.synchronize waits
+  G->>G: the block of disconnect:<br/>next if conn.equal?(pinned_connection)
+  alt before #35;60263
+    Note over G: holds @reaper_lock
+    rect rgb(255, 225, 225)
+      G->>P: pinned_connection.lock.synchronize<br/>{ pinned_connection.disconnect! } waits
+      Note over P,G: ✗ NoReaperLockCycle
+    end
+  else since #35;60263
+    Note over G: holds no lock
+    G->>P: disconnect_pinned_connection(pinned_connection):<br/>connection.lock.synchronize waits
+    Note over P: holds the pinned connection's lock<br/>and @reaper_lock
+    P->>P: clear_reloadable_connections runs,<br/>then the transaction ends
+    Note over P: holds no lock
+    Note over G: holds the pinned connection's lock
+    G->>G: connection.disconnect!
+  end
+```
+
 ### `clear_reloadable_connections` and then unpin leave a connection in the queue that the pool does not have
 
 `before_60258`: `clear_reloadable_connections` deleted the connections that require reloading from `@connections`, the pinned one included. Every SQLite connection requires reloading. When no checkout put it back before the unpin, `unpin_connection!` checked the connection in: it was in the queue and not in `@connections`, so a pool of one gave out two connections.
 
 **Fix.** [#60258](https://github.com/rails/rails/pull/60258) keeps the pinned connection in `@connections`. `pinned_clear_orphan_test.rb` replays it.
 
+`before_60258`, one thread and no race:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant P as pinning thread<br/>clear_reloadable_connections, unpin_connection!
+  participant Q as the pool<br/>@connections, @available
+  P->>Q: pin_connection!: @pinned_connection = connection,<br/>which is in @connections
+  Note over P: holds @reaper_lock and the monitor
+  alt before #35;60258
+    P->>Q: @connections.delete_if(&:requires_reloading?)<br/>deletes the pinned connection too
+    Note over P: holds the pinned connection's lock<br/>and the monitor
+    rect rgb(255, 225, 225)
+      P->>Q: unpin_connection!: connection.steal!,<br/>checkin(connection): @available.add conn
+      Note over P,Q: ✗ AvailIsIdle: in @available and not in @connections
+    end
+  else since #35;60258
+    P->>Q: @connections.delete_if skips the connection<br/>that is the pinned_connection
+    Note over P: holds the pinned connection's lock<br/>and the monitor
+    P->>Q: unpin_connection!: connection.steal!,<br/>checkin(connection): @available.add conn
+  end
+```
+
 ### Under fiber isolation, a waiting `disconnect` is not served first
 
 `before_60259`: `BiasableQueue` lets a group operation that waits for a connection go ahead of the threads already waiting. `BiasedConditionVariable#wait` found the preferred one with `Thread.current == @preferred_thread`, and `with_a_bias_for` is given `IsolatedExecutionState.context`, which is a `Fiber` under fiber isolation. They were never equal, so nobody was preferred.
 
 **Fix.** [#60259](https://github.com/rails/rails/pull/60259) compares contexts. `fiber_isolation_test.rb` replays it.
+
+`before_60259`, under fiber isolation, where a checkout waits before the `disconnect` does:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant A as checkout fiber<br/>Queue#35;wait_poll
+  participant G as disconnect fiber<br/>attempt_to_checkout_all_existing_connections
+  participant B as another fiber<br/>ConnectionPool#35;checkin
+  Note over A: holds no lock
+  A->>A: @cond.wait(timeout - elapsed)
+  Note over G: holds @reaper_lock and the monitor
+  G->>G: @available.with_a_bias_for(IsolatedExecutionState.context):<br/>@preferred_thread is a Fiber, the old @cond is @other_cond
+  alt before #35;60259
+    Note over G: holds @reaper_lock
+    G->>G: checkout_for_exclusive_access:<br/>Thread.current == @preferred_thread is false,<br/>@other_cond.wait(timeout)
+    Note over B: holds conn.lock and the monitor
+    rect rgb(255, 225, 225)
+      B->>A: @available.add conn, @cond.signal:<br/>@num_waiting_on_real_cond is 0, @other_cond.signal
+      Note over A,B: ✗ GroupSignalledFirst
+    end
+  else since #35;60259
+    Note over G: holds @reaper_lock
+    G->>G: checkout_for_exclusive_access:<br/>IsolatedExecutionState.context == @preferred_thread,<br/>@num_waiting_on_real_cond += 1, @real_cond.wait(timeout)
+    Note over B: holds conn.lock and the monitor
+    B->>G: @available.add conn, @cond.signal:<br/>@real_cond.signal
+  end
+```
 
 ### A checkout waits for its timeout after other threads' connects fail
 
@@ -256,6 +866,39 @@ Neither wait had a timeout. #60262 left this one and said so.
 It takes a database that refuses connections while the pool is filling up. Not seen in the wild.
 
 **Fix.** [#60268](https://github.com/rails/rails/pull/60268) has a connect that fails wake the waiting threads when that leaves room, and a woken thread that finds room establish its own connection. The model checked that design before the fix was merged. `failed_connect_test.rb` replays it. The case it leaves is `faults_maintenance`, above.
+
+`before_60268`, a pool of two:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant B as two threads<br/>try_to_checkout_new_connection
+  participant C as a third thread<br/>acquire_connection
+  participant D as database
+  Note over B: each holds the monitor
+  B->>B: @now_connecting += 1, twice
+  Note over B: holds no lock
+  B->>D: new_connection, twice
+  Note over C: holds the monitor
+  C->>C: (@connections.size + @now_connecting) < @max_connections<br/>is false: @available.poll(checkout_timeout)
+  Note over C: holds no lock
+  C->>C: @cond.wait(timeout - elapsed)
+  D-->>B: both raise
+  Note over B: each holds the monitor
+  alt before #35;60268
+    B->>B: ensure: @now_connecting -= 1
+    rect rgb(255, 225, 225)
+      C->>C: still in @cond.wait, then ConnectionTimeoutError
+      Note over B,C: ✗ NoStrandedWaiter: the pool is empty and has room
+    end
+  else since #35;60268
+    B->>C: ensure: @now_connecting -= 1,<br/>can_establish_new_connection?: @available.wake_all
+    Note over C: holds the monitor
+    C->>C: wait_poll: return if block_given? && yield,<br/>then @now_connecting += 1
+    Note over C: holds no lock
+    C->>D: new_connection
+  end
+```
 
 ### A checkout across an unpin and a new pin deadlocked
 
@@ -268,16 +911,63 @@ It takes a database that refuses connections while the pool is filling up. Not s
 1. A thread checks out a connection and pins it.
 2. Another thread starts a checkout and reads the pinned connection's lock.
 3. The pin ends. The next pin is on the same connection, by another thread, with a new lock.
-4. A third thread checks out. It takes the new pin's lock and is about to take the monitor.
-5. The second thread takes the old pin's lock, which nobody holds now, then the monitor. A connection is pinned, and `verify` waits for the new pin's lock with the monitor. The third thread waits for the monitor.
+4. A third checkout starts, in the trace by the thread that made the first pin. It takes the new pin's lock and is about to take the monitor.
+5. The second thread takes the old pin's lock, which nobody holds now, then the monitor. A connection is pinned, and `verify` waits for the new pin's lock with the monitor. The thread of step 4 waits for the monitor.
 
 Neither wait has a timeout. Pinning another connection gives the same deadlock: what matters is the lock, not the connection.
+
+**Before #58490,** `before_58490`:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant S as test threads<br/>pin_connection!, unpin_connection!
+  participant A as checkout thread<br/>ConnectionPool#35;checkout
+  participant B as another checkout thread<br/>ConnectionPool#35;checkout
+  S->>S: pin_connection!(true): connection.lock_thread = context,<br/>the lock of the first pin
+  A->>A: reads @pinned_connection.lock
+  S->>S: unpin_connection!: @pinned_connection = nil,<br/>connection.lock_thread = nil, checkin(connection)
+  S->>S: another thread checks it out, pin_connection!(true):<br/>connection.lock_thread = context, a new lock
+  Note over B: holds the new pin's lock
+  B->>B: @pinned_connection.lock.synchronize
+  Note over A: holds the old pin's lock and the monitor
+  A->>A: synchronize on the lock it read, then synchronize:<br/>if @pinned_connection is true
+  rect rgb(255, 225, 225)
+    A->>B: @pinned_connection.verify waits for the new pin's lock
+    B->>A: synchronize waits for the monitor
+    Note over A,B: ✗ NoLockCycle
+  end
+```
 
 `verify` returns at once when the connection was verified since its checkout, was used within `verify_timeout`, or, since 4a9b399da5c, is in a transaction that already sent queries. Otherwise it calls `verify!`, which takes the lock to reconnect a connection that is not active, and on PostgreSQL its `active?` takes the lock as well. The report is on 8.1.3.1, where `checkout` called `verify!` every time.
 
 **What the model needed.** It did not see this until #58478, for two reasons. It had one lock for every pin, so the second thread entered the lock of the new pin. And `Quiesce` let no thread be in a checkout of the pinned connection at an unpin. `Repin` gives each pin its own lock, and lets a thread be in `checkout`, before it holds the lock it read, at an unpin. The configurations of current main have it on.
 
 **Fix.** [#58490](https://github.com/rails/rails/pull/58490) keeps the connection and the lock it read, and uses the connection only when both are still pinned once it has the two locks. Otherwise it releases them and reads `@pinned_connection` again (`RecheckPin`). The model checked that change before it was merged: `pinned`, `pinned_group`, `pinned_tx` and `pinned_tx_any` hold with it, and without it each violates `NoLockCycle`.
+
+**Since #58490:**
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant S as test threads<br/>pin_connection!, unpin_connection!
+  participant A as checkout thread<br/>ConnectionPool#35;checkout
+  participant B as another checkout thread<br/>ConnectionPool#35;checkout
+  S->>S: pin_connection!(true): connection.lock_thread = context,<br/>the lock of the first pin
+  A->>A: connection = @pinned_connection,<br/>lock = connection.lock
+  S->>S: unpin_connection!, then another thread's pin_connection!(true):<br/>a new lock
+  Note over B: holds the new pin's lock
+  B->>B: lock.synchronize
+  Note over A: holds the old pin's lock and the monitor
+  A->>A: lock.synchronize, synchronize:<br/>connection.lock.equal?(lock) is false
+  Note over A: holds no lock
+  A->>B: while (connection = @pinned_connection):<br/>lock.synchronize waits for the new pin's lock
+  Note over B: holds the new pin's lock and the monitor
+  B->>B: both are still the pinned ones:<br/>connection.verify, return connection
+  Note over B: holds no lock
+  Note over A: holds the new pin's lock and the monitor
+  A->>A: connection.verify, return connection
+```
 
 The fix the issue suggests compares only the connection. It still deadlocks when the same connection is pinned again, which is the shortest trace TLC finds.
 

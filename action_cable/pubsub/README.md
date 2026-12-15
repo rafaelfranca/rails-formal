@@ -34,6 +34,137 @@ Four things the model states as what the code does, which are not findings:
 
 ## The model
 
+### The code
+
+The diagrams of this page are of the Ruby, with its names. A participant is a thread or what it talks to, a note says which locks the thread holds from there on, and the step that breaks a property is in red, with the name of the property.
+
+**The threads and the locks** of the Redis adapter. `@sync` is the lock of `SubscriberMap`, and `@subscription_lock` the one of the Redis `Listener`, always taken in that order.
+
+```mermaid
+flowchart LR
+  W["worker thread<br/>subscribe_to_channel:<br/>stream_from, stop_all_streams"]
+  X["streamer executor, up to ten threads<br/>add_subscriber, remove_subscriber,<br/>ensure_confirmation_sent, invoke_callback"]
+  L["listener thread<br/>Listener#listen"]
+  S["restart thread<br/>Server#restart, Listener#shutdown"]
+  sync[["@sync<br/>guards @subscribers"]]
+  lock[["@subscription_lock<br/>guards @subscribe_callbacks, @when_connected,<br/>@subscribed_client, @thread, @stopping"]]
+  W -- "posts add_subscriber<br/>and remove_subscriber" --> X
+  L -- "posts callbacks<br/>and broadcasts" --> X
+  X -- "first" --> sync
+  X -- "second" --> lock
+  L -- "first, in listen" --> sync
+  L -- "second, or alone" --> lock
+  S -- "alone" --> lock
+  S -- "thread.join,<br/>holding no lock" --> L
+```
+
+**The first subscribe of a process,** on current main with the Redis adapter. Every finding below is another order of these steps, or one of them missing.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant W as worker thread<br/>subscribe_to_channel
+  participant T as streamer task<br/>add_subscriber
+  participant L as listener thread<br/>Listener#35;listen
+  participant R as Redis
+  participant C as client
+  W->>T: stream_from: defer_subscription_confirmation!,<br/>pubsub.subscribe posts add_subscriber
+  W->>W: ensure_confirmation_sent:<br/>the counter goes from 2 to 1
+  Note over T: holds @sync
+  T->>T: @subscribers[channel] << subscriber
+  Note over T: holds @sync and @subscription_lock
+  T->>L: ensure_listener_running: Thread.new
+  T->>T: @subscribe_callbacks[channel] << on_success,<br/>@when_connected << the SUBSCRIBE
+  Note over L: holds @sync and @subscription_lock
+  L->>R: SUBSCRIBE _action_cable_internal
+  L->>L: @subscribed_client = pubsub_client
+  L->>R: @when_connected.shift.call: SUBSCRIBE channel
+  Note over L: holds no lock
+  R-->>L: next_event: the acknowledgement
+  Note over L: holds @subscription_lock
+  L->>L: @subscribe_callbacks[channel].shift
+  Note over L: holds no lock
+  L->>T: @executor.post(&callback)
+  T->>C: ensure_confirmation_sent: the counter is 0,<br/>confirm_subscription
+```
+
+**The listener's thread.** `StaysListening`, `NoCrash`, `ShutdownEnds` and `StaysShutDown` are about where it is.
+
+```mermaid
+stateDiagram-v2
+  direction LR
+  [*] --> connecting: add_channel,<br/>Thread.new
+  connecting --> listening: listen has emptied<br/>@when_connected
+  connecting --> reconnecting: ConnectionError
+  listening --> reconnecting: ConnectionError
+  reconnecting --> connecting: retry_connecting?,<br/>retry
+  connecting --> ended: @stopping
+  reconnecting --> ended: @stopping
+  listening --> ended: @stopping, or an unsubscribe<br/>that leaves no subscription
+  listening --> crashed: an exception<br/>it does not rescue
+  ended --> connecting: add_channel replaces a dead<br/>thread, unless @stopping
+```
+
+In `reconnecting` the thread runs `reset` and `retry_connecting?`, which waits in `@stopped.wait(@subscription_lock, delay)`.
+
+**The confirmation of one subscription.** `ConfirmedOnce` and `Confirmed` are about it. The worker and the success callback of `stream_from` each call `ensure_confirmation_sent`, in either order.
+
+```mermaid
+stateDiagram-v2
+  [*] --> deferred: stream_from, the counter is 2
+  deferred --> one_left: the worker or the callback decrements
+  one_left --> claimed: the other decrements to 0,<br/>@subscription_confirmation_claimed.make_true
+  claimed --> confirmed: transmit confirm_subscription
+  deferred --> rejected: reject
+  one_left --> rejected: reject
+  confirmed --> [*]
+  rejected --> [*]
+```
+
+**A shutdown,** as `Server#restart` runs it on current main.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant S as restart thread<br/>Server#35;restart
+  participant L as listener thread<br/>Listener#35;listen
+  participant R as Redis
+  participant X as streamer executor
+  Note over S: @pubsub.shutdown, holds @subscription_lock
+  S->>S: @stopping = true, @stopped.broadcast
+  S->>R: UNSUBSCRIBE, if there is a @subscribed_client
+  S->>S: @subscribed_client = nil, reads @thread
+  Note over S: holds no lock
+  S->>L: thread.join
+  R-->>L: next_event: an unsubscribe that leaves<br/>no subscription, or nil after 60 seconds
+  L-->>S: the thread ends: break, or until @stopping
+  S->>X: @executor.shutdown
+```
+
+**The PostgreSQL adapter** has the same map, executor and channel, and a listener of its own. Its `Listener` has a lock, `@lock`, and a `@queue` that its thread reads.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant W as worker thread<br/>subscribe_to_channel
+  participant T as streamer task<br/>add_subscriber
+  participant L as listener thread<br/>Listener#35;listen
+  participant P as PostgreSQL
+  W->>W: PostgreSQL#35;listener: @listener,<br/>or Listener.new under @mutex
+  W->>T: posts add_subscriber
+  Note over T: holds @sync
+  T->>T: @subscribers[channel] << subscriber
+  Note over T: holds @sync and @lock
+  T->>T: return if @stopping
+  T->>L: @thread ||= Thread.new
+  T->>L: @queue.push([:listen, channel, on_success])
+  Note over L: holds no lock
+  L->>L: @queue.pop(true)
+  L->>P: LISTEN channel
+  L->>T: @executor.post(&callback)
+  L->>P: wait_for_notify(1)
+```
+
 ### Steps
 
 One step of the model is one critical section, or one read or write that the Ruby does outside any lock.
@@ -258,15 +389,72 @@ The designs each fix was chosen from, and each half of a fix alone. Their tables
 
 **Fix.** [#59751](https://github.com/rails/rails/pull/59751) has `transmit_subscription_confirmation` claim the confirmation with `Concurrent::AtomicBoolean#make_true` before it sends it, and return when another caller has claimed it. The model had checked the pull request before it was merged, and its change to `actioncable/lib` was merged as it was. With it `ConfirmedOnce` holds with rejections, unsubscribes and a drop (`confirmed_once` and `async_confirmed_once`).
 
+```mermaid
+sequenceDiagram
+  autonumber
+  participant W as worker thread<br/>subscribe_to_channel
+  participant T as streamer task<br/>the callback of stream_from
+  participant C as client
+  W->>W: ensure_confirmation_sent:<br/>the counter goes from 2 to 1
+  T->>T: ensure_confirmation_sent:<br/>the counter goes from 1 to 0
+  W->>W: defer_subscription_confirmation? is false
+  T->>T: defer_subscription_confirmation? is false
+  alt before #35;59751
+    W->>W: subscription_confirmation_sent? is false
+    T->>T: subscription_confirmation_sent? is false
+    W->>C: confirm_subscription
+    rect rgb(255, 225, 225)
+      T->>C: confirm_subscription
+      Note over T,C: ✗ ConfirmedOnce
+    end
+  else since #35;59751
+    W->>W: @subscription_confirmation_claimed.make_true is true
+    T->>T: make_true is false: return
+    W->>C: confirm_subscription
+  end
+```
+
 **Ruby.** `double_confirmation_test.rb` replays it on the real `Channel::Base`, through `subscribe_to_channel` and the success callback of `stream_from`: it holds the worker between its decrement and its read of the counter, and the callback inside the transmit of its confirmation. It passes on `5a046ace6cf`, `81294c50497` and `00014aad7de`, and fails on `2f95bdff2db1`, the parent of #59751, with two confirmations.
 
 ### #59969: a subscriber that was rejected or unsubscribed stayed in `@subscribers`
 
 `before_59969`, `before_59969_unsubscribe`, `before_59969_async`: a subscription that rejects after `stream_from`, or that unsubscribes, posts a `remove_subscriber` task after the `add_subscriber` task of its stream. `SubscriberMap::Async` posted each to the "streamer" executor, a pool that keeps no order between its tasks: the `remove_subscriber` ran first and found nothing, and the subscriber was added afterwards and stayed. The broadcasts of its stream went on to a subscription that was gone.
 
+**Before #59969,** `before_59969`:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant W as worker thread
+  participant X as streamer executor<br/>any of its threads
+  participant M as SubscriberMap
+  W->>X: stream_from: @executor.post { add_subscriber }
+  W->>X: stop_all_streams: @executor.post { remove_subscriber }
+  X->>M: remove_subscriber: the channel<br/>is not in @subscribers, return
+  X->>M: add_subscriber: @subscribers[channel] << subscriber
+  rect rgb(255, 225, 225)
+    Note over X,M: ✗ NoLeak: the subscriber stays
+  end
+```
+
 The description of #59969 says the Redis adapter adds subscribers in the calling thread and was not run. On `5a046ace6cf` its `Listener` is a `SubscriberMap::Async`, so it had the same leak.
 
 **Fix.** [#59969](https://github.com/rails/rails/pull/59969) posts both through one `Concurrent::SerializedExecution`, so they run one at a time in the order they were posted. That fixes the Redis adapter's listener too, and #59969 has a test for it. The change to `actioncable/lib` was merged as the model had checked it. With it `NoLeak` holds with rejections and unsubscribes (`no_leak` and `async_no_leak`).
+
+**Since #59969:**
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant W as worker thread
+  participant E as @serial_execution<br/>on the streamer executor
+  participant M as SubscriberMap
+  W->>E: stream_from: @serial_execution.post(@executor) { add_subscriber }
+  W->>E: stop_all_streams: @serial_execution.post(@executor) { remove_subscriber }
+  E->>M: add_subscriber: @subscribers[channel] << subscriber
+  E->>M: remove_subscriber: @subscribers.delete channel
+  Note over E,M: one task at a time, in the order of the posts
+```
 
 **Ruby.** No test here is for the leak: #59969 has its own, with an executor that runs the newest task first. They were run on `1a2f7b3483a`, the merge of #59969, and on `49ed62d584f`, its parent. `test/channel/rejection_test.rb`, `subscriber_map_test.rb` and `subscription_adapter/redis_test.rb` pass on the first. On the second, two tests of the rejection test fail and one test of each of the other two, each with the subscriber left in the map.
 
@@ -278,6 +466,34 @@ A channel with several callbacks pending across a reconnect got one acknowledgem
 
 **Fix.** [#59023](https://github.com/rails/rails/pull/59023) has `Listener#resubscribe` drop the callbacks of the channels that have no subscriber, and merge the callbacks of each other channel into one entry, which the one acknowledgement runs. The listener posts each callback of that entry.
 
+`before_59023`, with subscription 1 that leaves and subscription 2 that stays, both of one channel:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant T as streamer tasks<br/>add_subscriber, remove_subscriber
+  participant L as listener thread
+  participant R as Redis
+  T->>T: add_channel for 1:<br/>@subscribe_callbacks[channel] is [1]
+  L--xR: the connection drops
+  T->>T: remove_subscriber for 1: the channel<br/>leaves @subscribers, the callback stays
+  T->>T: add_channel for 2:<br/>@subscribe_callbacks[channel] is [1, 2]
+  L->>L: reset, retry_connecting?, and it connects again
+  alt before #35;59023
+    L->>R: resubscribe: one SUBSCRIBE for the channel
+    R-->>L: one acknowledgement
+    L->>T: callbacks.shift: posts the callback of 1
+    rect rgb(255, 225, 225)
+      Note over T,L: ✗ Confirmed: 2 stays and is never confirmed
+    end
+  else since #35;59023
+    L->>L: resubscribe: @subscribe_callbacks[channel] is [[1, 2]]
+    L->>R: one SUBSCRIBE for the channel
+    R-->>L: one acknowledgement
+    L->>T: posts each callback of the entry: 2 is confirmed
+  end
+```
+
 **What the model found in its first version.** The model was written with the first version of #59023, which did that in `Listener#reset`. There, a subscriber that leaves while the listener sleeps in `retry_connecting?` removes its channel after the callbacks were dropped, and its callback stayed: the same bug, in the window where a client is most likely to leave, since its stream is silent. The merged version does it in `resubscribe`, once the listener is connected again, so it sees every subscriber that left while it was away. With it `Confirmed` holds with unsubscribes at any time and two drops (`confirmed_after_drops`).
 
 `before_59023_in_backoff` replays the code before #59023, where the shortest trace needs no unsubscribe in the backoff.
@@ -288,6 +504,27 @@ A channel with several callbacks pending across a reconnect got one acknowledgem
 
 `before_59043` is [#58939](https://github.com/rails/rails/issues/58939): the listener gave up once its `reconnect_attempts` ran out, a new channel started another thread, and the channels the first one had were never sent to Redis.
 
+**Before #59043,** `before_59043`, with `reconnect_attempts: 1`:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant T as streamer tasks<br/>add_subscriber
+  participant L as listener thread
+  participant N as the thread<br/>that replaces it
+  participant R as Redis
+  T->>L: add_channel "a": Thread.new,<br/>@when_connected << SUBSCRIBE a
+  L--xR: ConnectionError: Redis is unreachable
+  L->>L: reset: @when_connected.clear,<br/>retry_connecting?, when_connected { resubscribe }
+  L--xR: ConnectionError again
+  L->>L: reset, and retry_connecting? is false:<br/>the thread ends
+  T->>N: add_channel "b": ensure_listener_running<br/>replaces the dead thread
+  N->>R: SUBSCRIBE _action_cable_internal, SUBSCRIBE b
+  rect rgb(255, 225, 225)
+    Note over N,R: ✗ Listening: "a" has a subscriber,<br/>and Redis is never sent SUBSCRIBE a
+  end
+```
+
 `before_59043_gives_up` is what the review of #59043 found: a listener that gave up stays dead until a channel that has no subscriber yet is subscribed. Until then no broadcast arrives, and a subscriber of a channel the listener tracks is confirmed all the same.
 
 `before_59043_shutdown_after_drop`: the `UNSUBSCRIBE` of a shutdown is written to a connection that drops before Redis answers it. The listener connected again and resubscribed, and nothing told it to stop: `Thread.pass while @thread.alive?` spun forever.
@@ -296,6 +533,53 @@ A channel with several callbacks pending across a reconnect got one acknowledgem
 
 - The first has `ensure_listener_running`, when it replaces a dead thread, forget the client and queue a `resubscribe`.
 - The second has the listener never give up: once the schedule of `reconnect_attempts` is used up it keeps retrying, waiting 1, 2, 4, 8, 16 and then 30 seconds, with 20% of jitter. So that a shutdown can still end it, `shutdown` sets `@stopping` under `@subscription_lock` and broadcasts `@stopped`, and `retry_connecting?` reads `@stopping` before it waits, under the lock before the wait on `@stopped`, and after it.
+
+**Since #59043,** the same outage:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant T as streamer tasks<br/>add_subscriber
+  participant L as listener thread
+  participant R as Redis
+  T->>L: add_channel "a": Thread.new,<br/>@when_connected << SUBSCRIBE a
+  L--xR: ConnectionError: Redis is unreachable
+  L->>L: reset: @when_connected.clear
+  loop until Redis is back, also once reconnect_attempts is used up
+    L->>L: retry_connecting?: wait_to_reconnect(delay),<br/>then when_connected { resubscribe }, retry
+  end
+  T->>T: add_channel "b":<br/>@when_connected << SUBSCRIBE b
+  L->>R: SUBSCRIBE _action_cable_internal
+  L->>R: resubscribe: SUBSCRIBE a, b
+  Note over T,L: a thread that died for another reason is replaced<br/>by one that has resubscribe in @when_connected too
+```
+
+The shutdown after a drop, `before_59043_shutdown_after_drop`:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant S as restart thread<br/>Listener#35;shutdown
+  participant L as listener thread
+  participant R as Redis
+  L--xR: the connection drops
+  alt before #35;59043
+    S--xR: UNSUBSCRIBE, which is lost
+    S->>S: Thread.pass while @thread.alive?
+    L->>L: reset, retry_connecting? is true
+    L->>R: connects again, resubscribe
+    rect rgb(255, 225, 225)
+      Note over S,L: ✗ ShutdownEnds: nothing tells<br/>the listener to stop
+    end
+  else since #35;59043
+    Note over S: holds @subscription_lock
+    S->>L: @stopping = true, @stopped.broadcast
+    S--xR: UNSUBSCRIBE, which is lost
+    Note over S: holds no lock
+    L->>L: reset, retry_connecting?:<br/>return false if @stopping
+    L-->>S: the thread ends, and shutdown returns
+  end
+```
 
 With both, `StaysListening` holds with drops and an outage (`drop`, `never_gives_up`), and `Listening` too. Since #59043 the listener reads `@stopping` in `retry_connecting?` and ends, which closes the shutdown after a drop. The model also has that write raising in `shutdown`, which then does not wait.
 
@@ -321,6 +605,90 @@ With both, `StaysListening` holds with drops and an outage (`drop`, `never_gives
 - **`before_60422_shutdown_while_connecting`:** the same error without any drop. The listener had written `@subscribed_client` and not yet emptied `@when_connected`, where the `SUBSCRIBE` of the first channel waited. `shutdown` found a client, sent `UNSUBSCRIBE` and set `@subscribed_client` to `nil`, and the block of that channel then called it.
 - **`before_60422_shutdown_then_subscribe`**, which this work found: a shutdown at any moment, while a task of the executor is still queued. The shutdown's `UNSUBSCRIBE` ends the listener, and an `add_subscriber` of a channel without subscribers then runs `ensure_listener_running`, which replaces the dead thread with a new one, and since #59043 clears `@stopping`. `Thread.pass while @thread.alive?` reads `@thread` each time, and spins on the new thread, which never ends. It is on `81294c50497` too, which replaced a dead thread already.
 
+**Before #60422.** `before_60422_when_connected`, the first subscribe of a process:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant T as streamer task<br/>add_subscriber
+  participant L as listener thread<br/>Listener#35;listen
+  participant R as Redis
+  Note over T: holds @sync and @subscription_lock
+  T->>L: ensure_listener_running: Thread.new
+  T->>T: when_connected: @subscribed_client is nil
+  Note over L: holds no lock
+  L->>L: @subscribed_client = pubsub_client
+  L->>R: SUBSCRIBE _action_cable_internal
+  L->>L: @when_connected is empty: on to next_event
+  rect rgb(255, 225, 225)
+    T->>T: @when_connected << the SUBSCRIBE
+    Note over T,R: ✗ Listening: nothing looks at @when_connected<br/>until the connection drops
+  end
+```
+
+`before_60422_sentinel`, a subscriber that leaves while the listener connects:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant T as streamer tasks<br/>add_subscriber, remove_subscriber
+  participant L as listener thread<br/>Listener#35;listen
+  participant R as Redis
+  T->>T: add_channel: @subscribed_client is nil,<br/>@when_connected << SUBSCRIBE channel
+  Note over L: holds no lock
+  L->>L: @subscribed_client = pubsub_client
+  Note over T: remove_subscriber, holds @sync and @subscription_lock
+  T->>R: remove_channel: there is a client,<br/>UNSUBSCRIBE channel
+  R-->>L: unsubscribe, with a count of 0
+  L->>R: SUBSCRIBE _action_cable_internal
+  L->>R: @when_connected.shift.call: SUBSCRIBE channel
+  rect rgb(255, 225, 225)
+    L->>L: next_event: the unsubscribe with 0, break
+    Note over L,R: ✗ StaysListening: the thread ends,<br/>with no outage
+  end
+```
+
+`before_60422_shutdown_during_reconnect`, a shutdown as the listener comes back from `retry_connecting?`:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant S as restart thread<br/>Listener#35;shutdown
+  participant L as listener thread
+  participant R as Redis
+  L->>L: retry_connecting? returns true:<br/>@stopping is not set yet
+  Note over S: holds @subscription_lock
+  S->>S: @stopping = true
+  S->>S: when_connected: no client,<br/>@when_connected << its block
+  Note over S: holds no lock
+  L->>L: when_connected { resubscribe }:<br/>@when_connected << resubscribe, retry
+  L->>R: connects, SUBSCRIBE _action_cable_internal
+  L->>R: the block of the shutdown: UNSUBSCRIBE,<br/>@subscribed_client = nil
+  rect rgb(255, 225, 225)
+    L->>L: resubscribe: @subscribed_client.call
+    Note over L,R: ✗ NoCrash: NoMethodError,<br/>raised in the main thread too
+  end
+```
+
+`before_60422_shutdown_then_subscribe`, a shutdown while an `add_subscriber` is queued:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant S as restart thread<br/>Listener#35;shutdown
+  participant T as streamer task<br/>add_subscriber
+  participant L as listener thread
+  participant N as the thread<br/>that replaces it
+  S->>L: @stopping = true, UNSUBSCRIBE
+  L->>L: next_event: the unsubscribe with 0,<br/>the thread ends
+  Note over T: holds @sync and @subscription_lock
+  T->>N: ensure_listener_running replaces the dead thread:<br/>@thread = Thread.new, @stopping = false
+  rect rgb(255, 225, 225)
+    S->>N: Thread.pass while @thread.alive?
+    Note over S,N: ✗ ShutdownEnds: it reads @thread each time,<br/>and the new thread never ends
+  end
+```
+
 **Fix.** [#60422](https://github.com/rails/rails/pull/60422) is the three designs this model checked, reusing the flag of #59043:
 
 | Design | Constant | Ruby | Closes |
@@ -328,6 +696,82 @@ With both, `StaysListening` holds with drops and an outage (`drop`, `never_gives
 | the connect under the locks | `ConnectsLocked = "sync"` | `Listener#listen` takes `@sync` and then `@subscription_lock`, returns if `@stopping` is set, subscribes to `INTERNAL_CHANNEL`, writes `@subscribed_client` and empties `@when_connected`, and leaves both. `resubscribe`, which runs there, takes no lock | `before_60422_when_connected`, `_when_connected_unsubscribe`, `_sentinel`, `_shutdown_while_connecting` |
 | the callbacks under the lock | `LocksCallbacks` | the listener shifts, tests and deletes under `@subscription_lock`, and posts the callbacks once it has left it | `before_60422_callbacks` |
 | shutdown by the flag | `Stops = "flag"` | `Listener#shutdown`, under `@subscription_lock`, sets #59043's `@stopping`, broadcasts `@stopped`, sends `UNSUBSCRIBE` only if there is a client, rescuing `ConnectionError`, and joins the thread it read there. The listener reads `@stopping` before each `next_event`, which returns after 60 seconds without an event | `before_60422_shutdown_during_reconnect`, `_shutdown_then_subscribe` |
+
+**Since #60422.** The connect under the locks, which closes the first two above. The task and the listener each wait for `@sync`, so either the SUBSCRIBE is queued before the listener empties `@when_connected`, or `add_channel` finds a client:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant T as streamer task<br/>add_subscriber
+  participant L as listener thread<br/>Listener#35;listen
+  participant R as Redis
+  Note over T: holds @sync and @subscription_lock
+  T->>L: ensure_listener_running: Thread.new
+  L->>L: @sync.synchronize: waits
+  T->>T: when_connected: @subscribed_client is nil,<br/>@when_connected << the SUBSCRIBE
+  Note over T: holds no lock
+  Note over L: holds @sync and @subscription_lock
+  L->>L: return if @stopping
+  L->>R: SUBSCRIBE _action_cable_internal
+  L->>L: @subscribed_client = pubsub_client
+  L->>R: @when_connected.shift.call: SUBSCRIBE channel
+  Note over L: holds no lock
+  L->>R: until @stopping: next_event(60)
+```
+
+The callbacks under the lock, `before_60422_callbacks`. Subscription 1 has left, the acknowledgement of its SUBSCRIBE is still to be read, and subscription 2 comes:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant T as streamer task<br/>add_subscriber for 2
+  participant L as listener thread
+  participant R as Redis
+  R-->>L: next_event: the acknowledgement for 1
+  alt before #35;60422
+    L->>L: callbacks.shift, and posts it
+    L->>L: callbacks.empty? is true
+    Note over T: holds @sync and @subscription_lock
+    T->>T: @subscribe_callbacks[channel] << the callback of 2
+    T->>R: SUBSCRIBE channel
+    Note over T: holds no lock
+    L->>L: @subscribe_callbacks.delete(chan)
+    rect rgb(255, 225, 225)
+      R-->>L: the acknowledgement for 2: no callback
+      Note over T,L: ✗ Confirmed: 2 is never confirmed
+    end
+  else since #35;60422
+    Note over L: holds @subscription_lock
+    L->>L: pending.shift, and<br/>@subscribe_callbacks.delete(chan) if pending.empty?
+    Note over L: holds no lock
+    L->>T: @executor.post(&callback)
+    Note over T: holds @sync and @subscription_lock
+    T->>T: @subscribe_callbacks[channel] << the callback of 2
+    T->>R: SUBSCRIBE channel
+    R-->>L: the acknowledgement for 2: its callback is posted
+  end
+```
+
+The shutdown by the flag, with the listener where `before_60422_shutdown_during_reconnect` has it:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant S as restart thread<br/>Listener#35;shutdown
+  participant L as listener thread
+  participant R as Redis
+  L->>L: retry_connecting? returns true:<br/>@stopping is not set yet
+  Note over S: holds @subscription_lock
+  S->>S: @stopping = true, @stopped.broadcast
+  S->>S: no @subscribed_client: no UNSUBSCRIBE,<br/>and nothing added to @when_connected
+  Note over S: holds no lock
+  S->>L: thread.join
+  L->>L: when_connected { resubscribe }, retry
+  L->>R: connects
+  Note over L: holds @sync and @subscription_lock
+  L->>L: listen: return if @stopping
+  L-->>S: the thread ends, and shutdown returns
+```
 
 **The lock order** is `@sync` and then `@subscription_lock`, in `add_subscriber` and `remove_subscriber`, and in `listen`. The listener takes `@subscription_lock` alone for a callback and in `wait_to_reconnect`, and `shutdown` takes it alone and joins outside it. Nothing takes `@sync` while it holds `@subscription_lock`.
 
@@ -357,6 +801,25 @@ The model checked these before #60422 was written. Each is the code before #6042
 - **`fix_flag_while_connecting`:** the shutdown by the flag needs the connect under the locks. Without it, a shutdown between the listener's write of `@subscribed_client` and the end of its loop over `@when_connected` still ends the thread with `NoMethodError`.
 - **`fix_guard`:** a guard in `resubscribe` closed the `NoMethodError` and left the shutdown that never returned, before #59043. With #59043's reads of `@stopping` it closes both shutdowns after a drop, but not the one while the listener connects.
 
+`fix_lock_settle`, why `listen` takes `@sync` first:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant T as streamer task<br/>remove_subscriber
+  participant L as listener thread<br/>Listener#35;listen
+  Note over L: holds @subscription_lock
+  L->>L: @subscribed_client = pubsub_client
+  Note over T: holds @sync
+  T->>T: @subscribers.delete channel
+  L->>L: @when_connected.shift.call: resubscribe
+  rect rgb(255, 225, 225)
+    L->>T: @sync.synchronize: waits for the task
+    T->>L: remove_channel: @subscription_lock.synchronize<br/>waits for the listener
+    Note over T,L: ✗ Settles: neither ends
+  end
+```
+
 ### #60441: a subscribe that reached the adapter once it was shut down started a listener that nothing ended
 
 `before_60441`: `Listener#shutdown` has returned, and an `add_subscriber` of a channel without subscribers runs. `add_channel` calls `ensure_listener_running`, which started a thread if there never was one, or replaced the dead one and cleared `@stopping`. The new thread connected to Redis and subscribed (`before_60441_subscription`, `before_60441_subscribe`). `Server#restart` had dropped the adapter by then, so nothing shut that listener down again.
@@ -374,6 +837,37 @@ Two paths reached it on `00014aad7de`, where the model found it, both through `S
 - `Redis#shutdown` calls it on a listener it creates if it has none;
 - `add_channel` and `remove_channel` return once `@stopping` is set, under `@subscription_lock`;
 - `ensure_listener_running` no longer clears it.
+
+`before_60441`, a shutdown that finds no thread while an `add_subscriber` is queued:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant S as restart thread<br/>Listener#35;shutdown
+  participant T as streamer task<br/>add_subscriber
+  participant L as listener thread
+  participant R as Redis
+  Note over T: holds @sync
+  T->>T: @subscribers[channel] << subscriber
+  alt before #35;60441
+    Note over S: holds @subscription_lock
+    S->>S: return if @thread.nil?
+    Note over T: holds @sync and @subscription_lock
+    rect rgb(255, 225, 225)
+      T->>L: add_channel: ensure_listener_running, Thread.new
+      Note over T,L: ✗ StaysShutDown
+      L->>R: SUBSCRIBE _action_cable_internal, SUBSCRIBE channel
+      Note over L,R: ✗ NoSubscribeAfterShutdown, NoSubscriptionLeft
+    end
+  else since #35;60441
+    Note over S: holds @subscription_lock
+    S->>S: @stopping = true, @stopped.broadcast
+    S->>S: return if @thread.nil?
+    Note over T: holds @sync and @subscription_lock
+    T->>T: add_channel: return if @stopping
+    Note over T,L: no thread, no callback, no SUBSCRIBE
+  end
+```
 
 A subscribe after the shutdown starts nothing: the subscriber is added to `@subscribers` of an adapter the server has dropped, and the confirmation of a channel without subscribers is never sent. Raising instead would change nothing a client sees: the task runs in the executor, or in `SerializedExecution` when the executor rejects it, and both rescue and log at debug level.
 
@@ -402,9 +896,43 @@ Two changes to it each break `StaysShutDown`, checked once before it was written
 
 `before_60442`: `Server#restart` called `@executor.shutdown` and then `@pubsub.shutdown`. In between the listener still ran. When it read an acknowledgement or a message there, it posted the confirmation or the `invoke_callback` to an executor that rejected it: `RejectedExecutionError`, which the thread does not rescue, raised in the main thread by `abort_on_exception`. The window was two statements wide, and `Concurrent::ThreadPoolExecutor#shutdown` does not wait.
 
+**Before #60442:**
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant S as restart thread<br/>Server#35;restart
+  participant X as streamer executor
+  participant L as listener thread
+  participant R as Redis
+  S->>X: @executor.shutdown
+  R-->>L: next_event: an acknowledgement, or a message
+  rect rgb(255, 225, 225)
+    L-xX: @executor.post
+    Note over X,L: ✗ NoCrash: RejectedExecutionError,<br/>raised in the main thread too
+  end
+  S->>L: @pubsub.shutdown
+```
+
 Measured once on `00014aad7de` with the server's own executor, for a listener that a late subscribe had started: the main thread got `Concurrent::RejectedExecutionError`, and Redis still had the connection subscribed to the channel and to `_action_cable_internal`.
 
 **Fix.** [#60442](https://github.com/rails/rails/pull/60442) is the design the model had checked as `Restart = "adapter"`, merged as it was: `Server#restart` shuts the adapter down, which joins the listener, and then the executor.
+
+**Since #60442:**
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant S as restart thread<br/>Server#35;restart
+  participant X as streamer executor
+  participant L as listener thread
+  participant R as Redis
+  S->>L: @pubsub.shutdown: @stopping = true, UNSUBSCRIBE
+  R-->>L: next_event: an acknowledgement, or a message
+  L->>X: @executor.post
+  L-->>S: the thread ends, and thread.join returns
+  S->>X: @executor.shutdown
+```
 
 Neither pull request closes the other's finding. The order alone still had the listener that a late subscribe started, and that listener posted to the executor `Server#restart` shut down after the adapter (`before_60441_restart`). A listener that stays stopped still posted between the two shutdowns (`before_60442`, `before_60442_shutdown_anytime`). With both, `NoCrash` holds in every configuration of current main that has a shutdown.
 
@@ -426,6 +954,33 @@ The same holds for a channel whose subscriber was confirmed before a shutdown th
 The paths to it are the two of #60441: an `add_subscriber` still queued in the executor when the server restarts, and one that reaches the old adapter after it. `Server#restart` closes every connection first, and `Socket#transmit` returns when the WebSocket is not alive, so the confirmation of a connection it closed is not sent. A connection that is added while `Server#restart` runs, after `each_connection` and before `connections_map.clear`, is not closed: one of its channels that read `pubsub` before the restart and subscribes after it would be confirmed for a stream that never gets a broadcast. That is read from the code, and not reproduced.
 
 **Fix.** [#60450](https://github.com/rails/rails/pull/60450) is the design the model had checked as `"guard"` of `Forgets`, and its change to `actioncable/lib` is that design: `Listener#add_subscriber` wraps the success callback in `-> { on_success.call unless @stopping }`, with no lock, and leaves `@subscribers` as it is. Every configuration of current main with the Redis adapter has it. With it `NoConfirmationAfterShutdown` is among the properties of the configurations with a shutdown at any moment (`shutdown_anytime`, `shutdown_then_subscribe`, `no_confirmation_after_shutdown`, `leaves_shutdown`).
+
+`before_60450`, the twelve states above, with subscriptions 1 and 2 of one channel:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant S as restart thread<br/>Listener#35;shutdown
+  participant T as streamer tasks<br/>add_subscriber for 1, then for 2
+  participant W as worker thread of 2
+  participant C as client of 2
+  Note over T: for 1, holds @sync
+  T->>T: @subscribers[channel] << subscriber 1
+  S->>S: @stopping = true, and return: no thread
+  T->>T: add_channel: return if @stopping
+  Note over T: for 2, holds @sync
+  T->>T: @subscribers[channel] << subscriber 2:<br/>the channel is there, no add_channel
+  alt before #35;60450
+    T->>T: on_success.call: the counter goes to 0
+    rect rgb(255, 225, 225)
+      W->>C: ensure_confirmation_sent: confirm_subscription
+      Note over W,C: ✗ NoConfirmationAfterShutdown
+    end
+  else since #35;60450
+    T->>T: on_success.call unless @stopping:<br/>the counter stays at 1
+    W->>W: ensure_confirmation_sent:<br/>defer_subscription_confirmation? is true
+  end
+```
 
 **What it promises** is about the subscribers added after the shutdown, and no more. A subscription whose `add_subscriber` ran before `Listener#shutdown` returned can still be sent its confirmation after it, on current main and with the other design (`sent_after_shutdown`, `sent_after_shutdown_one_stream`, `fix_forgets_sent_late`):
 
@@ -477,6 +1032,29 @@ What a subscribe did once `shutdown` had returned depended on whether the adapte
 - **`before_60472_restart`: that listener then ended with an error in the main thread.** Its thread posts the confirmation of the `LISTEN` to the executor, which `Server#restart` shut down after the adapter: `RejectedExecutionError`, in a thread with `abort_on_exception`. Thirteen states. This is the finding of #60442 again, which the order of #60442 does not close for a listener that starts after the shutdown, as it did not for Redis before #60441 (`before_60441_restart`).
 - **`before_60472_confirmation`: the shutdown ended a listener.** The thread is dead, and `add_channel` and `remove_channel` pushed to a queue nothing reads: a subscriber of a channel without subscribers was never confirmed, and nothing started. But `SubscriberMap#add_subscriber` calls the success callback itself for a channel that is still in `@subscribers`, so a subscriber added to a channel that still had one was confirmed, although nothing listened. This is the finding #60450 closed for Redis. The shortest trace is seventeen states and goes through the first case, with two subscribers of one stream; the Ruby test has the other, a subscriber that was confirmed before a shutdown that ended the thread.
 
+**Before #60472,** `before_60472` and `before_60472_subscribe`, a first subscribe that races the shutdown:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant W as worker thread<br/>PostgreSQL#35;subscribe
+  participant S as restart thread<br/>PostgreSQL#35;shutdown
+  participant L as listener thread
+  participant P as PostgreSQL
+  W->>W: PostgreSQL#35;listener: @listener is nil
+  Note over W: holds @mutex
+  W->>L: Listener.new: Thread.new
+  S->>S: @listener.shutdown if @listener:<br/>it is nil, return
+  rect rgb(255, 225, 225)
+    Note over S,L: ✗ StaysShutDown
+    W->>W: @listener is written
+    Note over W: holds no lock
+    W->>L: add_subscriber, add_channel:<br/>@queue.push([:listen, channel, on_success])
+    L->>P: LISTEN channel
+    Note over L,P: ✗ NoSubscribeAfterShutdown, NoSubscriptionLeft
+  end
+```
+
 Without a subscribe after the shutdown every property held, and `ShutdownEnds`, `Settles` and `ShutdownReturns` held with one: `wait_for_notify(1)` returns after a second without a notification and the thread reads the queue again, and nothing replaces it, so `Thread.pass while @thread.alive?` ends.
 
 **Fix.** The model had checked two designs, each a stopped state with the guard of #60450, which differ in where the state is. They are the values of `PgStops`:
@@ -493,6 +1071,26 @@ Without a subscribe after the shutdown every property held, and `ShutdownEnds`, 
 - `Listener#shutdown` sets `@stopping` and reads `@thread` under `@lock`, returns without a thread, and waits for the one it read;
 - `add_subscriber` wraps the callback in `-> { on_success.call unless @stopping }`;
 - `PostgreSQL#shutdown` is `listener.shutdown`.
+
+**Since #60472,** the same race:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant W as worker thread<br/>PostgreSQL#35;subscribe
+  participant S as restart thread<br/>PostgreSQL#35;shutdown
+  participant T as streamer task<br/>add_subscriber
+  W->>W: PostgreSQL#35;listener: @listener is nil
+  Note over W: holds @mutex
+  W->>W: Listener.new, which starts no thread
+  S->>S: listener.shutdown: waits for @mutex,<br/>and gets that listener
+  Note over S: holds @lock
+  S->>S: @stopping = true, @thread is nil: return
+  W->>T: posts add_subscriber
+  Note over T: holds @sync and @lock
+  T->>T: add_channel: return if @stopping
+  Note over S,T: no thread, no connection, no LISTEN
+```
 
 Nothing else in `actioncable/lib` changed since `68048325dc1`. Every configuration of current main with the PostgreSQL adapter has it.
 
@@ -553,6 +1151,60 @@ The second, `682527797cf`, is the design the model had checked for the timeout t
 
 The backports to 8-1-stable and 8-0-stable have the `SubscriberMap` part alone, `"forget"`. The model is of main, whose Redis listener they do not have, and checks neither.
 
+`before_60480`, a `Thread.new` that raises for subscription 1, and subscription 2 of the same channel:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant T as streamer tasks<br/>add_subscriber for 1, then for 2
+  participant R as Redis
+  participant C as client of 2
+  Note over T: for 1, holds @sync
+  T->>T: @subscribers[channel] << subscriber 1
+  T->>T: add_channel: Thread.new raises ThreadError
+  alt before #35;60480
+    Note over T: for 2, holds @sync
+    T->>T: @subscribers[channel] << subscriber 2:<br/>the channel is there, no add_channel
+    rect rgb(255, 225, 225)
+      T->>C: on_success.call: confirm_subscription
+      Note over T,C: ✗ ConfirmedListens: nothing has<br/>subscribed to the channel
+    end
+  else since #35;60480
+    T->>T: rescue Exception:<br/>@subscribers.delete channel, raise
+    Note over T: for 2, holds @sync
+    T->>T: @subscribers[channel] << subscriber 2:<br/>a new channel
+    T->>R: add_channel: Thread.new, and the SUBSCRIBE
+    T->>C: confirm_subscription, once Redis<br/>has acknowledged the SUBSCRIBE
+  end
+```
+
+`before_60480_timeout`, a SUBSCRIBE whose write times out for subscription 1, with a listener that is connected:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant T as streamer tasks<br/>add_subscriber for 1, then for 2
+  participant R as Redis
+  participant C as client of 2
+  Note over T: for 1, holds @sync and @subscription_lock
+  T->>T: @subscribe_callbacks[channel] << on_success
+  T--xR: SUBSCRIBE: WriteTimeoutError,<br/>and the connection stays open
+  alt before #35;60480
+    Note over T: for 2, holds @sync
+    T->>T: @subscribers[channel] << subscriber 2:<br/>the channel is there, no add_channel
+    rect rgb(255, 225, 225)
+      T->>C: on_success.call: confirm_subscription
+      Note over T,C: ✗ ConfirmedListens: Redis was<br/>never sent the SUBSCRIBE
+    end
+  else since #35;60480
+    T->>T: rescue TimeoutError:<br/>@subscribe_callbacks[channel].pop, raise
+    T->>T: rescue Exception:<br/>@subscribers.delete channel, raise
+    Note over T: for 2, holds @sync and @subscription_lock
+    T->>R: a new channel: add_channel, SUBSCRIBE
+    T->>C: confirm_subscription, once Redis<br/>has acknowledged the SUBSCRIBE
+  end
+```
+
 Every configuration of current main has the fix, and those of `Thread.new` and of a timeout hold: with drops, an outage, rejections, unsubscribes, a shutdown at any moment and `Settles`. So #60480 closes the finding and composes with the stopped state of #60441, the guard of #60450, the locks and the flag of #60422 and the order of #59969.
 
 The subscriber whose write timed out is lost, as with any `add_channel` that raises: it is not confirmed and not subscribed, and the next subscriber of the channel adds it. The map half alone is enough for the PostgreSQL adapter, whose `add_channel` only starts the thread and pushes to a queue: `Thread.new` is all that can raise there, before the push.
@@ -577,6 +1229,24 @@ The subscriber whose write timed out is lost, as with any `add_channel` that rai
 **The design it was not.** `"close"`: the rescue also closes the client and forgets it, `@subscribed_client.close; @subscribed_client = nil`, under `@subscription_lock`. The listener's read then raises `ConnectionError` ("stream closed in another thread", measured with redis-client 0.31.0 against a Redis server), it resets, reconnects and subscribes again to every channel of `@subscribers`, and the subscriber is confirmed: no subscriber is lost (`AllConfirmed`).
 
 But it is not safe with redis-client as it is. `RedisClient::PubSub#next_event` tests `raw_connection` and then calls `raw_connection.read`, two reads without a lock, and `close` writes `nil` to it. A listener between the two calls `read` on `nil`, and `NoMethodError` is not rescued, so the thread ends with it, in the main thread too (`fix_close_crash`, 19 states; the exception was measured by closing the client between the two reads). `"reads_once"` is a `next_event` that reads its connection once, which redis-client does not have, and the design holds only with it.
+
+`fix_close_crash`:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant T as streamer task<br/>add_subscriber
+  participant L as listener thread<br/>RedisClient::PubSub#35;next_event
+  participant R as Redis
+  L->>L: raw_connection is not nil
+  Note over T: holds @sync and @subscription_lock
+  T--xR: SUBSCRIBE: WriteTimeoutError
+  T->>T: the rescue of "close": @subscribed_client.close,<br/>@subscribed_client = nil
+  rect rgb(255, 225, 225)
+    L->>L: raw_connection.read: raw_connection is nil
+    Note over T,L: ✗ NoCrash: NoMethodError,<br/>which the listener does not rescue
+  end
+```
 
 | Configuration | Meaning | Result |
 |---|---|---|
@@ -625,6 +1295,26 @@ The third test of `add_channel_raises_test.rb` asserts it for Redis, once it was
 Action Cable makes no promise about the order of the broadcasts to one stream, and rails/rails is documenting that they can arrive out of order. This is not a finding: `broadcast_order` and `async_broadcast_order` stay as what the model says about it.
 
 `SubscriberMap::Async#invoke_callback` posts one task for each subscriber and message to the executor, so two broadcasts to one stream may be transmitted to one client in either order, with both adapters. The serial executor of a connection orders only what goes through `perform_work`, which a stream with a callback of its own does and the default one does not. 8-1-stable posts `invoke_callback` to a pool of ten threads too. #59969 serializes `add_subscriber` and `remove_subscriber` and leaves `invoke_callback` as it is.
+
+`broadcast_order`:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant R as Redis
+  participant L as listener thread
+  participant X as streamer executor<br/>any of its threads
+  participant C as client
+  R-->>L: next_event: message 1
+  L->>X: invoke_callback: @executor.post
+  R-->>L: next_event: message 2
+  L->>X: invoke_callback: @executor.post
+  X->>C: message 2
+  rect rgb(255, 225, 225)
+    X->>C: message 1
+    Note over X,C: ✗ InOrder, which Action Cable does not promise
+  end
+```
 
 `broadcast_order_test.rb` asserts the documented behaviour and passes. It shows it with an executor that runs the newest task first, and counts it on the server's own executor: one of 20,000 broadcasts arrived before an earlier one in each of three runs, on Ruby 3.4.13.
 
