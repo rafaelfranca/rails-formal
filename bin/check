@@ -165,9 +165,10 @@ check active_record/interrupt Interrupt pool_main_backends                      
 check active_record/interrupt Interrupt main_no_flush_orphan                    violation NoOrphan
 check active_record/interrupt Interrupt main_no_flush_backends                  violation BackendsBounded
 check active_record/interrupt Interrupt main_no_flush_orphan_lock               violation OrphanNeverBlocks
-# open on main: a server that stops answering, and four interrupts around a COMMIT, which lose nothing more
+# open on main: a server that stops answering, and three and four interrupts before a COMMIT, which lose nothing more
 check active_record/interrupt Interrupt stalled_main                            violation NoCheckoutBehindStall
 check active_record/interrupt Interrupt stalled_main_raises                     violation NoTimeoutBehindStall
+check active_record/interrupt Interrupt main_three_interrupts_commit            violation CommitReachesTransaction
 check active_record/interrupt Interrupt main_four_interrupts_commit             violation CommitReachesTransaction
 # rails/rails#59172, which is open: the wait stays, and no longer raises
 check active_record/interrupt Interrupt stalled_59172_waits                     violation NoCheckoutBehindStall
