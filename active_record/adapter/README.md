@@ -262,7 +262,7 @@ Every configuration of current main has `verify!` in a dirty transaction.
 
 ### A query of `configure_connection` reconnects inside `reconnect!`
 
-`before_59567`: the server accepts every connect and drops the first query on the new connection, as a pooler can. That query is sent by `configure_connection`, inside `reconnect!`. It found `reconnect_can_restore_state?` true, so it called `verify!` and `reconnect!` itself, with a retry budget of its own, and the query of that `configure_connection` did the same. No budget ran out, and the call ended in `SystemStackError`.
+`before_59567`: the server accepts every connect and drops the first query on the new connection, as a pooler can. That query is sent by `configure_connection`, inside `reconnect!`. On `a2aca560779` the PostgreSQL adapter sends one with `allow_retry`: `configure_connection` ends with `schema_search_path`, which sends `SHOW search_path` through `query_value` when the server did not report `search_path` at the login, and `query_rows` there has `allow_retry: true`. The `SET` commands before it have `allow_retry: false`, and so has the one `SET` of the MySQL adapters. The SQLite adapter sends no query: it sets its pragmas on the raw connection. A query without `allow_retry` that is dropped there raises to the `reconnect!` that is configuring, which retries within its own budget, so it takes the query with `allow_retry` to nest. It found `reconnect_can_restore_state?` true, so it called `verify!` and `reconnect!` itself, with a retry budget of its own, and the query of that `configure_connection` did the same. No budget ran out, and the call ended in `SystemStackError`.
 
 **Fix.** [#59567](https://github.com/rails/rails/pull/59567) makes `reconnect_can_restore_state?` false while `attempt_configure_connection` runs.
 
@@ -277,7 +277,7 @@ sequenceDiagram
   A->>A: materialize_transactions: the BEGIN calls<br/>ensure_connection_ready, connect!, verify!
   A->>S: reconnect!(restore_transactions: true):<br/>build_retry_budget, reconnect
   S-->>A: connected
-  A--xS: configure_connection: a query<br/>with allow_retry, dropped
+  A--xS: configure_connection: SHOW search_path,<br/>a query with allow_retry, dropped
   alt before #35;59567
     A->>A: attempt_retry, ensure_connection_ready:<br/>reconnect_can_restore_state? is true
     rect rgb(255, 225, 225)
@@ -605,7 +605,9 @@ One case raises on current main, and with every design but `bare_savepoint`: `be
 2. A `transaction(requires_new: true)` block inside it finds a clean, joinable parent, so it is a `RestartParentTransaction` and sends no `SAVEPOINT`. It rolls back, which restarts the parent: `ROLLBACK` and `BEGIN`, or `ROLLBACK AND CHAIN`.
 3. The server has no savepoint `first` any more, and `rollback_to_savepoint("first")` raises `StatementInvalid`.
 
-`before_60349_raises`: with a connection lost, the restore sent `BEGIN` and nothing for the savepoint, so the next `rollback_to_savepoint("first")` raised the same way.
+`before_60349_raises` checks `NoInternalError` alone. Its shortest trace, 35 states, loses no connection: it is the trace above, and the `StatementInvalid` of step 3 is the error.
+
+A lost connection reaches the same error. The restore sent `BEGIN` and nothing for the savepoint, so the next `rollback_to_savepoint("first")` raised the same way. The model has that trace only when the nested block is left out, with one transaction (`MaxTx = 1`), run once.
 
 In both cases the transaction itself was kept, and nothing was committed outside it: the application got an error, not a silent loss. The window was narrow. Any query after the `SAVEPOINT` dirties the transaction, as any before it does, so the savepoint had to be the first statement of the transaction, and the nested block or the lost connection had to come right after it.
 

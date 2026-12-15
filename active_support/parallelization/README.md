@@ -6,11 +6,11 @@ The parent process runs a DRb server, two forked workers take three tests from i
 
 ## Findings
 
-Five findings of this model are fixed. The model also replays #57052 and #59730.
+Five findings of this model are fixed. The model also replays #57053 and #59730.
 
 | Finding | Configuration | Fix | Ruby test | Fails on |
 |---|---|---|---|---|
-| A worker that dies during the shutdown leaves it waiting forever | `before_57052` | [#57052](https://github.com/rails/rails/pull/57052) | | |
+| A worker that dies during the shutdown leaves it waiting forever | `before_57052` | [#57053](https://github.com/rails/rails/pull/57053) | | |
 | A teardown that raises leaves the run passing | `before_59730` | [#59730](https://github.com/rails/rails/pull/59730) | | |
 | The shutdown waits forever for the tests of a worker that died | `before_60320`, `before_60320_stealing` | [#60320](https://github.com/rails/rails/pull/60320) | `dead_worker_pending_test.rb` | `2a50fce994f9` |
 | A worker that fails in its teardown without a `StandardError` leaves the run passing | `before_60323` | [#60323](https://github.com/rails/rails/pull/60323) | `teardown_silent_test.rb` | `a086b0e5cda8` |
@@ -146,7 +146,7 @@ In the first loop and in `wait_for_active_workers` the parent runs `reap_dead_wo
 
 | Fix | Constant | The code as it is | The code before |
 |---|---|---|---|
-| #57052 | `Reaps` | `TRUE` | `FALSE` |
+| #57053 | `Reaps` | `TRUE` | `FALSE` |
 | #59730 | `ReportsTeardown` | `TRUE` | `FALSE` |
 | #60320 | `DrainReaps` | `TRUE` | `FALSE` |
 | #60323 | `ExitStatus` | `"all"` | `"none"` |
@@ -261,7 +261,7 @@ With work stealing and every fault of `early_stop_report_fails` at once the prop
 
 | Configuration | The code before | Result |
 |---|---|---|
-| `before_57052` | #57052 | `WaitEnds` violated |
+| `before_57052` | #57053 | `WaitEnds` violated |
 | `before_59730` | #59730 | `Accounted` violated |
 | `before_60320`, `before_60320_stealing` | #60320 | `DrainEnds` violated |
 | `before_60323` | #60323 | `Accounted` violated |
@@ -334,7 +334,7 @@ sequenceDiagram
 
 `crash_unreported`: #60320 closes the distributor and leaves the tests in a dead worker's queue there. Without work stealing no living worker takes them, and nothing fails them.
 
-`crash_unreported`. In the trace both workers die before their first `pop`, so no test has a result; the run fails by their exit statuses:
+In the shortest trace both workers die before their first `pop`. No worker is left to take a test, so no test has a result, and the run fails by their exit statuses:
 
 ```mermaid
 sequenceDiagram
@@ -361,7 +361,7 @@ The tests of #60320 assert that, so it is a choice. The test the worker died in 
 
 `before_57052`: the queues are empty and closed, and `wait_for_active_workers` waits until every worker has called `stop_worker`. A worker that died never does. Only the sweep at the start of `Parallelization#shutdown` looked for dead workers, so one that died after it was waited for forever.
 
-**Fix.** [#57052](https://github.com/rails/rails/pull/57052) reaps in the loop.
+**Fix.** [#57053](https://github.com/rails/rails/pull/57053), merged as `09967838046c`, reaps in the loop. It fixes the issue [#57052](https://github.com/rails/rails/issues/57052), whose number the configuration has.
 
 `before_57052`, with every result recorded and both workers idle:
 
@@ -376,12 +376,12 @@ sequenceDiagram
   W->>W: w2 dies, idle
   P->>P: Server#35;shutdown: @distributor.pending? is false,<br/>@distributor.close
   W->>W: w1 dies before its pop returns nil
-  alt before #35;57052
+  alt before #35;57053
     rect rgb(255, 225, 225)
       P->>P: wait_for_active_workers: active_workers? is true,<br/>sleep 0.1, again and again
       Note over P,W: ✗ WaitEnds: no stop_worker will come
     end
-  else since #35;57052
+  else since #35;57053
     P->>P: reap_dead_workers: Process.waitpid(pid, Process::WNOHANG)<br/>returns both pids
     P->>P: remove_dead_workers: @active_workers.delete(worker_id),<br/>@worker_pids.delete(worker_id)
     P->>P: active_workers? is false: the loop ends
@@ -450,7 +450,7 @@ sequenceDiagram
 
 ### The shutdown waits forever for the tests of a worker that died
 
-`before_60320`: the first loop of `Server#shutdown` waited until the queues were empty, and did not look for dead workers; #57052 added that to the second loop only. A worker that died while its own queue still had a test left the shutdown waiting forever.
+`before_60320`: the first loop of `Server#shutdown` waited until the queues were empty, and did not look for dead workers; #57053 added that to the second loop only. A worker that died while its own queue still had a test left the shutdown waiting forever.
 
 With work stealing another worker takes those tests, and the wait was forever only once every worker was dead (`before_60320_stealing`).
 
@@ -674,7 +674,7 @@ A worker that stopped but whose process never ends would be waited for forever; 
 
 **`before_60363`: a hook that raises.** `Worker#start` rescues a `StandardError` of the `parallelize_setup` hooks and adds it to every result of that worker. An exception that is neither a `StandardError` nor an `Interrupt` goes past it: a `LoadError`, a `NotImplementedError` or a failed assertion (`Minitest::Assertion`). Before #60363 the worker ran its `ensure`, called `stop_worker` and exited with that exception. To the server it stopped; it did not die. `@worker_died` stayed false, and the first loop of `Server#shutdown` waited forever for the tests in that worker's queue.
 
-In the trace both workers raise in their hooks, stop and exit, and every test waits in its queue; one such worker is enough, as the Ruby test shows. With work stealing it took every worker raising that way (`before_60363_stealing`). An `exit` in the hook hung the shutdown the same way.
+In the trace one worker raises in its hook, stops and exits, and the test in its queue waits. The other worker runs its tests and stays idle. The Ruby test has one such worker too. With work stealing it took every worker raising that way (`before_60363_stealing`). An `exit` in the hook hung the shutdown the same way.
 
 It was not new in #60331: before it the server forgot the worker the same way. With #60331 the shutdown ended when the parent happened to register the worker after its `stop_worker`, since the reap then found the pid; the usual order is the other one.
 
