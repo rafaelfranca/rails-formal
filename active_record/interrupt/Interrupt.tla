@@ -1,14 +1,14 @@
 ----------------------------- MODULE Interrupt -----------------------------
 (* A query that an exception which is not a StandardError abandons, in
    ActiveRecord::ConnectionAdapters::AbstractAdapter, PostgreSQLAdapter and
-   ConnectionPool as of rails/rails 96a9114192cb, with the server's side of
+   ConnectionPool as of rails/rails d02ce181e085, with the server's side of
    each connection: a backend that goes on running the statement, in its
    transaction and with its lock, until the statement ends or is cancelled.
    rails/rails#60066 is the bug, and rails/rails#60105, merged as
    bd1d29a32690, the fix this model was used to check, with
-   rails/rails#60545, #60561 and #60562, merged as 599c887858bc,
-   2a215b2ee499 and 96a9114192cb. It also checks the cancel #60105 had at
-   6ad658931228 and left out, and a design. README.md maps actions to
+   rails/rails#60545, #60561, #60562 and #60564, merged as 599c887858bc,
+   2a215b2ee499, 96a9114192cb and d02ce181e085. It also checks the cancel
+   #60105 had at 6ad658931228 and left out. README.md maps actions to
    methods.
 
    Pool.tla has no adapter and Adapter.tla has one thread and no server, so
@@ -42,8 +42,8 @@
               PG::Connection#cancel, which waits for the server
    CancelLate a bounded cancel may also give up on a server that answers,
               but not within the deadline
-   Five changes this model was used to design, all merged: #60105 has A, B
-   and D, #60545 is C, #60562 is E, and #60561 widens B:
+   Six changes this model was used to design, all merged: #60105 has A, B
+   and D, #60545 is C, #60562 is E, #60564 is F, and #60561 widens B:
    FixA       rollback_savepoint_transaction cancels the statement in flight
               and reads its result before it asks active?
    FixB       the COMMIT of a transaction that sent statements is never sent
@@ -67,12 +67,14 @@
               attempt_configure_connection block, so while the rescue runs
               (Thread.handle_interrupt), and only for
               restore_transactions: true. "unmasked" has no mask
-   One more, for what they leave, in no pull request:
    FixF       a connection that a transaction block threw away is not
               connected again: throw_away! marks the adapter, and
               reconnect! raises ConnectionNotEstablished for one that is
-              marked. "masked" is pool.remove, the mark and disconnect!
-              with interrupts deferred until all three are done;
+              marked. "masked" is what #60564 merged: pool.remove, the mark
+              and disconnect! with interrupts deferred until all three are
+              done (Thread.handle_interrupt). It leaves the pinned
+              connection and one with a NullPool unmarked, and the model
+              has neither;
               "thrown" is the same without the mask, and "closed" is
               disconnect!, pool.remove, the mark without it.
               "invalidate" has no mark: the block invalidates the

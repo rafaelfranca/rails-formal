@@ -20,7 +20,7 @@ Each of those READMEs has diagrams of the Ruby the model stands for: the threads
 | [`active_record/pinned_lease`](active_record/pinned_lease/README.md) | the lease and pin protocol of `ConnectionPool`, as transactional system tests use it | `442cd549ef8`, where its Ruby test was run |
 | [`active_record/pool`](active_record/pool/README.md) | checkout, checkin, the reaper and the group operations of `ConnectionPool` | `49ed62d584f` |
 | [`active_record/adapter`](active_record/adapter/README.md) | queries, `verify!` and `reconnect!` of `AbstractAdapter`, with the `TransactionManager` | `0ee00c2d630e` |
-| [`active_record/interrupt`](active_record/interrupt/README.md) | a query abandoned by a timeout, in the adapter, the pool and the server's backends | `96a9114192cb` |
+| [`active_record/interrupt`](active_record/interrupt/README.md) | a query abandoned by a timeout, in the adapter, the pool and the server's backends | `d02ce181e085` |
 | [`active_support/parallelization`](active_support/parallelization/README.md) | the shutdown of the process executor of parallel tests | `e98e4d81f5f6` |
 | [`action_cable/pubsub`](action_cable/pubsub/README.md) | the Redis, PostgreSQL and async subscription adapters, and the confirmation of a stream | `6b44454ea38` |
 
@@ -33,7 +33,7 @@ A fixed finding stays in its model as a replay: a `before_*` configuration turns
 | `pinned_lease` | [#60182](https://github.com/rails/rails/pull/60182) | a unit of work in flight at unpin keeps a connection another thread can check out |
 | `pool` | [#60249](https://github.com/rails/rails/pull/60249), [#60256](https://github.com/rails/rails/pull/60256), [#60257](https://github.com/rails/rails/pull/60257), [#60258](https://github.com/rails/rails/pull/60258), [#60259](https://github.com/rails/rails/pull/60259), [#60262](https://github.com/rails/rails/pull/60262), [#60263](https://github.com/rails/rails/pull/60263), [#60268](https://github.com/rails/rails/pull/60268), [#58490](https://github.com/rails/rails/pull/58490), and three earlier commits | the same unpin in flight; an abandoned fiber keeps its connection; a checkout that was connecting when the pool is discarded; a checkout waiting for a connection under maintenance; a checkout waiting for a full pool when `remove` makes room during maintenance that stalls. [#59172](https://github.com/rails/rails/pull/59172), open, is checked as a design |
 | `adapter` | [#59567](https://github.com/rails/rails/pull/59567), [#60298](https://github.com/rails/rails/pull/60298), [#60301](https://github.com/rails/rails/pull/60301), [#60312](https://github.com/rails/rails/pull/60312), [#60315](https://github.com/rails/rails/pull/60315), [#60319](https://github.com/rails/rails/pull/60319), [#60330](https://github.com/rails/rails/pull/60330), [#60349](https://github.com/rails/rails/pull/60349), [#60351](https://github.com/rails/rails/pull/60351) | nothing |
-| `interrupt` | [#60105](https://github.com/rails/rails/pull/60105), with the three changes it merged with, [#60545](https://github.com/rails/rails/pull/60545), [#60561](https://github.com/rails/rails/pull/60561) and [#60562](https://github.com/rails/rails/pull/60562) | each reconnect leaves the abandoned statement running on the server; a connection thrown away and connected again, with a design the model holds with; the wait inside a transaction |
+| `interrupt` | [#60105](https://github.com/rails/rails/pull/60105), with the three changes it merged with, [#60545](https://github.com/rails/rails/pull/60545), [#60561](https://github.com/rails/rails/pull/60561), [#60562](https://github.com/rails/rails/pull/60562) and [#60564](https://github.com/rails/rails/pull/60564) | each reconnect leaves the abandoned statement running on the server; the wait inside a transaction |
 | `parallelization` | [#57053](https://github.com/rails/rails/pull/57053), [#59730](https://github.com/rails/rails/pull/59730), [#60320](https://github.com/rails/rails/pull/60320), [#60323](https://github.com/rails/rails/pull/60323), [#60331](https://github.com/rails/rails/pull/60331), [#60363](https://github.com/rails/rails/pull/60363) | with work stealing, a worker whose setup raised may record no result; the tests left in a dead worker's queue get no result |
 | `pubsub` | [#59751](https://github.com/rails/rails/pull/59751), [#59969](https://github.com/rails/rails/pull/59969), [#59023](https://github.com/rails/rails/pull/59023), [#59043](https://github.com/rails/rails/pull/59043), [#60422](https://github.com/rails/rails/pull/60422), [#60441](https://github.com/rails/rails/pull/60441), [#60442](https://github.com/rails/rails/pull/60442), [#60450](https://github.com/rails/rails/pull/60450), [#60472](https://github.com/rails/rails/pull/60472), [#60480](https://github.com/rails/rails/pull/60480) | nothing |
 
@@ -62,9 +62,9 @@ The second keeps the images in `OUT`.
 nix shell nixpkgs#tlaplus -c bin/check
 ```
 
-`bin/check` runs every configuration and compares the outcome (pass, or the property that is violated) with the expected one. It takes about half an hour on 12 cores, most of them the temporal properties of the `*_checkout_ends` configurations of the pool.
+`bin/check` runs the configurations and compares the outcome (pass, or the property that is violated) with the expected one. Configurations of more than a million states are checked once and left out of it; each model's README lists them with their results.
 
-Set `TLC_BIN` to use another TLC-compatible command, or a `tlc` you built yourself. With [manyan](https://github.com/soasme/manyan), `bin/check` takes about three and a half minutes:
+Set `TLC_BIN` to use another TLC-compatible command, or a `tlc` you built yourself. With [manyan](https://github.com/soasme/manyan) it is much faster, and it is the everyday check:
 
 ```sh
 TLC_BIN=manyan bin/check
@@ -130,7 +130,7 @@ Every model's README has the same sections, in this order, where it has somethin
 
 - **Findings:** each finding in one line, with its configuration, its fix and its Ruby test.
 - **The model:** what one step is, the Ruby each action stands for, and the properties.
-- **Configurations:** every configuration in `bin/check`, with what it allows and its result. "Holds, 93,100 states" is the number of distinct states TLC visits. "Violated in 15 states" is the length of the trace TLC reports.
+- **Configurations:** every configuration, with what it allows and its result, and a list of those checked once and not in `bin/check`. "Holds, 93,100 states" is the number of distinct states TLC visits. "Violated in 15 states" is the length of the trace TLC reports.
 - **Open findings** and **Replays:** the trace, the fix and the Ruby test of each.
 - **Not modelled:** the interleavings and callers the model leaves out.
 

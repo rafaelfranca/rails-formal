@@ -15,8 +15,9 @@
 # on its first parent, bda154313d6a, and passes on it. rails/rails#60561
 # merged as 2a215b2ee499: the one of two interrupts fails on 599c887858bc
 # and passes on it. rails/rails#60562 merged as 96a9114192cb: the two of a
-# connect fail on 2a215b2ee499 and pass on it. The last one is open, and
-# passes with designs.diff, which is in no pull request.
+# connect fail on 2a215b2ee499 and pass on it. rails/rails#60564 merged as
+# d02ce181e085: the last one fails on its first parent, b838d9f53831, and
+# passes on it.
 require_relative "postgresql_helper"
 
 class InterruptedTransactionTest < ActiveRecord::TestCase
@@ -220,10 +221,10 @@ class InterruptedTransactionTest < ActiveRecord::TestCase
     assert_empty ids, "a row written inside a block that rolled back was committed"
   end
 
-  # NoLeakedSocket, on main too: the rollback of the inner block is
-  # interrupted, so throw_away! removes the connection from the pool and
-  # closes it. The rollback of the outer block then connects it again, and
-  # nothing closes that socket.
+  # NoLeakedSocket, before rails/rails#60564: the rollback of the inner
+  # block is interrupted, so throw_away! removes the connection from the
+  # pool and closes it. The rollback of the outer block connected it again,
+  # and nothing closed that socket.
   def test_a_connection_thrown_away_by_an_inner_block_is_not_connected_again
     pool = new_pool
     connection = nil

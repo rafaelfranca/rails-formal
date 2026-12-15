@@ -398,8 +398,6 @@ sequenceDiagram
 | `stalled_wake_faults` | the same with connects that raise: `NoWaiterBehindStalled`, `Capacity` and `NoTimeoutWithRoom` | holds, 6,207,460 states |
 | `stalled_wake_checkout_ends` | `stalled_deadline_checkout_ends` with `WakeOnRemove` | holds, 611,240 states |
 
-`stalled_59172_flush_zero`, `stalled_deadline_flush_zero`, `stalled_deadline_checkout_ends` and `stalled_wake_faults` were checked once and are not in `bin/check`, to keep it short.
-
 What the design changes and what it leaves:
 
 - **The checkout of #58990 ends with a connection.** On main the traces of `stalled` and `stalled_raises` are the issue itself: a thread waits behind a maintenance that does not return, in a pool with room, and raises. With the design that wait runs out into `try_to_checkout_new_connection`, and no checkout raises while the pool has room for a connection it could establish (`NoTimeoutWithRoom`). The wait still lasts up to `checkout_timeout`: with the design `NoWaiterBehindStalled` does not count a thread that waits behind maintenance, since that wait runs out by itself.
@@ -455,6 +453,24 @@ sequenceDiagram
 The replays but `before_58490` have one lock for every pin (`Repin` off), as the model had when they were written, and keep the traces they had.
 
 `before_60257` and `before_60257_spins` have the assumptions of `pinned_group` and the fix of #60258, so that #60257 alone decides them: with its fix both hold, 500,514 states. Without them both violate with the fix as well, through the orphan of #60258, a group operation by another thread keeping the pinned connection, or a pin and an unpin during the `disconnect`.
+
+
+### Checked once, not in `bin/check`
+
+These have more than a million states, so they are not in `bin/check`. Each was checked once with manyan when it was moved out; the tables above say what each checks.
+
+| Configuration | Result |
+|---|---|
+| `faults_checkout_ends` | holds, 1,258,585 states |
+| `flush_zero_checkout_ends` | holds, 1,238,600 states |
+| `forced_maintenance` | holds, 13,035,455 states |
+| `maintenance` | holds, 1,638,363 states |
+| `maintenance_flush_zero` | holds, 1,741,793 states |
+| `pinned_tx_any` | holds, 6,008,743 states |
+| `stalled_59172`, `stalled_59172_flush_zero` | hold, 4,607,030 and 4,984,373 states |
+| `stalled_deadline`, `stalled_deadline_flush_zero` | hold, 4,859,128 and 5,233,997 states |
+| `stalled_wake`, `stalled_wake_flush_zero`, `stalled_wake_faults` | hold, 4,857,036, 5,232,385 and 6,207,460 states |
+| `wide` | holds, 1,134,148 states |
 
 ## Open findings
 

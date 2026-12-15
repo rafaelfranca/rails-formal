@@ -381,6 +381,20 @@ The designs each fix was chosen from, and each half of a fix alone. Their tables
 - [#60472](#the-design-60472-was-not): `fix_pg_stopped*`, `pg_listener_alone`, `pg_guard_alone`;
 - [#60480](#60480-needs-each-of-its-parts): `forget_alone`, `forget_alone_stale`, `rescue_alone`, `timeout_rescued`, `timeout_rescued_unconfirmed`, `reraise_no_pop`, `fix_close*`.
 
+
+### Checked once, not in `bin/check`
+
+These have more than a million states, so they are not in `bin/check`. Each was checked once with manyan when it was moved out; the tables above say what each checks.
+
+| Configuration | Result |
+|---|---|
+| `fix_stopped_listener_restart_leaves` | holds, 1,076,225 states |
+| `forget_alone_stale` | `ConfirmedListens` violated, as expected, after 4,317,942 states |
+| `leaves_shutdown` | holds, 1,271,432 states |
+| `leaves_two_streams` | holds, 1,496,306 states |
+| `settles_drops` | holds, 1,723,359 states |
+| `settles_shutdown_anytime` | holds, 1,271,432 states |
+
 ## Replays
 
 ### #59751: the worker and the callback of `stream_from` both sent the confirmation
