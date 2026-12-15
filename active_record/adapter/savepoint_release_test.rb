@@ -6,8 +6,8 @@
 #
 #   cd activerecord && bin/test test/cases/savepoint_release_test.rb
 #
-# The assertion describes what should hold, so the test fails on rails/rails
-# d02ce181e085, where the finding is open. It fails before
+# The assertions describe what should hold, so the test fails on rails/rails
+# bc6dccadaa84, where the finding is open. It fails before
 # https://github.com/rails/rails/pull/60562 too, which keeps the transactions
 # of a block when a reconnect fails: the block commits through the
 # TransactionManager it began in, whichever one the adapter has.
@@ -20,9 +20,15 @@ class SavepointReleaseTest < ActiveRecord::TestCase
     @connection = ActiveRecord::Base.connection_pool.send(:new_connection)
     @connection.define_singleton_method(:backoff) { |_| }
     @connection.connect!
+    # what was sent, one list for each connection
+    @sent = [[]]
+    @subscriber = ActiveSupport::Notifications.subscribe("sql.active_record") do |*, payload|
+      @sent.last << payload[:sql] if payload[:connection].equal?(@connection)
+    end
   end
 
   teardown do
+    ActiveSupport::Notifications.unsubscribe(@subscriber)
     @connection.disconnect!
   end
 
@@ -35,7 +41,7 @@ class SavepointReleaseTest < ActiveRecord::TestCase
   # got the SAVEPOINT, and the block raises StatementInvalid where a
   # connection error was due.
   test "the RELEASE SAVEPOINT of a block that rescued a failed reconnect is not sent to a connection without the savepoint" do
-    assert_no_statement_error do
+    assert_sent_where_begun do
       @connection.transaction(joinable: false) do
         @connection.transaction(requires_new: true) do
           @connection.materialize_transactions
@@ -46,10 +52,11 @@ class SavepointReleaseTest < ActiveRecord::TestCase
   end
 
   # The same with one transaction: its COMMIT goes to a connection that never
-  # got the BEGIN. SQLite raises; PostgreSQL answers with a warning. The
-  # transaction was clean, so nothing is lost.
+  # got the BEGIN. SQLite raises; PostgreSQL and MySQL answer with a warning,
+  # so the statements sent are what shows it there. The transaction was
+  # clean, so nothing is lost.
   test "the COMMIT of a block that rescued a failed reconnect is not sent to a connection without the transaction" do
-    assert_no_statement_error do
+    assert_sent_where_begun do
       @connection.transaction do
         @connection.materialize_transactions
         fail_to_reconnect
@@ -70,9 +77,10 @@ class SavepointReleaseTest < ActiveRecord::TestCase
         end
         super(raw_connection, intent)
       end
+      sent = @sent
       @connection.define_singleton_method(:reconnect) do
         raise ActiveRecord::ConnectionNotEstablished, "server is down" if fail_connect
-        super()
+        super().tap { sent << [] }
       end
       assert_raises(ActiveRecord::ConnectionNotEstablished) do
         @connection.execute("SELECT 1", allow_retry: true)
@@ -81,7 +89,10 @@ class SavepointReleaseTest < ActiveRecord::TestCase
       assert_not_predicate @connection.current_transaction, :dirty?
     end
 
-    def assert_no_statement_error
+    # The block raises no error but a connection error, and on the last
+    # connection every COMMIT follows a BEGIN, and every RELEASE SAVEPOINT the
+    # SAVEPOINT it names.
+    def assert_sent_where_begun
       error = nil
       begin
         yield
@@ -90,5 +101,13 @@ class SavepointReleaseTest < ActiveRecord::TestCase
 
       assert error.nil? || error.is_a?(ActiveRecord::ConnectionFailed) || error.is_a?(ActiveRecord::ConnectionNotEstablished),
         "the block raised #{error.class}: #{error&.message}"
+
+      sent = @sent.last
+      ends = sent.each_index.select { |i| sent[i].match?(/\A(COMMIT|RELEASE SAVEPOINT)\b/i) }
+      assert_not_empty ends, "nothing was committed on the last connection: #{sent.inspect}"
+      ends.each do |i|
+        begun = sent[i][/\ARELEASE (SAVEPOINT \w+)/i, 1] || /\ABEGIN\b/i
+        assert sent.first(i).grep(begun).any?, "#{sent[i]} was sent to a connection without its #{begun.is_a?(String) ? begun : "BEGIN"}: #{sent.inspect}"
+      end
     end
 end
