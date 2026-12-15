@@ -94,6 +94,26 @@ check active_record/adapter Adapter deadline                    pass
 check active_record/adapter Adapter three_levels                pass
 check active_record/adapter Adapter eager                       pass
 check active_record/adapter Adapter user_savepoint              pass
+# the same where COMMIT and RELEASE SAVEPOINT are queries, and where the
+# application rescues a connection error inside a transaction block
+check active_record/adapter Adapter commit                      pass
+check active_record/adapter Adapter commit_user_savepoint       pass
+check active_record/adapter Adapter rescues                     pass
+check active_record/adapter Adapter rescues_returns             pass
+check active_record/adapter Adapter rescues_retries_two         pass
+check active_record/adapter Adapter rescues_deadline            pass
+check active_record/adapter Adapter rescues_user_savepoint      pass
+# open on rails/rails d02ce181e085, and the two designs
+check active_record/adapter Adapter restoring_begin_twice       violation NoInternalError
+check active_record/adapter Adapter release_elsewhere           violation ReleaseReachesSavepoint
+check active_record/adapter Adapter restores_first              pass
+check active_record/adapter Adapter verifies_before_commit      pass
+check active_record/adapter Adapter rescues_skips_restoring     violation NoInternalError
+check active_record/adapter Adapter designs                     pass
+check active_record/adapter Adapter designs_returns             pass
+check active_record/adapter Adapter designs_retries_two         pass
+check active_record/adapter Adapter designs_deadline            pass
+check active_record/adapter Adapter designs_user_savepoint      pass
 # other fixes for before_60349, variants not in rails/rails
 check active_record/adapter Adapter savepoint_resent            violation SavepointKept
 check active_record/adapter Adapter savepoint_resent_no_restart pass
@@ -114,6 +134,9 @@ check active_record/adapter Adapter before_60330                violation NoInte
 check active_record/adapter Adapter before_60349                violation SavepointKept
 check active_record/adapter Adapter before_60349_raises         violation NoInternalError
 check active_record/adapter Adapter before_60351                violation NoAutocommit
+check active_record/adapter Adapter before_60105                violation CommitReachesTransaction
+check active_record/adapter Adapter before_60562                violation NoAutocommit
+check active_record/adapter Adapter before_60564                violation NoAutocommit
 
 # rails/rails 96a9114192cb, where an interrupt can abandon a query: the code as it is
 check active_record/interrupt Interrupt main                                    pass

@@ -1,12 +1,12 @@
 # `active_record/adapter`
 
-Queries, `verify!` and `reconnect!` of `ActiveRecord::ConnectionAdapters::AbstractAdapter`, with the `TransactionManager`, as of rails/rails `0ee00c2d630e`. "Current main" below means that commit.
+Queries, `verify!` and `reconnect!` of `ActiveRecord::ConnectionAdapters::AbstractAdapter`, with the `TransactionManager`, as of rails/rails `d02ce181e085`. "Current main" below means that commit.
 
-This model has no concurrency. One thread runs one call at a time, and what TLC explores is which round trip to the server fails.
+This model has no concurrency. One thread runs one call at a time, and what TLC explores is which round trip to the server fails. Interrupts, a second thread and the server's side of a connection are in [`active_record/interrupt`](../interrupt/README.md).
 
 ## Findings
 
-All eight findings of this model are fixed, and nothing is open in it. It also replays #59567, which a user reported.
+Eight findings of this model are fixed, and two are open on current main. It also replays #59567, which a user reported, and three fixes for findings of the interrupt model, where they show without an interrupt.
 
 | Finding | Configuration | Fix | Ruby test | Fails on |
 |---|---|---|---|---|
@@ -19,8 +19,13 @@ All eight findings of this model are fixed, and nothing is open in it. It also r
 | A restore sends a savepoint's `SAVEPOINT` twice | `before_60330` | [#60330](https://github.com/rails/rails/pull/60330) | `restore_twice_test.rb` | `da433622f540` |
 | A savepoint of the application is lost | `before_60349`, `before_60349_raises` | [#60349](https://github.com/rails/rails/pull/60349) | `user_savepoint_test.rb` | `99ed86382e65` |
 | `verify!` in a dirty transaction drops the transactions | `before_60351` | [#60351](https://github.com/rails/rails/pull/60351) | `dirty_verify_test.rb` | `ccf0964f6cda` |
+| The `COMMIT` of a block that rescued a lost connection goes to a new connection | `before_60105` | [#60105](https://github.com/rails/rails/pull/60105) | `interrupted_transaction_test.rb` of the interrupt model | `5431776e9964` |
+| A block that rescues a failed reconnect goes on outside any transaction | `before_60562` | [#60562](https://github.com/rails/rails/pull/60562) | the same | `2a215b2ee499` |
+| A block that rescues around a connection that was thrown away goes on outside any transaction | `before_60564` | [#60564](https://github.com/rails/rails/pull/60564) | the same | `b838d9f53831` |
+| After a reconnect that failed in its restore, the `BEGIN` of the transaction is sent twice | `restoring_begin_twice` | open; `restores_first` in `designs.diff` | `rescued_reconnect_test.rb` | `d02ce181e085` |
+| The `RELEASE SAVEPOINT` of a block that rescued a failed reconnect goes to a connection without the savepoint | `release_elsewhere` | open; `verifies_before_commit` in `designs.diff` | `savepoint_release_test.rb` | `d02ce181e085` |
 
-Each test asserts the fixed behaviour. All nine pass on `0ee00c2d630e`, and each fails on the parent of its fix, the commit in the last column. They were run on SQLite only, with a stand-in for `cases/helper`, not through `bin/test`.
+Each test asserts the fixed behaviour. The first nine pass on `d02ce181e085`, and each fails on the parent of its fix, the commit in the last column. The tests of the three replays from the interrupt model need PostgreSQL and are described in its README. The last two fail on `d02ce181e085` and pass with `designs.diff`; each was run three times on both. All were run with a stand-in for `cases/helper`, not through `bin/test`, and those of this directory on SQLite only.
 
 What the tests cover, and how they fail on the parent:
 
@@ -29,6 +34,8 @@ What the tests cover, and how they fail on the parent:
 - `savepoint_restore_test.rb` has explicit `begin_transaction` and `materialize_transactions` calls, and the application's blocks.
 - `user_savepoint_test.rb` has a nested block, and a query that loses the connection.
 - `dirty_verify_test.rb` has `verify!`, `reconnect!(restore_transactions: true)`, and `verify!` in a nested block.
+- `rescued_reconnect_test.rb` errors with `StatementInvalid`, "cannot start a transaction within a transaction": SQLite rejects the second `BEGIN`. Before #60562, on `2a215b2ee499`, it fails earlier, with no transaction open after the reconnect.
+- Both open findings start from a query with `allow_retry` that loses the connection, with the faults that follow injected into `perform_query`, `begin_db_transaction` and `reconnect`. `savepoint_release_test.rb` has a savepoint and a transaction by itself. It fails with `StatementInvalid`, "no such savepoint: active_record_1" and "cannot commit - no transaction is active".
 
 ## The model
 
@@ -37,6 +44,48 @@ One step of the model is one round trip (a query, a ping, a connect) with the Ru
 The call stack is explicit, and nothing in the model says which method sends which query. The application's query, the one `configure_connection` sends and the `BEGIN` of a transaction are the same frame and go the same way: `ensure_connection_ready`, the retry budget and, when the query fails, `verify!` and `reconnect!`. Two findings follow from that alone: that a query of `configure_connection` reconnects inside the `reconnect!` that is configuring (#59567), and that the `BEGIN` of a restore is a query that can be dropped too.
 
 Time is ticks: a failed round trip and a backoff take none or one, and a round trip that succeeds takes none.
+
+Two parts of the model are in some configurations only, because each makes the others' state space a different one. With `CommitQueries` the end of a block that commits is `commit_transaction` with its `COMMIT` or `RELEASE SAVEPOINT` as a query that can fail, and what `within_new_transaction` does when it raises. With `Rescues` the application may rescue a connection error inside the transaction blocks it is in and go on there; without it an exception ends every block.
+
+```mermaid
+flowchart TD
+    Q["a query: the application's, BEGIN, SAVEPOINT,<br/>COMMIT, RELEASE SAVEPOINT, one of configure_connection"] --> M{"materialize_transactions?"}
+    M -- yes --> MT["materialize_transactions:<br/>BEGIN or SAVEPOINT of each, a query"] --> E
+    M -- no --> E["ensure_connection_ready"]
+    E --> S{"skip_verification?"}
+    S -- no --> V["verify!: active?"]
+    S -- yes --> P["perform_query"]
+    V -- alive --> P
+    V -- dead --> R["reconnect!(restore_transactions: true)"]
+    R --> T{"thrown away? (#60564)<br/>not restorable? (#60351)"}
+    T -- yes --> X["raise"]
+    T -- no --> C["reconnect, configure_connection,<br/>restore_transactions: BEGIN or SAVEPOINT of each, a query"]
+    C -- ok --> P
+    C -- "fails, retries left" --> C
+    C -- "fails, none left" --> K["disconnect!, then put the transactions back<br/>and set @needs_reconnect (#60562)"] --> X
+    P -- ok --> D["return"]
+    P -- "connection error, retry allowed" --> E
+    P -- "error" --> X
+```
+
+The state the properties talk about:
+
+```mermaid
+flowchart LR
+    subgraph Application
+        A["appTx: transaction do blocks it is in<br/>appSp: the savepoint it holds"]
+    end
+    subgraph Adapter
+        TM["@transaction_manager: the stack, each transaction<br/>@materialized, @restoring, dirty?<br/>@has_unmaterialized_transactions, @committing_dirty"]
+        F["@raw_connection, @verified, @needs_reconnect,<br/>@last_activity, @configuring_connection, @thrown_away"]
+    end
+    subgraph Server
+        SV["srvTx: transactions and savepoints open<br/>srvSp: the application's savepoint"]
+    end
+    A -- "TxKept" --- TM
+    TM -- "TxAgreement, NoAutocommit,<br/>CommitReachesTransaction, ReleaseReachesSavepoint" --- SV
+    A -- "SavepointKept" --- SV
+```
 
 ### Switches
 
@@ -53,8 +102,13 @@ Each fix is a constant of the model. Its default is the code as it is, and a `be
 | #60330 | `RestoreGuard` | `"kept"` | `"none"` |
 | #60349 | `UserSavepoint` | `"dirties"` | `"clean"` |
 | #60351 | `DirtyVerify` | `"raises"` | `"drops"` |
+| #60105 | `CommitGuard` | `TRUE` | `FALSE` |
+| #60562 | `KeepTxOnFailure` | `TRUE` | `FALSE` |
+| #60564 | `RefusesThrownAway` | `TRUE` | `FALSE` |
 
-Three more constants, and three more values of `UserSavepoint`, are other fixes for the bugs of #60330 and #60349, checked as designs on the code before them.
+The last three need `Rescues`, and #60105 `CommitQueries` too: without them the switch changes nothing, so the replays of the earlier fixes have them off, with the three switches off as well (the code they replay), and each still fails as before.
+
+Three more constants, and three more values of `UserSavepoint`, are other fixes for the bugs of #60330 and #60349, checked as designs on the code before them. `RestoresFirst` and `VerifiesBeforeCommit` are the designs for the two open findings.
 
 `UserSavepoint` and `DirtyVerify` also add calls of the application that only some configurations have. `"none"` leaves out a savepoint the application makes itself, and `verify!` in a dirty transaction. The replays of the fixes before #60351 keep `DirtyVerify = "none"`, and each still fails as before.
 
@@ -66,22 +120,24 @@ Three more constants, and three more values of `UserSavepoint`, are other fixes 
 | `QSend` | `build_retry_budget`, `perform_query`, and the outcome: `deliver_result`, or `deliver_failure` with `#downgrade_connection_after_error`, `#attempt_retry` and `RetryBudget`, and `dirty_current_transaction`. On a retry whose budget has expired, `abandon_retry` instead |
 | `MStart`, `MLoop`, `MDone`, `MRescue` | `TransactionManager#materialize_transactions` and `Transaction#materialize!`, whose `BEGIN` or `SAVEPOINT` is a query. `begin_savepoint_transaction` calls `materialize_transactions` before its `SAVEPOINT` |
 | `VStart`, `VEnd` | `#verify!` (and `#connect!`): `active?`, then `reconnect!(restore_transactions: true)` |
-| `RStart`, `RConnect` | `#reconnect!`: its retry budget, the `ConnectionFailed` it raises with `restore_transactions: true` when the transactions are not `restorable?`, `#attempt_configure_connection`, `reconnect`, and the start of `#reset_transaction(restore:)` |
+| `RStart`, `RConnect` | `#reconnect!`: its retry budget, the `ConnectionNotEstablished` it raises for a connection that was thrown away, the `ConnectionFailed` it raises with `restore_transactions: true` when the transactions are not `restorable?`, `#keep_transactions_on_failure`, which remembers the `TransactionManager`, `#attempt_configure_connection`, `reconnect`, and the start of `#reset_transaction(restore:)` |
 | `RConfigure` | `#configure_connection`: no query, or one |
 | `RRestore`, `RLoop`, `RDone` | the end of `#reset_transaction`, `TransactionManager#restore_transactions` and `Transaction#restore!` |
-| `RFinish`, `RRescue` | the end of `#reconnect!`, and its `rescue`: `backoff` and `retry`, or `disconnect!` and raise |
+| `RFinish`, `RRescue` | the end of `#reconnect!`, and its `rescue`: `backoff` and `retry`, or `disconnect!`, the rescue of `#keep_transactions_on_failure`, which puts the `TransactionManager` back and sets `@needs_reconnect`, and raise |
+| `AppCommit`, `CVerify`, `CStart`, `CDone`, `CRescue` | with `CommitQueries`, `TransactionManager#commit_transaction`: the pop, `@committing_dirty`, and `COMMIT` or `RELEASE SAVEPOINT` as a query with `allow_retry: false`; then its `ensure`, and in `#within_new_transaction` the rescue of a commit that raised, with `#throw_away!`. `CVerify` does nothing but in the design |
+| `AppLeave` | the end of a block whose transaction the adapter does not have any more |
 | `AppBeginEager`, `EStart`, `EPush` | `begin_transaction(_lazy: false)`, as the fixtures call it: `materialize!` at once. Only in the configurations that say so |
 | `AppSavepoint`, `UStart`, `UDone` | `create_savepoint("first")` called by the application inside a transaction block, then `rollback_to_savepoint("first")` or `release_savepoint("first")` in that block. Only in the configurations that say so |
 | `RSavepoint` | a variant not in rails/rails: `restore!` sends the application's `SAVEPOINT` again |
 | `AppQuery`, `AppVerify`, `AppBegin`, `AppClose` | what the application calls: a query with or without `allow_retry`, `verify!` (or a checkout of a pinned connection, whose `#verify` calls it unless the transactions are not `restorable?`), `begin_transaction` (a real transaction, one that restarts its parent, or a savepoint), and `commit_transaction` or `rollback_transaction` at the end of a block, of which only the commit dirties the parent, with what the block did or with its `RELEASE SAVEPOINT` |
-| `Rest` | between two calls: time passes, a checkout clears `@verified`, the server may close the connection, and an exception ends the application's transaction blocks |
+| `Rest` | between two calls: time passes, a checkout clears `@verified`, the server may close the connection, and an exception ends the application's transaction blocks, unless, with `Rescues`, the application rescues it inside them. With `CommitQueries` there is no checkout inside a transaction block |
 
 ### Variables
 
 | Model variable | Ruby |
 |---|---|
-| `ad` | `@raw_connection` (nil, live, or an object whose server is gone), `@verified`, `@needs_reconnect`, `@last_activity` within `verify_timeout`, `@configuring_connection` |
-| `tms`, `cur` | every `TransactionManager` made so far, and which one is `@transaction_manager` |
+| `ad` | `@raw_connection` (nil, live, or an object whose server is gone), `@verified`, `@needs_reconnect`, `@last_activity` within `verify_timeout`, `@configuring_connection`, `@thrown_away` |
+| `tms`, `cur` | every `TransactionManager` made so far, with `@committing_dirty`, and which one is `@transaction_manager` |
 | `srvTx`, `appTx` | the transactions and savepoints the server has open, and the `transaction do` blocks the application is in |
 | `srvSp`, `appSp` | the savepoint of the application: where the server has it, and where the application believes it holds one |
 
@@ -95,11 +151,13 @@ Three more constants, and three more values of `UserSavepoint`, are other fixes 
 | `Returns` | a temporal property: every call ends |
 | `NoInternalError` | a call returns or raises a connection error, never an error of the adapter's own bookkeeping |
 | `TxKept` | after a call that returned, the adapter still has the transactions the application is in |
-| `Materializes` | each of them has its `BEGIN`, or gets it before the next query |
+| `Materializes` | each of them has its `BEGIN`, or gets it before the next query: from `materialize_transactions`, or from the reconnect that query has to make when a failed one left the transaction `@restoring` |
 | `TxAgreement` | the server has as many transactions open as the adapter thinks |
 | `DeadlineRespected` | no query is sent again later than a given number of ticks after it was first sent |
 | `NoAutocommit` | no query the application sends from inside a transaction block reaches the server outside any transaction, where it is committed at once |
 | `SavepointKept` | between two calls, the server has the savepoint the application holds |
+| `CommitReachesTransaction` | the `COMMIT` of a transaction that sent queries goes to the connection that has it, never to a new one, where it commits nothing and returns |
+| `ReleaseReachesSavepoint` | the `RELEASE SAVEPOINT` of a transaction goes to a connection that has its savepoint |
 
 ## Configurations
 
@@ -107,15 +165,42 @@ Three more constants, and three more values of `UserSavepoint`, are other fixes 
 
 | Configuration | Meaning | Result |
 |---|---|---|
-| `main` | current main: the first four properties, `NoInternalError`, `TxKept`, `Materializes`, `TxAgreement` and `NoAutocommit` | holds, 31,295 states |
+| `main` | current main: the first four properties, `NoInternalError`, `TxKept`, `Materializes`, `TxAgreement` and `NoAutocommit` | holds, 31,475 states |
 | `returns` | the same under `FairSpec` with three nested transactions and `_lazy: false`, `Returns` only | holds |
-| `retries_two` | `connection_retries: 2`, up to nine dropped round trips | holds, 70,432 states |
-| `deadline` | `retry_deadline` of one tick, where a failed round trip and a backoff may each take one, and up to twelve dropped round trips: the properties of `main`, and `DeadlineRespected` with the deadline itself as the limit | holds, 268,311 states |
-| `three_levels` | three nested transactions, the properties of `main` | holds, 98,529 states |
-| `eager` | `three_levels` where the application also begins transactions with `_lazy: false`, and the server rejects a `SAVEPOINT` outside any transaction | holds, 118,843 states |
-| `user_savepoint` | `eager` where the application also makes a savepoint of its own: the properties of `main`, and `SavepointKept` | holds, 188,604 states |
+| `retries_two` | `connection_retries: 2`, up to nine dropped round trips | holds, 70,640 states |
+| `deadline` | `retry_deadline` of one tick, where a failed round trip and a backoff may each take one, and up to twelve dropped round trips: the properties of `main`, and `DeadlineRespected` with the deadline itself as the limit | holds, 268,575 states |
+| `three_levels` | three nested transactions, the properties of `main` | holds, 98,909 states |
+| `eager` | `three_levels` where the application also begins transactions with `_lazy: false`, and the server rejects a `SAVEPOINT` outside any transaction | holds, 119,331 states |
+| `user_savepoint` | `eager` where the application also makes a savepoint of its own: the properties of `main`, and `SavepointKept` | holds, 189,260 states |
+| `commit`, `commit_user_savepoint` | `main` and `user_savepoint` with `CommitQueries`: their properties, `CommitReachesTransaction` and `ReleaseReachesSavepoint` | hold, 26,660 and 132,576 states |
+| `rescues` | `commit` with `Rescues`: its properties but `NoInternalError` and `ReleaseReachesSavepoint`, which are the two open findings | holds, 42,531 states |
+| `rescues_retries_two`, `rescues_deadline`, `rescues_user_savepoint` | the same on `retries_two`, `deadline` and `user_savepoint` | hold, 97,343, 318,552 and 239,599 states |
+| `rescues_returns` | the same on `returns`, `Returns` only | holds |
 
-Every configuration of current main has `verify!` in a dirty transaction.
+Every configuration of current main has `verify!` in a dirty transaction. Those without `Rescues` and `CommitQueries` are what they were at `0ee00c2d630e`, with a few more states: a reconnect that failed now leaves `@needs_reconnect` set.
+
+### Open on current main, and the designs
+
+| Configuration | Meaning | Result |
+|---|---|---|
+| `restoring_begin_twice` | `rescues` with `NoInternalError` only | violated in 69 states |
+| `release_elsewhere` | `rescues` with `ReleaseReachesSavepoint` only | violated in 68 states |
+| `restores_first` | `rescues` with the first design: every property of `commit` but `ReleaseReachesSavepoint` | holds, 37,677 states |
+| `verifies_before_commit` | `rescues` with the second design, `ReleaseReachesSavepoint` only | holds, 43,079 states |
+| `rescues_skips_restoring` | `rescues` with `SkipsRestoring`, a design #60330 was chosen over, `NoInternalError` only | violated in 70 states |
+| `designs` | `rescues` with both designs, every property of `commit` | holds, 38,223 states |
+| `designs_retries_two`, `designs_deadline`, `designs_user_savepoint` | the same on `retries_two`, `deadline` and `user_savepoint` | hold, 84,078, 275,759 and 208,871 states |
+| `designs_returns` | the same on `returns`, `Returns` only | holds |
+
+### Checked once, not in `bin/check`
+
+With three nested transactions, run with manyan on `d02ce181e085`:
+
+| Configuration | Result |
+|---|---|
+| `retries_two` and `deadline` | hold, 215,222 and 801,693 states |
+| `rescues_retries_two` and `rescues_deadline` | hold, 319,423 and 984,116 states |
+| `designs_retries_two` and `designs_deadline` | hold, 262,398 and 810,001 states |
 
 ### Replays
 
@@ -131,6 +216,9 @@ Every configuration of current main has `verify!` in a dirty transaction.
 | `before_60349` | #60349, `user_savepoint` with `SavepointKept` only | violated in 28 states |
 | `before_60349_raises` | the same, `NoInternalError` only | violated in 35 states |
 | `before_60351` | #60351, `eager` with `NoAutocommit` only | violated in 39 states |
+| `before_60105` | #60105, #60562 and #60564, `rescues` with `CommitReachesTransaction` only | violated in 41 states |
+| `before_60562` | #60562 and #60564, `rescues` with `NoAutocommit` only | violated in 25 states |
+| `before_60564` | #60564, `rescues` with `NoAutocommit` only | violated in 58 states |
 
 ### Designs that are not in rails/rails
 
@@ -143,6 +231,174 @@ Every configuration of current main has `verify!` in a dirty transaction.
 | `savepoint_resent` | another fix for `before_60349`: a restore sends the application's `SAVEPOINT` again | `SavepointKept` violated in 28 states |
 | `savepoint_resent_no_restart` | the same, and a transaction with a savepoint is not restarted | holds, 346,968 states |
 | `savepoint_no_restore` | another: a transaction with a savepoint is neither restored nor restarted, and stays clean | holds, 212,542 states |
+
+## Open findings
+
+Both need an application that rescues a connection error inside a transaction block and goes on, which is what #60562 is for: since it, the block keeps its transactions when a reconnect fails, "so its next query reconnects and restores them, or raises". In these two cases it raises an error that is not a connection error. Neither loses a write: the block ends with an exception and is rolled back.
+
+### After a reconnect that failed in its restore, the `BEGIN` of the transaction is sent twice
+
+`restoring_begin_twice`:
+
+1. The application is in a transaction that is materialized and clean. A query with `allow_retry` loses the connection, and `verify!` calls `reconnect!(restore_transactions: true)`.
+2. The connect succeeds. `restore!` clears `@materialized`, sets `@restoring` and sends `BEGIN`, which the server drops. The retry of `reconnect!` cannot connect, and the retries are used up.
+3. `disconnect!` drops the transactions and `keep_transactions_on_failure` puts them back, with `@needs_reconnect` set. The transaction is neither materialized nor restored.
+4. The application rescues the error inside the block, opens a nested block and sends a query. The nested transaction sets `@has_unmaterialized_transactions`.
+5. `materialize_transactions` finds the outer transaction not materialized and calls its `materialize!`. Its `BEGIN` finds no connection and connects, and that reconnect restores the transaction: `BEGIN` is sent, `@materialized` is true and the instrumenter is started.
+6. Back in `materialize!`, `BEGIN` is sent a second time. SQLite rejects it. Where the server takes it, as PostgreSQL does with a warning, `Transaction#materialize!` starts the instrumenter again: `InstrumentationAlreadyStartedError`.
+
+```mermaid
+sequenceDiagram
+    participant App as Application thread
+    participant Ad as Adapter
+    participant TM as TransactionManager
+    participant Tx as RealTransaction
+    participant DB as Server
+    Note over App,Tx: one thread, it holds the adapter's @lock in every call
+    App->>Ad: execute(SELECT, allow_retry: true) in a clean, materialized transaction
+    Ad-xDB: the connection is lost
+    Ad->>Ad: verify!, reconnect!(restore_transactions: true)
+    Ad->>DB: connect
+    Ad->>Tx: restore!: @materialized = false, @restoring = true
+    Tx-xDB: BEGIN is dropped
+    Ad-xDB: the retry cannot connect, no retries left
+    Ad->>Ad: disconnect!, then keep_transactions_on_failure puts the TransactionManager back, @needs_reconnect = true
+    Ad-->>App: raise ConnectionFailed, which the block rescues
+    App->>TM: transaction(requires_new: true), lazy: @has_unmaterialized_transactions = true
+    App->>Ad: execute(INSERT)
+    Ad->>TM: materialize_transactions
+    TM->>Tx: materialize!, it is not materialized?
+    Tx->>Ad: begin_db_transaction
+    Ad->>Ad: not connected and restorable?: connect!, reconnect!
+    Ad->>DB: connect
+    Ad->>Tx: restore!: it is @restoring, so materialize!
+    Tx->>DB: BEGIN
+    Tx->>Tx: @materialized = true, @instrumenter.start
+    Ad->>DB: BEGIN, the one that connected
+    Note over Tx,DB: BROKEN: BEGIN twice, SQLite rejects it, PostgreSQL warns
+    Tx->>Tx: @instrumenter.start raises InstrumentationAlreadyStartedError
+```
+
+The nested block is not needed: a nested transaction that rolled back before its first query leaves `@has_unmaterialized_transactions` set, as in `before_60330`, and the next query of the block then does the same.
+
+It came with #60562. Before it the failed reconnect dropped the transactions, and the block went on outside any transaction (`before_60562`). `rescued_reconnect_test.rb` shows it on SQLite.
+
+**The design** (`restores_first`, `RestoresFirst`, the first hunk of `designs.diff`). `materialize_transactions` calls `verify!` first when a transaction of the stack is `@restoring`. Such a transaction is left only by a reconnect that failed, so `@needs_reconnect` is set and `verify!` reconnects: the restore sends the `BEGIN` or `SAVEPOINT` of every transaction that had one, in order, and `materialize_transactions` then finds only those that never had one. When the reconnect fails again, the query raises that connection error.
+
+`materialize_transactions` before:
+
+```mermaid
+sequenceDiagram
+    participant Ad as Adapter
+    participant TM as TransactionManager
+    participant Tx as Transaction, @restoring
+    participant DB as Server
+    Note over Ad,Tx: holds the adapter's @lock
+    Ad->>TM: materialize_transactions
+    TM->>Tx: materialize! unless materialized?
+    Tx->>Ad: begin_db_transaction
+    Ad->>Ad: connect!, reconnect!, restore_transactions
+    Ad->>Tx: restore!, materialize!
+    Tx->>DB: BEGIN
+    Ad->>DB: BEGIN again
+    Tx->>Tx: @instrumenter.start raises
+```
+
+and after:
+
+```mermaid
+sequenceDiagram
+    participant Ad as Adapter
+    participant TM as TransactionManager
+    participant Tx as Transaction, @restoring
+    participant DB as Server
+    Note over Ad,Tx: holds the adapter's @lock
+    Ad->>TM: materialize_transactions
+    TM->>TM: @stack.any?(&:restoring?)
+    TM->>Ad: verify!
+    Ad->>Ad: @needs_reconnect, so reconnect!, restore_transactions
+    Ad->>Tx: restore!, materialize!
+    Tx->>DB: BEGIN
+    TM->>Tx: materialized? is true, nothing to send
+    TM->>DB: BEGIN or SAVEPOINT of the transactions that never had one
+```
+
+`SkipsRestoring`, the design #60330 was chosen over, does not do: `materialize_transactions` then skips the transaction, and sends the same `BEGIN` for a transaction that restarts it (`rescues_skips_restoring`).
+
+### The `RELEASE SAVEPOINT` of a block that rescued a failed reconnect goes to a connection without the savepoint
+
+`release_elsewhere`:
+
+1. The application is in a transaction and a savepoint, both materialized and clean. A query with `allow_retry` loses the connection, `verify!` calls `reconnect!(restore_transactions: true)`, and no connect succeeds.
+2. `keep_transactions_on_failure` puts the transactions back, with no connection and `@needs_reconnect` set.
+3. The inner block rescues the error and returns. `commit_transaction` pops the savepoint, which is clean, so `@committing_dirty` stays false, and sends `RELEASE SAVEPOINT`.
+4. That query finds no connection and a stack it can restore, the one transaction left, so it connects, and the restore sends `BEGIN`.
+5. `RELEASE SAVEPOINT` goes to a connection that never got the `SAVEPOINT`: `StatementInvalid`. The `ROLLBACK TO SAVEPOINT` that `within_new_transaction` sends next fails the same way, and the connection is thrown away.
+
+```mermaid
+sequenceDiagram
+    participant App as Application thread
+    participant TM as TransactionManager
+    participant Ad as Adapter
+    participant DB1 as Server, old connection
+    participant DB2 as Server, new connection
+    Note over App,Ad: one thread, it holds the adapter's @lock in every call
+    App->>Ad: execute(SELECT, allow_retry: true) in a clean transaction and savepoint
+    Ad-xDB1: the connection is lost
+    Ad->>Ad: verify!, reconnect!(restore_transactions: true), no connect succeeds
+    Ad->>Ad: keep_transactions_on_failure puts both transactions back, @needs_reconnect = true
+    Ad-->>App: raise, which the inner block rescues, and returns
+    App->>TM: commit_transaction
+    TM->>TM: @stack.pop, @committing_dirty = false
+    TM->>Ad: release_savepoint
+    Ad->>Ad: not connected, and the stack that is left is restorable?: connect!
+    Ad->>DB2: connect, then the restore sends BEGIN
+    Ad->>DB2: RELEASE SAVEPOINT active_record_1
+    Note over Ad,DB2: BROKEN: no such savepoint, StatementInvalid, the connection is thrown away
+```
+
+A real transaction does the same with its `COMMIT`: the stack that is left is empty, so the new connection gets no `BEGIN`, and then the `COMMIT`. PostgreSQL answers that with a warning; SQLite raises `StatementInvalid`, "cannot commit - no transaction is active". The transaction was clean, so it had sent nothing, and nothing is lost (`CommitReachesTransaction` holds). The model has the server take that `COMMIT`, and the Ruby test has this case too.
+
+It is narrow. A savepoint whose parent is clean exists only when the parent is not joinable, as the transaction of a transactional test is: on a clean, joinable parent a nested block restarts the parent and sends no `SAVEPOINT`. `savepoint_release_test.rb` shows it on SQLite. In the model it came with #60562. In Ruby the test fails the same way on `2a215b2ee499`, before #60562: the block commits through the `TransactionManager` it began in, whichever one the adapter has, and `restorable?` is asked of the empty one the adapter has. The model leaves that path out.
+
+**The design** (`verifies_before_commit`, `VerifiesBeforeCommit`, the second hunk of `designs.diff`). `commit_transaction` calls `verify` before it pops a transaction that is `materialized?` and does not restart its parent. `verify` returns at once when the connection is verified, was used within `verify_timeout`, or the transactions are not `restorable?`, so it costs no round trip unless the connection is in doubt. When it is, the reconnect restores the whole stack, the transaction being committed included, and its `RELEASE SAVEPOINT` or `COMMIT` goes to a connection that has it. When the reconnect fails, the commit raises that connection error.
+
+`commit_transaction` of a clean savepoint, with no connection, before:
+
+```mermaid
+sequenceDiagram
+    participant TM as TransactionManager
+    participant Ad as Adapter
+    participant DB as Server, new connection
+    Note over TM,Ad: holds the adapter's @lock
+    TM->>TM: @stack.pop
+    TM->>Ad: release_savepoint
+    Ad->>DB: connect!, the restore sends BEGIN for what is left
+    Ad->>DB: RELEASE SAVEPOINT, which the server rejects
+```
+
+and after:
+
+```mermaid
+sequenceDiagram
+    participant TM as TransactionManager
+    participant Ad as Adapter
+    participant DB as Server, new connection
+    Note over TM,Ad: holds the adapter's @lock
+    TM->>Ad: verify, if the transaction has a BEGIN or SAVEPOINT of its own and no query is in progress
+    Ad->>DB: reconnect!, the restore sends BEGIN and SAVEPOINT
+    TM->>TM: @stack.pop
+    TM->>Ad: release_savepoint
+    Ad->>DB: RELEASE SAVEPOINT
+```
+
+**Where this model was not enough.** The design as first written had no `query_in_progress?` test, and held here. `interrupted_transaction_test.rb` of the interrupt model then failed on it: after two interrupts the `COMMIT` reconnected while the abandoned query was in flight, the finding #60561 fixed. `designs.diff` has the test, and the model has no query in flight to check it with. The design is not checked in `Interrupt.tla`.
+
+**Both designs together** hold every property, with `connection_retries: 2`, with `retry_deadline`, with a savepoint of the application, and `Returns` with three nested transactions and `_lazy: false` (`designs` and the four after it). A mutation of each breaks it: with `RestoresFirst` looking at the last transaction only, `NoInternalError` fails; with `VerifiesBeforeCommit` for a real transaction only, `ReleaseReachesSavepoint` fails.
+
+The `verify` is inside the `begin` whose `ensure` pops the transaction, so a reconnect that fails there leaves the stack as a failed commit does, and it is skipped for a `RestartParentTransaction`, which sends nothing and whose instrumenter never started. A review found both in the first version of the patch; the model had the first wrong the same way and has it right now.
+
+`designs.diff` is against `d02ce181e085`. With it, on SQLite, the two tests pass, the other nine of this directory pass as before, and `transactions_test.rb`, `adapter_test.rb`, `transaction_callbacks_test.rb`, `transaction_instrumentation_test.rb`, `connection_management_test.rb` and `disconnected_test.rb` of Active Record give the same counts as without it. On PostgreSQL `interrupted_transaction_test.rb` and `abandoned_query_test.rb` give the same results as on `d02ce181e085`.
 
 ## Replays
 
@@ -316,16 +572,81 @@ Run on SQLite, on a dead connection:
 
 The rails/rails project also checked the `COMMIT` on PostgreSQL and MySQL. A connection error the application rescues and that reaches the block's `COMMIT` sends it to a new connection, where it does nothing, and no row is left; before #60351 one row was committed.
 
+### #60105, #60562 and #60564: three fixes from the interrupt model
+
+The interrupt model found these with an interrupt, and each has a trace with none. They are replayed here for what this model adds to them: retries, `retry_deadline`, restarts, three levels and a savepoint of the application. Their Ruby tests and the diagrams of #60562 are in [`active_record/interrupt`](../interrupt/README.md).
+
+**#60105, change B.** `before_60105`: a query in a transaction loses the connection and dirties the transaction. The application rescues the error and the block returns. `commit_transaction` pops the transaction, so `restorable?` sees an empty stack, and `COMMIT` reconnects and succeeds on a connection that has no transaction: the block returns and nothing is committed. `restorable?` is now false while `commit_transaction` commits a transaction that is `dirty?` (`@committing_dirty`), and the `COMMIT` raises.
+
+```mermaid
+sequenceDiagram
+    participant App as Application thread
+    participant TM as TransactionManager
+    participant Ad as Adapter
+    participant DB1 as Server, old connection
+    participant DB2 as Server, new connection
+    Note over App,Ad: one thread, it holds the adapter's @lock in every call
+    App->>Ad: execute(INSERT) in a transaction
+    Ad-xDB1: the connection is lost, the transaction is dirty
+    Ad-->>App: raise ConnectionFailed, which the block rescues, and returns
+    App->>TM: commit_transaction
+    TM->>TM: @stack.pop
+    TM->>Ad: commit_db_transaction
+    Ad->>Ad: restorable? of an empty stack is true: verify!, reconnect!
+    Ad->>DB2: COMMIT
+    Note over Ad,DB2: BROKEN before #60105: COMMIT succeeds, nothing is committed
+    Note over TM,Ad: since #60105 @committing_dirty makes restorable? false, and COMMIT raises
+```
+
+**#60562.** `before_60562`: the first query of a block finds no connection, and no connect succeeds. `disconnect!` replaces the `TransactionManager`, the application rescues the error inside the block, and its next query connects and runs with no `BEGIN`. `keep_transactions_on_failure` now puts the `TransactionManager` back and sets `@needs_reconnect`. In the model that is the end of `RRescue`; the mask around it is for interrupts, which this model does not have.
+
+**#60564.** `before_60564`: an inner block wrote, and its `RELEASE SAVEPOINT` loses the connection. That `ConnectionFailed` invalidates the transaction, and `throw_away!` removes the connection from the pool and disconnects it, which drops every transaction. An application that rescues around the inner block goes on in the outer one: its next query reconnects the connection the pool no longer has, and runs outside any transaction. `throw_away!` now marks the adapter, and `reconnect!` raises `ConnectionNotEstablished` for one that is marked.
+
+```mermaid
+sequenceDiagram
+    participant App as Application thread
+    participant TM as TransactionManager
+    participant Ad as Adapter
+    participant Pool as ConnectionPool
+    participant DB as Server
+    Note over App,Ad: one thread, it holds the adapter's @lock in every call
+    App->>Ad: execute(INSERT) in a transaction and a savepoint
+    App->>TM: the inner block ends, commit_transaction
+    TM-xDB: RELEASE SAVEPOINT, the connection is lost
+    TM->>TM: rescue ConnectionFailed: invalidate!
+    TM->>Ad: throw_away!
+    Ad->>Pool: remove
+    Ad->>Ad: @thrown_away = true (#60564), disconnect! drops every transaction
+    TM-->>App: raise, which the outer block rescues
+    App->>Ad: execute(INSERT)
+    Note over Ad,DB: BROKEN before #60564: reconnect!, and the INSERT is committed at once on a connection no pool has
+    Note over Ad,DB: since #60564 reconnect! raises ConnectionNotEstablished
+```
+
+The three configurations build on each other: `before_60564` has #60105 and #60562, `before_60562` has #60105, and `before_60105` has none of the three.
+
+**What stays in the interrupt model.** The rest of what merged between `0ee00c2d630e` and `d02ce181e085` changes nothing this model can reach:
+
+- #60105: `active?` and `skip_verification?` of `PostgreSQLAdapter` look at a query in progress, which only an interrupt leaves; change A cancels it before `ROLLBACK TO SAVEPOINT`; change D is in `ConnectionPool#reap`.
+- #60545: `@begin_sent` is true only between a `BEGIN` and `@materialized = true`, or after them; a `BEGIN` that raised clears it. With no interrupt it says what `materialized?` says. A restore leaves it set on a transaction that is not materialized, and such a transaction is committed only after the reconnect that restores it.
+- #60561: `query_in_progress?` is false without an interrupt.
+- the masks of #60562 and #60564, `Thread.handle_interrupt`.
+
 ## Not modelled
 
 - other threads on the connection's lock and the pool;
 - `@unconfigured_connection`;
 - `raw_connection` handed out (`@raw_connection_dirty`);
+- a pinned connection and one of a `NullPool`, which `throw_away!` does not mark (#60564): they connect again, by design;
+- `ConnectionFailed` and `ConnectionNotEstablished` as two errors: after a commit that raised with no connection left, the model allows both what `within_new_transaction` does for the one and for the other;
 - `reset!`;
-- `COMMIT` and `ROLLBACK` as queries that can fail;
+- `ROLLBACK` and `ROLLBACK TO SAVEPOINT` as queries that can fail, and `COMMIT` and `RELEASE SAVEPOINT` in the configurations without `CommitQueries`;
+- `before_commit_records` and the other callbacks of a commit, and the `COMMIT` of SQLite, which is sent with `allow_retry: true` and `materialize_transactions: false`;
+- a block that goes on after its transaction was dropped, which commits through the `TransactionManager` it began in;
+- a checkout, which clears `@verified`, inside a transaction block where `COMMIT` is a query;
 - the savepoint a `ROLLBACK TO SAVEPOINT` leaves on the server, and the restart of the parent when a nested transaction rolls back;
 - the errors a query can be retried for without reconnecting: deadlocks, lock timeouts;
-- exceptions that are not `StandardError`, such as a timeout (see [`active_record/interrupt`](../interrupt/README.md));
+- exceptions that are not `StandardError`, such as a timeout, with what #60105, #60545 and #60561 do about a query one abandoned, and the interrupt masks of #60562 and #60564 (see [`active_record/interrupt`](../interrupt/README.md));
 - the statement cache;
 - more than one savepoint of the application, or one used from a nested block;
 - an eager transaction that restarts a lazy savepoint;

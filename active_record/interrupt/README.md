@@ -38,7 +38,7 @@ One step is one half of a round trip (a statement sent, its result read), a canc
 
 `Unwind` does for each frame what its `rescue` and `ensure` clauses do; a kill runs the `ensure` clauses only. A `rescue` clause that has more than one step is steps here too, so an interrupt can arrive inside it: the one of `perform_sync_attempt` before it dirties the transaction, and the `disconnect!` that `attempt_configure_connection` calls from its own. Timeouts have no clock.
 
-The pool model keeps its pin: nothing it models changed up to `96a9114192cb`. `Adapter.tla` keeps `0ee00c2d630e`, where a failed `reconnect!` replaces the `TransactionManager`, as before #60562; it has no interrupts, and its own replay of #60562 is still to do.
+The pool model keeps its pin: nothing it models changed up to `96a9114192cb`. `Adapter.tla` is at `d02ce181e085` and replays #60105, #60562 and #60564 without interrupts; it has two findings of its own in a block that rescued a failed reconnect.
 
 ### Switches
 
