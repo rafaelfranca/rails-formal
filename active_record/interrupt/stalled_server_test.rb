@@ -10,9 +10,11 @@
 #
 #   PGDATABASE=activerecord_unittest bin/test test/cases/stalled_server_test.rb
 #
-# The first fails on 640e7706a24 (main) and on c8d588726c5 (rails/rails#60105).
-# The second passes on both, and fails once disconnect! sends a cancel
-# request before it closes the socket.
+# The first fails on 599c887858bc (main) and before rails/rails#60105: it is
+# open.
+# The second passes on both. It fails once disconnect! sends a cancel
+# request before it closes the socket, also with the one bounded at one
+# second that rails/rails#60105 had at 6ad658931228: the test allows less.
 require_relative "postgresql_helper"
 
 class StalledServerTest < ActiveRecord::TestCase

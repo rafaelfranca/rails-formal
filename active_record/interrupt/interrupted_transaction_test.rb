@@ -6,11 +6,14 @@
 #
 #   PGDATABASE=activerecord_unittest bin/test test/cases/interrupted_transaction_test.rb
 #
-# On 640e7706a24 (main) the two of BEGIN, the one of the lost connection and
-# the last two fail. On c8d588726c5 (rails/rails#60105) every test fails but
-# the second of BEGIN, with or without a cancel before reset and close.
-# README.md has the four changes the first five pass with; the last two fail
-# with them too.
+# rails/rails#60105 merged as bd1d29a32690. On its first parent, 5431776e9964,
+# the one of the lost connection fails, which the merge fixes, and the two
+# of BEGIN and the last three, which are open. The first two tests pass on
+# both: they fail on 9df8cafbd96e, the first commit of #60105 alone. On the
+# merge the one of two interrupts, the first of BEGIN and the last three
+# fail. rails/rails#60545 merged as 599c887858bc: the first of BEGIN fails
+# on its first parent, bda154313d6a, and passes on it. The other four are
+# open, and pass with designs.diff, which is in no pull request.
 require_relative "postgresql_helper"
 
 class InterruptedTransactionTest < ActiveRecord::TestCase
@@ -60,6 +63,42 @@ class InterruptedTransactionTest < ActiveRecord::TestCase
     assert_equal [1], ids, "the block returned, and nothing was committed"
   end
 
+  # CommitReachesTransaction with two interrupts, with #60105 only: the first
+  # abandons the first statement of the block, and the second arrives in the
+  # rescue of perform_sync_attempt before dirty_current_transaction. The
+  # transaction stays clean, so the COMMIT reconnects all the same.
+  def test_a_transaction_that_returns_after_two_interrupts_is_committed
+    returned = false
+    new_pool.with_connection do |connection|
+      connection.select_value("SELECT 1")
+      armed = true
+      connection.singleton_class.prepend(Module.new do
+        define_method(:dirty_current_transaction) do
+          if armed && @raw_connection.transaction_status == PG::PQTRANS_ACTIVE
+            armed = false
+            raise Interrupted
+          end
+          super()
+        end
+      end)
+      begin
+        connection.transaction do
+          begin
+            Timeout.timeout(0.5) { connection.execute("INSERT INTO rf_rows SELECT 1, 'abandoned' FROM pg_sleep(1.5)") }
+          rescue Interrupted
+          end
+        end
+        returned = true
+      rescue ActiveRecord::ActiveRecordError
+        # raising is fine: the block did not return as if committed
+      end
+      assert_not armed, "the second interrupt never arrived"
+    end
+
+    sleep 1.5 # the abandoned statement ends, or was cancelled
+    assert_equal [1], ids, "the block returned, and nothing was committed" if returned
+  end
+
   # The same without an interrupt, on main too: the server ends the
   # connection, and the application rescues the error of its next statement
   def test_a_transaction_whose_connection_was_lost_does_not_return_as_if_committed
@@ -92,6 +131,7 @@ class InterruptedTransactionTest < ActiveRecord::TestCase
     interrupt_at_return_of(pool, :begin_db_transaction)
 
     assert_empty backends("state LIKE 'idle in transaction%'"), "the connection went back to the pool inside a transaction"
+    assert_equal 1, pool.connections.size, "the connection was thrown away"
     pool.with_connection { |connection| connection.execute("INSERT INTO rf_rows VALUES (2, 'the next request')") }
     assert_equal [2], ids, "the next request's row was not committed"
   end
@@ -104,8 +144,10 @@ class InterruptedTransactionTest < ActiveRecord::TestCase
       pool.with_connection do |connection|
         connection.select_value("SELECT 1")
         raw = connection.instance_variable_get(:@raw_connection)
+        # once: the rollback sends BEGIN again before its ROLLBACK
+        interrupt = true
         raw.define_singleton_method(:send_query) do |sql, *args|
-          super(sql, *args).tap { raise Interrupted if sql.start_with?("BEGIN") }
+          super(sql, *args).tap { (interrupt = false; raise Interrupted) if interrupt && sql.start_with?("BEGIN") }
         end
         connection.transaction { connection.execute("INSERT INTO rf_rows VALUES (1, 'never')") }
       end
@@ -146,6 +188,35 @@ class InterruptedTransactionTest < ActiveRecord::TestCase
     assert_empty ids, "a row written inside a block that rolled back was committed"
   end
 
+  # The same without an interrupt (main_failed_connect): the server ends the
+  # new connection while it is configured, and the application rescues the
+  # error of its statement.
+  def test_a_block_that_rescues_a_failed_connect_stays_in_its_transaction
+    failures = 1
+    new_pool(connection_retries: 0).with_connection do |connection|
+      connection.singleton_class.prepend(Module.new do
+        define_method(:configure_connection) do
+          super()
+          if failures > 0
+            failures -= 1
+            raise ActiveRecord::ConnectionFailed, "the server closed the connection"
+          end
+        end
+      end)
+      connection.transaction do
+        begin
+          connection.execute("INSERT INTO rf_rows VALUES (1, 'fails')")
+        rescue ActiveRecord::ConnectionFailed
+        end
+        connection.execute("INSERT INTO rf_rows VALUES (2, 'after the rescue')")
+        raise ActiveRecord::Rollback
+      end
+    rescue ActiveRecord::ActiveRecordError
+    end
+
+    assert_empty ids, "a row written inside a block that rolled back was committed"
+  end
+
   # NoLeakedSocket, on main too: the rollback of the inner block is
   # interrupted, so throw_away! removes the connection from the pool and
   # closes it. The rollback of the outer block then connects it again, and
@@ -180,7 +251,9 @@ class InterruptedTransactionTest < ActiveRecord::TestCase
     def interrupt_at_return_of(pool, method)
       result = Thread.new do
         Thread.current.report_on_exception = false
-        trace = TracePoint.new(:return) { |tp| raise Interrupted if tp.method_id == method }
+        # once: a rollback that is interrupted too throws the connection away,
+        # which is another way to leave no transaction open
+        trace = TracePoint.new(:return) { |tp| (trace.disable; raise Interrupted) if tp.method_id == method }
         pool.with_connection do |connection|
           connection.select_value("SELECT 1")
           trace.enable(target_thread: Thread.current)

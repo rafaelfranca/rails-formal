@@ -1,11 +1,14 @@
 ----------------------------- MODULE Interrupt -----------------------------
 (* A query that an exception which is not a StandardError abandons, in
    ActiveRecord::ConnectionAdapters::AbstractAdapter, PostgreSQLAdapter and
-   ConnectionPool as of rails/rails 640e7706a24, with the server's side of
+   ConnectionPool as of rails/rails 599c887858bc, with the server's side of
    each connection: a backend that goes on running the statement, in its
    transaction and with its lock, until the statement ends or is cancelled.
-   rails/rails#60066 is the bug, rails/rails#60105 (c8d588726c5, open) the
-   fix this model checks. README.md maps actions to methods.
+   rails/rails#60066 is the bug, and rails/rails#60105, merged as
+   bd1d29a32690, the fix this model was used to check, with
+   rails/rails#60545, merged as 599c887858bc. It also checks the cancel
+   #60105 had at 6ad658931228 and left out, and three designs. README.md
+   maps actions to methods.
 
    Pool.tla has no adapter and Adapter.tla has one thread and no server, so
    neither can say "the server still runs it". This module has a little of
@@ -27,25 +30,57 @@
    Fix60105   #60105: PostgreSQLAdapter#active? is false while libpq has a
               command in progress (PQTRANS_ACTIVE), and skip_verification?
               is false then when the connection can be restored
-   Cancel     planned in the review of #60105: PG::Connection#cancel before
-              `reset` in reconnect and before `close` in disconnect!
-              ("both"). "reconnect" has only the first, "none" neither
-   Four changes this model was used to design, none in rails/rails:
+   Cancel     cancel_query before `reset` in reconnect and first thing in
+              disconnect! ("both"), as #60105 had it in a7181fafe072, which
+              did not merge.
+              "reconnect" has only the first, "none" neither, and "skipped"
+              none in a rollback either, as with libpq >= 18 and pg < 1.6
+   CancelBounded  cancel_query is PG::CancelConnection with a deadline (pg >=
+              1.6 and libpq >= 17): it gives up on a server that does not
+              answer, and the statement runs on. FALSE: the blocking
+              PG::Connection#cancel, which waits for the server
+   CancelLate a bounded cancel may also give up on a server that answers,
+              but not within the deadline
+   Four changes this model was used to design, all merged: #60105 has A, B
+   and D, and #60545 is C:
    FixA       rollback_savepoint_transaction cancels the statement in flight
               and reads its result before it asks active?
    FixB       the COMMIT of a transaction that sent statements is never sent
-              after a reconnect: reconnect_can_restore_state? is false for it
+              after a reconnect: reconnect_can_restore_state? is false for
+              it. "dirty" is what #60105 merged: for a transaction that is
+              dirty?. An interrupt can keep one that sent a statement
+              clean, so two more, in no pull request: "materialized", for
+              one whose BEGIN was sent, and "in_flight", for a dirty one
+              and for a materialized one while a command is in progress
    FixC       a RealTransaction whose BEGIN was sent is committed or rolled
               back, whether or not @materialized was set
    FixD       ConnectionPool#reap calls disconnect! on the connection it
               removes because active? was false
+   Two more, for what the four leave, in no pull request:
+   FixE       a reconnect!(restore_transactions: true) that fails leaves the
+              TransactionManager it found: a rescue Exception around
+              attempt_configure_connection puts it back and sets
+              @needs_reconnect, since its transactions may say materialized
+              of a socket that has none. "masked" is that with interrupts
+              deferred while the rescue runs (Thread.handle_interrupt),
+              "unmasked" without
+   FixF       a connection that a transaction block threw away is not
+              connected again: throw_away! marks the adapter, and
+              reconnect! raises ConnectionNotEstablished for one that is
+              marked. "masked" is pool.remove, the mark and disconnect!
+              with interrupts deferred until all three are done;
+              "thrown" is the same without the mask, and "closed" is
+              disconnect!, pool.remove, the mark without it.
+              "invalidate" has no mark: the block invalidates the
+              transactions around it, so that their rollback sends nothing
 
    The environment:
    Rescues    the exceptions the application may rescue inside a transaction
               block and carry on from: "int" the interrupt, "err" a
               StandardError, and with "lost" also the one of a reconnect
               that failed and called disconnect!, which replaces the
-              TransactionManager
+              TransactionManager, and with "thrown" the one of an inner
+              block whose rollback raised, which threw the connection away
    Kills      Thread#kill may arrive too: ensure clauses run, rescue
               Exception does not
    MaxInt     how many interrupts and kills, MaxKill how many backends the
@@ -66,7 +101,7 @@
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS Clients, Idlers, Reaper, Conns, None, Backends,
-          Mysql, Fix60105, Cancel, FixA, FixB, FixC, FixD,
+          Mysql, Fix60105, Cancel, CancelBounded, CancelLate, FixA, FixB, FixC, FixD, FixE, FixF,
           Rescues, Kills, MaxInt, MaxKill, Stalls, ReaperOps, Shapes
 
 VARIABLES pool,      \* @connections
@@ -78,7 +113,8 @@ VARIABLES pool,      \* @connections
                      \* verify_timeout), @needs_reconnect, txs the
                      \* transactions of the block's TransactionManager,
                      \* detached (@transaction_manager is a new, empty one),
-                     \* @configuring_connection
+                     \* @configuring_connection, thrown (FixF: throw_away!
+                     \* marked it)
           be,        \* each backend of the server
           committed, \* the writes the server committed
           stalled,   \* the server answers no new connection
@@ -103,9 +139,13 @@ NoTok == <<>>
 Toks(t) == {<<t, n>> : n \in 0..3}
 
 Fresh == [sock |-> 0, pend |-> FALSE, verified |-> FALSE, recent |-> FALSE, needs |-> FALSE,
-          txs |-> <<>>, detached |-> FALSE, configuring |-> FALSE]
-\* a transaction: @materialized, dirty?, on the @stack, its BEGIN was sent, @restoring
-NewTx == [mat |-> FALSE, dirty |-> FALSE, on |-> TRUE, begun |-> FALSE, restoring |-> FALSE]
+          txs |-> <<>>, detached |-> FALSE, configuring |-> FALSE, thrown |-> FALSE]
+\* a transaction: @materialized, dirty?, on the @stack, its BEGIN was sent,
+\* @restoring, its state is invalidated, and (history) a statement of the
+\* application was sent in it, which dirty? misses when an interrupt arrives
+\* inside the rescue that dirties
+NewTx == [mat |-> FALSE, dirty |-> FALSE, on |-> TRUE, begun |-> FALSE, restoring |-> FALSE, inval |-> FALSE,
+          used |-> FALSE]
 \* a backend: st is "free" (none yet), "idle", "run" or "gone"; att its client
 \* still has the socket; kind and tok the statement it runs; res its result;
 \* tx, failed and sp its transaction, whether it is aborted and has the
@@ -115,11 +155,14 @@ Free == [st |-> "free", att |-> FALSE, kind |-> "", tok |-> NoTok, res |-> "ok",
          failed |-> FALSE, sp |-> FALSE, wOut |-> {}, wIn |-> {}, lock |-> FALSE]
 Gone == [Free EXCEPT !.st = "gone"]
 F(m) == [m |-> m, pc |-> "start", kind |-> "", mt |-> FALSE, ar |-> FALSE, tok |-> NoTok,
-         restore |-> FALSE, old |-> FALSE, saved |-> FALSE, i |-> 0]
+         restore |-> FALSE, old |-> FALSE, saved |-> FALSE, i |-> 0, exc |-> "none", tmd |-> FALSE]
+\* exc: the exception a rescue clause holds while it calls disconnect!; tmd:
+\* the TransactionManager a reconnect! found was a detached one
 \* kind: "w" a write and "r" a read of the application, "begin", "sp"
 \* (SAVEPOINT), "rbsp" (ROLLBACK TO SAVEPOINT), "relsp", "commit", "rollback",
 \* "cfg" (configure_connection) and "ping"; mt and ar are
 \* materialize_transactions and allow_retry
+D == [F("disc") EXCEPT !.pc = "cancel"]
 Q(kind, tok, mt, ar) == [F("q") EXCEPT !.kind = kind, !.tok = tok, !.mt = mt, !.ar = ar]
 
 Init == /\ pool = {} /\ owner = [c \in Conns |-> None] /\ maint = 0
@@ -215,7 +258,13 @@ Least(S) == CHOOSE i \in S : \A j \in S : i <= j
 \* TransactionManager#restorable? of @transaction_manager
 Restorable(a) == a.detached \/ \A i \in OnStack(a) : ~a.txs[i].dirty
 \* reconnect_can_restore_state?, for the query f
-CanRestore(a, f) == ~a.configuring /\ Restorable(a) /\ ~(FixB /\ f.kind = "commit" /\ a.txs[1].dirty)
+\* FixB: @committing_dirty is a flag of the TransactionManager that commits,
+\* which the adapter asks only while it is its own
+Committing(a) == CASE FixB = "dirty" -> a.txs[1].dirty
+                   [] FixB = "materialized" -> a.txs[1].mat \/ (FixC /\ a.txs[1].begun)
+                   [] FixB = "in_flight" -> a.txs[1].dirty \/ (a.txs[1].mat /\ a.pend)
+                   [] OTHER -> FALSE
+CanRestore(a, f) == ~a.configuring /\ Restorable(a) /\ ~(~a.detached /\ f.kind = "commit" /\ Committing(a))
 Skip(a, f) ==
   IF Fix60105 /\ ~Mysql /\ CanRestore(a, f) /\ a.pend THEN FALSE
   ELSE \/ a.verified /\ a.sock # 0 /\ ~a.needs
@@ -269,11 +318,13 @@ QSend ==
              ELSE IF be[s].st = "gone" THEN QRaise(t, [a EXCEPT !.pend = FALSE], TRUE) /\ UNCHANGED <<be, hist>>
              ELSE IF Mysql /\ a.pend THEN QRaise(t, a, FALSE) /\ UNCHANGED <<be, hist>>
              ELSE /\ be' = [be EXCEPT ![s].st = "run", ![s].kind = f.kind, ![s].tok = f.tok]
-                  /\ ad' = [ad EXCEPT ![c].pend = TRUE]
+                  /\ ad' = [ad EXCEPT ![c].pend = TRUE,
+                                      ![c].txs = IF f.kind \in {"w", "r"} /\ a.txs # <<>> /\ ~a.detached
+                                                   THEN [a.txs EXCEPT ![1].used = TRUE] ELSE a.txs]
                   /\ th' = [th EXCEPT ![t].stk = Goto(t, "wait"), ![t].csent = @ \/ f.kind = "commit"]
                   /\ stray' = (stray \/ (f.kind \in {"w", "r"} /\ ~inBlock /\ ~a.detached /\ be[s].tx))
                   /\ autoc' = (autoc \/ (f.kind = "w" /\ inBlock /\ ~be[s].tx))
-                  /\ elsewhere' = (elsewhere \/ (f.kind = "commit" /\ a.txs[1].dirty /\ ~be[s].tx))
+                  /\ elsewhere' = (elsewhere \/ (f.kind = "commit" /\ a.txs[1].used /\ ~be[s].tx))
                   /\ UNCHANGED leaked
     /\ UNCHANGED <<poolv, committed, env>>
 
@@ -289,6 +340,16 @@ QWait ==
                                                       !.txs = IF f.mt THEN Dirtied(a) ELSE a.txs]]
                   /\ th' = [th EXCEPT ![t].stk = Pop(t),
                                       ![t].acked = IF f.kind = "w" THEN @ \cup {f.tok} ELSE @]
+    /\ UNCHANGED <<poolv, be, committed, env, hist>>
+
+\* the rescue Exception of perform_sync_attempt goes on:
+\* dirty_current_transaction, and raise. An interrupt before it leaves the
+\* transaction clean
+QRescued ==
+  \E t \in Threads :
+    /\ At(t, "q", "rescued")
+    /\ ad' = [ad EXCEPT ![C(t)].txs = IF Top(t).mt THEN Dirtied(ad[C(t)]) ELSE @]
+    /\ th' = [th EXCEPT ![t].stk = Pop(t), ![t].exc = Top(t).exc]
     /\ UNCHANGED <<poolv, be, committed, env, hist>>
 
 \* materialize_transactions: materialize! each, BEGIN or SAVEPOINT ...
@@ -364,20 +425,28 @@ RStart ==
   \E t \in Threads :
     /\ At(t, "reconnect", "start")
     /\ LET c == C(t)  a == ad[c]
-       IN IF Top(t).restore /\ ~Restorable(a)
+       IN IF a.thrown
+            \* FixF: ConnectionNotEstablished, which a rollback takes for done
+            THEN th' = [th EXCEPT ![t].stk = Pop(t), ![t].exc = "err"] /\ UNCHANGED ad
+            ELSE IF Top(t).restore /\ ~Restorable(a)
             THEN /\ ad' = [ad EXCEPT ![c].verified = FALSE]
                  /\ th' = [th EXCEPT ![t].stk = Pop(t), ![t].exc = "err"]
+            \* attempt_configure_connection: @configuring_connection = true
             ELSE /\ ad' = [ad EXCEPT ![c].configuring = TRUE]
-                 /\ th' = [th EXCEPT ![t].stk = SetTop(t, [Top(t) EXCEPT !.pc = "cancel", !.saved = a.configuring])]
+                 /\ th' = [th EXCEPT ![t].stk = SetTop(t, [Top(t) EXCEPT !.pc = "cancel", !.saved = a.configuring,
+                                                                         !.tmd = a.detached])]
     /\ UNCHANGED <<poolv, be, committed, env, hist>>
 
-\* the planned PG::Connection#cancel, a connection of its own to the server
+\* cancel_query if query_in_progress?: a connection of its own to the
+\* server. It reaches the backend, or with a deadline it gives up
 Cancels(m) == Cancel = "both" \/ (Cancel = "reconnect" /\ m = "reconnect")
+GivesUp == CancelBounded /\ (stalled \/ CancelLate)
 CancelStep(t, m, next) ==
   /\ At(t, m, "cancel")
   /\ LET a == ad[C(t)]
      IN IF Cancels(m) /\ a.sock # 0 /\ a.pend
-          THEN ~stalled /\ be' = Cancelled(be, a.sock)
+          THEN \/ ~stalled /\ be' = Cancelled(be, a.sock)
+               \/ GivesUp /\ UNCHANGED be
           ELSE UNCHANGED be
   /\ th' = [th EXCEPT ![t].stk = Goto(t, next)]
   /\ UNCHANGED <<poolv, ad, committed, env, hist>>
@@ -402,7 +471,15 @@ RReset ==
 RConfigure ==
   \E t \in Threads :
     /\ At(t, "reconnect", "cfg")
-    /\ th' = [th EXCEPT ![t].stk = Call(t, "restore", Q("cfg", NoTok, FALSE, FALSE))]
+    /\ th' = [th EXCEPT ![t].stk = Call(t, "cfgd", Q("cfg", NoTok, FALSE, FALSE))]
+    /\ UNCHANGED <<poolv, ad, be, committed, env, hist>>
+
+\* the block of reset_transaction returned: from here its rescue Exception,
+\* which puts back the transactions it set aside, is behind
+RConfigured ==
+  \E t \in Threads :
+    /\ At(t, "reconnect", "cfgd")
+    /\ th' = [th EXCEPT ![t].stk = Goto(t, "restore")]
     /\ UNCHANGED <<poolv, ad, be, committed, env, hist>>
 
 \* the end of reset_transaction: @transaction_manager = old_state, and
@@ -434,6 +511,15 @@ RSet ==
     /\ th' = [th EXCEPT ![t].stk = SetTop(t, [Top(t) EXCEPT !.pc = "rloop", !.i = @ + 1])]
     /\ UNCHANGED <<poolv, be, committed, env, hist>>
 
+\* The ensure of attempt_configure_connection, and where reconnect! goes
+\* from there with the exception e: with FixE to a rescue of its own around
+\* it, which is one more step, since an interrupt may arrive before it. A
+\* kill runs no rescue.
+Leave(t, f, e) ==
+  IF FixE # "none" /\ f.restore /\ e \notin {"none", "kill"}
+    THEN [th EXCEPT ![t].exc = "none", ![t].stk = SetTop(t, [f EXCEPT !.pc = "ensure", !.exc = e])]
+    ELSE [th EXCEPT ![t].exc = e, ![t].stk = Pop(t)]
+
 RFinish ==
   \E t \in Threads :
     /\ At(t, "reconnect", "finish")
@@ -441,13 +527,38 @@ RFinish ==
     /\ th' = [th EXCEPT ![t].stk = Pop(t)]
     /\ UNCHANGED <<poolv, be, committed, env, hist>>
 
-\* disconnect!: reset_transaction and the flags, then the planned cancel, ...
-DStart ==
+\* the rescue Exception of attempt_configure_connection, once its disconnect!
+\* returned: raise, and the ensure
+RRescued ==
   \E t \in Threads :
-    /\ At(t, "disc", "start")
+    /\ At(t, "reconnect", "rescue")
+    /\ ad' = [ad EXCEPT ![C(t)].configuring = Top(t).saved]
+    /\ th' = Leave(t, Top(t), Top(t).exc)
+    /\ UNCHANGED <<poolv, be, committed, env, hist>>
+
+\* An interrupt that arrived while they were masked is raised where the mask
+\* ends, in place of the exception e that was on its way
+Deferred(e) == {<<e, 0>>} \cup (IF nint < MaxInt THEN {<<"int", 1>>} \cup (IF Kills THEN {<<"kill", 1>>} ELSE {}) ELSE {})
+
+\* FixE: @transaction_manager is the one
+\* reconnect!(restore_transactions: true) found, and @needs_reconnect
+REnsure ==
+  \E t \in Threads :
+    /\ At(t, "reconnect", "ensure")
+    /\ ad' = [ad EXCEPT ![C(t)].detached = Top(t).tmd, ![C(t)].needs = TRUE]
+    /\ \E d \in IF FixE = "unmasked" THEN {<<Top(t).exc, 0>>} ELSE Deferred(Top(t).exc) :
+         /\ th' = [th EXCEPT ![t].stk = Pop(t), ![t].exc = d[1]]
+         /\ nint' = nint + d[2]
+    /\ UNCHANGED <<poolv, be, committed, stalled, nkill, hist>>
+
+\* disconnect!: cancel_query (CancelStep), then reset_transaction and the
+\* flags, ...
+DFlags ==
+  \E t \in Threads :
+    /\ At(t, "disc", "flags")
     /\ ad' = [ad EXCEPT ![C(t)] = [@ EXCEPT !.verified = FALSE, !.recent = FALSE, !.needs = FALSE,
                                             !.detached = @ \/ ad[C(t)].txs # <<>>]]
-    /\ th' = [th EXCEPT ![t].stk = Goto(t, "cancel")]
+    /\ th' = [th EXCEPT ![t].stk = Goto(t, "close")]
     /\ UNCHANGED <<poolv, be, committed, env, hist>>
 
 \* ... then PG::Connection#close
@@ -459,9 +570,15 @@ DClose ==
     /\ th' = [th EXCEPT ![t].stk = Pop(t)]
     /\ UNCHANGED <<poolv, committed, env, hist>>
 
-\* cancel_any_running_query of PostgreSQL: cancel, then wait for the result
-CancelAny(bes, a) == IF ~Mysql /\ a.sock # 0 /\ a.pend THEN Cancelled(bes, a.sock) ELSE bes
+\* cancel_any_running_query of PostgreSQL: cancel_query, then wait for the
+\* result (PG::Connection#block; the query that follows waits in QSend). The
+\* cancel reaches the backend, or it gives up or is skipped and the statement
+\* runs to its end
 NeedsCancel(a) == ~Mysql /\ a.sock # 0 /\ a.pend /\ Busy(a.sock)
+CancelAny(a) ==
+  IF ~NeedsCancel(a) THEN UNCHANGED be
+  ELSE \/ Cancel # "skipped" /\ ~stalled /\ be' = Cancelled(be, a.sock)
+       \/ (Cancel = "skipped" \/ GivesUp) /\ UNCHANGED be
 
 \* SavepointTransaction#rollback: rollback_to_savepoint(name) if active?
 RbInStart ==
@@ -470,13 +587,20 @@ RbInStart ==
     /\ LET a == ad[C(t)]
        IN IF Len(a.txs) = 2 /\ a.txs[2].mat
             THEN IF FixA /\ ~Mysql
-                   THEN /\ NeedsCancel(a) => ~stalled
-                        /\ be' = CancelAny(be, a)
-                        /\ ad' = [ad EXCEPT ![C(t)].pend = IF a.sock # 0 /\ be[a.sock].st # "gone" THEN FALSE ELSE @]
-                        /\ th' = [th EXCEPT ![t].stk = Call(t, "chk", F("active"))]
-                   ELSE th' = [th EXCEPT ![t].stk = Call(t, "chk", F("active"))] /\ UNCHANGED <<ad, be>>
-            ELSE th' = [th EXCEPT ![t].stk = Goto(t, "pop")] /\ UNCHANGED <<ad, be>>
-    /\ UNCHANGED <<poolv, committed, env, hist>>
+                   THEN CancelAny(a) /\ th' = [th EXCEPT ![t].stk = Goto(t, "drain")]
+                   ELSE th' = [th EXCEPT ![t].stk = Call(t, "chk", F("active"))] /\ UNCHANGED be
+            ELSE th' = [th EXCEPT ![t].stk = Goto(t, "pop")] /\ UNCHANGED be
+    /\ UNCHANGED <<poolv, ad, committed, env, hist>>
+
+\* FixA: block and discard_results wait for the statement and read its result
+RbInDrain ==
+  \E t \in Threads :
+    /\ At(t, "rbin", "drain")
+    /\ LET a == ad[C(t)]
+       IN /\ ~(a.pend /\ Busy(a.sock))
+          /\ ad' = [ad EXCEPT ![C(t)].pend = IF a.sock # 0 /\ be[a.sock].st # "gone" THEN FALSE ELSE @]
+    /\ th' = [th EXCEPT ![t].stk = Call(t, "chk", F("active"))]
+    /\ UNCHANGED <<poolv, be, committed, env, hist>>
 
 RbInCheck ==
   \E t \in Threads :
@@ -497,15 +621,14 @@ RbInPop ==
     /\ th' = [th EXCEPT ![t] = [InnerGone(t, @) EXCEPT !.stk = Pop(t)]]
     /\ UNCHANGED <<poolv, be, committed, env, hist>>
 
-\* RealTransaction#rollback: rollback_db_transaction if materialized?, which
-\* is cancel_any_running_query and ROLLBACK
+\* RealTransaction#rollback: rollback_db_transaction if materialized? and
+\* unless @state.invalidated?, which is cancel_any_running_query and ROLLBACK
 RbOutStart ==
   \E t \in Threads :
     /\ At(t, "rbout", "start")
     /\ LET a == ad[C(t)]
-       IN IF a.txs # <<>> /\ (a.txs[1].mat \/ (FixC /\ a.txs[1].begun))
-            THEN /\ NeedsCancel(a) => ~stalled
-                 /\ be' = CancelAny(be, a)
+       IN IF a.txs # <<>> /\ (a.txs[1].mat \/ (FixC /\ a.txs[1].begun)) /\ ~a.txs[1].inval
+            THEN /\ CancelAny(a)
                  /\ th' = [th EXCEPT ![t].stk = Call(t, "pop", Q("rollback", NoTok, TRUE, FALSE))]
             ELSE th' = [th EXCEPT ![t].stk = Goto(t, "pop")] /\ UNCHANGED be
     /\ UNCHANGED <<poolv, ad, committed, env, hist>>
@@ -517,31 +640,83 @@ RbOutPop ==
     /\ th' = [th EXCEPT ![t] = [OuterGone(t, @) EXCEPT !.stk = Pop(t)]]
     /\ UNCHANGED <<poolv, be, committed, env, hist>>
 
+\* throw_away!: pool.remove, then the mark of FixF, then disconnect!. With
+\* "closed": disconnect!, pool.remove, the mark
+TaStart ==
+  \E t \in Threads :
+    /\ At(t, "ta", "start")
+    /\ th' = [th EXCEPT ![t].stk = IF FixF = "closed" THEN Call(t, "remove", D) ELSE Goto(t, "remove")]
+    /\ UNCHANGED <<poolv, ad, be, committed, env, hist>>
+
+TaRemove ==
+  \E t \in Threads :
+    /\ At(t, "ta", "remove")
+    /\ pool' = pool \ {C(t)}
+    /\ th' = [th EXCEPT ![t].stk = Goto(t, "mark")]
+    /\ UNCHANGED <<owner, maint, ad, be, committed, env, hist>>
+
+TaMark ==
+  \E t \in Threads :
+    /\ At(t, "ta", "mark")
+    /\ ad' = [ad EXCEPT ![C(t)].thrown = @ \/ FixF \in {"thrown", "closed", "masked"}]
+    /\ th' = [th EXCEPT ![t].stk = IF FixF = "closed" THEN Goto(t, "end") ELSE Call(t, "end", D)]
+    /\ UNCHANGED <<poolv, be, committed, env, hist>>
+
+\* FixF "invalidate", after throw_away!: the transactions around the block
+\* went with the connection. With "masked" the mask ends here
+TaEnd ==
+  \E t \in Threads :
+    /\ At(t, "ta", "end")
+    /\ ad' = [ad EXCEPT ![C(t)].txs = IF FixF = "invalidate" THEN [i \in DOMAIN @ |-> [@[i] EXCEPT !.inval = TRUE]] ELSE @]
+    /\ \E d \in IF FixF = "masked" THEN Deferred("none") ELSE {<<"none", 0>>} :
+         /\ th' = [th EXCEPT ![t].stk = Pop(t), ![t].exc = d[1]]
+         /\ nint' = nint + d[2]
+    /\ UNCHANGED <<poolv, be, committed, stalled, nkill, hist>>
+
+\* The interrupt arrived inside cancel_query: the request went out, or not
+Interrupted(f, a) ==
+  IF f.pc = "cancel" /\ Cancels(f.m) /\ a.sock # 0 /\ a.pend
+    THEN (~stalled /\ be' = Cancelled(be, a.sock)) \/ UNCHANGED be
+    ELSE UNCHANGED be
+
 \* An exception leaves a frame: its rescue and ensure clauses.
 Unwind ==
   \E t \in Threads :
     /\ th[t].exc # "none" /\ Stk(t) # <<>>
     /\ LET c == C(t)  a == ad[c]  f == Top(t)  e == th[t].exc
-       IN CASE f.m = "q" /\ f.pc \in {"send", "wait"} ->
-                 \* perform_sync_attempt: rescue Exception clears @verified and
-                 \* dirties, and a kill does not run it. (with_raw_connection
-                 \* dirties in an ensure; the QueryIntent path is modelled.)
-                 /\ ad' = [ad EXCEPT ![c] = [a EXCEPT !.verified = IF e = "int" THEN FALSE ELSE @,
-                                                      !.recent = IF e = "int" THEN FALSE ELSE @,
-                                                      !.txs = IF f.mt /\ e # "kill" THEN Dirtied(a) ELSE @]]
+       IN CASE f.m = "q" /\ f.pc \in {"send", "wait"} /\ e = "int" ->
+                 \* perform_sync_attempt: rescue Exception clears @verified,
+                 \* and then dirties (QRescued). (with_raw_connection dirties
+                 \* in an ensure; the QueryIntent path is modelled.)
+                 /\ ad' = [ad EXCEPT ![c].verified = FALSE, ![c].recent = FALSE]
+                 /\ th' = [th EXCEPT ![t].exc = "none", ![t].stk = SetTop(t, [f EXCEPT !.pc = "rescued", !.exc = e])]
+                 /\ UNCHANGED be
+            [] f.m = "q" /\ f.pc \in {"send", "wait"} ->
+                 \* a kill does not run that rescue
+                 /\ ad' = [ad EXCEPT ![c].txs = IF f.mt /\ e # "kill" THEN Dirtied(a) ELSE @]
                  /\ th' = [th EXCEPT ![t].stk = Pop(t)] /\ UNCHANGED be
-            [] f.m = "reconnect" /\ e = "kill" ->
-                 \* attempt_configure_connection: only its ensure runs
+            [] f.m = "reconnect" /\ f.pc = "ensure" ->
+                 \* inside the rescue of FixE "unmasked", before its assignment
+                 th' = [th EXCEPT ![t].stk = Pop(t)] /\ UNCHANGED <<ad, be>>
+            [] f.m = "reconnect" /\ f.pc # "start" /\ (e = "kill" \/ f.pc = "rescue") ->
+                 \* attempt_configure_connection: only the ensure clauses
+                 \* run, for a kill and for an exception that arrives inside
+                 \* its rescue
+                 /\ Interrupted(f, a)
                  /\ ad' = [ad EXCEPT ![c].configuring = f.saved]
-                 /\ th' = [th EXCEPT ![t].stk = Pop(t)] /\ UNCHANGED be
-            [] f.m = "reconnect" ->
-                 \* attempt_configure_connection: rescue Exception calls
-                 \* disconnect!, in one step
-                 /\ be' = Drop(IF Cancel = "both" /\ a.pend THEN Cancelled(be, a.sock) ELSE be, a.sock)
-                 /\ ad' = [ad EXCEPT ![c] = [a EXCEPT !.sock = 0, !.pend = FALSE, !.verified = FALSE, !.recent = FALSE,
-                                                      !.needs = FALSE, !.configuring = f.saved,
-                                                      !.detached = a.txs # <<>>]]
-                 /\ th' = [th EXCEPT ![t].stk = Pop(t)]
+                 /\ th' = Leave(t, f, e)
+            [] f.m = "reconnect" /\ f.pc # "start" ->
+                 \* the rescue Exception of reset_transaction puts back the
+                 \* transactions it set aside, unless its block had returned,
+                 \* and the one of attempt_configure_connection calls
+                 \* disconnect!, which is interrupted like any other
+                 /\ Interrupted(f, a)
+                 /\ ad' = [ad EXCEPT ![c].detached = IF f.pc \in {"cfg", "cfgd"} /\ f.old THEN FALSE ELSE @]
+                 /\ th' = [th EXCEPT ![t].exc = "none",
+                                     ![t].stk = Push(t, [f EXCEPT !.pc = "rescue", !.exc = e], D)]
+            [] f.m = "disc" ->
+                 /\ Interrupted(f, a)
+                 /\ th' = [th EXCEPT ![t].stk = Pop(t)] /\ UNCHANGED ad
             [] f.m = "mat" /\ f.pc = "set" /\ e = "err" /\ ~a.detached /\ f.i <= Len(a.txs) ->
                  \* FixC: the server answered the BEGIN with an error, or the
                  \* connection is lost: there is no transaction to end
@@ -602,7 +777,9 @@ Release(t) ==
   /\ LET c == C(t)
      IN IF c \in pool
           THEN /\ owner' = [owner EXCEPT ![c] = None]
-               /\ ad' = [ad EXCEPT ![c].detached = FALSE]
+               \* the block is over, and its transactions were popped; an
+               \* interrupt inside throw_away! leaves the connection here
+               /\ ad' = [ad EXCEPT ![c].detached = FALSE, ![c].txs = <<>>]
                /\ UNCHANGED <<be, leaked>>
           ELSE Forget(c) /\ owner' = [owner EXCEPT ![c] = None]
   /\ th' = [th EXCEPT ![t].c = None, ![t].pc = IF th[t].dying THEN "dead" ELSE "idle",
@@ -681,11 +858,11 @@ Tx5(t) == /\ App(t, "tx5")
           /\ th' = [th EXCEPT ![t].pc = "rel"]
           /\ UNCHANGED <<poolv, be, committed, env, hist>>
 
-\* throw_away!: pool.remove and disconnect!
-ThrowAway(t, p) == /\ pool' = pool \ {C(t)}
-                   /\ th' = [th EXCEPT ![t].exc = "none", ![t].pc = p, ![t].stk = <<F("disc")>>,
+\* the ensure of within_new_transaction, for a transaction that is not
+\* completed: throw_away!
+ThrowAway(t, p) == /\ th' = [th EXCEPT ![t].exc = "none", ![t].pc = p, ![t].stk = <<F("ta")>>,
                                        ![t].pexc = IF th[t].pexc = "none" THEN th[t].exc ELSE @]
-                   /\ UNCHANGED <<owner, maint>>
+                   /\ UNCHANGED poolv
 \* rollback_transaction, for the exception e
 RollBack(t, m, p, e) == /\ th' = [th EXCEPT ![t].exc = "none", ![t].pexc = e, ![t].pc = p, ![t].stk = <<F(m)>>]
                         /\ UNCHANGED poolv
@@ -730,12 +907,20 @@ AfterRollback(t) ==
                \/ /\ e \in Rescues /\ (~ad[C(t)].detached \/ "lost" \in Rescues)
                   /\ th' = [th EXCEPT ![t].pc = "tx3", ![t].pexc = "none", ![t].sawErr = @ \/ e = "err"]
                \/ th' = [th EXCEPT ![t].pc = "rbo", ![t].stk = <<F("rbout")>>]
-          [] th[t].pc = "tai" -> th' = [th EXCEPT ![t].pc = "rbo", ![t].stk = <<F("rbout")>>]
+          \* the inner block threw the connection away: the application may
+          \* rescue around that block too, with "thrown" in Rescues
+          [] th[t].pc = "tai" ->
+               \/ /\ e \in Rescues /\ "thrown" \in Rescues
+                  /\ th' = [th EXCEPT ![t].pc = "tx3", ![t].pexc = "none", ![t].sawErr = @ \/ e = "err"]
+               \/ th' = [th EXCEPT ![t].pc = "rbo", ![t].stk = <<F("rbout")>>]
           [] OTHER -> Ends(t, e)
   /\ UNCHANGED <<poolv, ad, be, committed, env, hist>>
 
 Interrupt(t) ==
   /\ nint < MaxInt /\ t \notin Idlers /\ th[t].alive /\ th[t].c # None /\ th[t].exc = "none"
+  /\ ~(FixE = "masked" /\ At(t, "reconnect", "ensure"))
+  \* before the mask of throw_away! begins it may, and then nothing of it runs
+  /\ ~(FixF = "masked" /\ \E i \in 1..Len(Stk(t)) : Stk(t)[i].m = "ta" /\ Stk(t)[i].pc # "start")
   /\ \E e \in {"int"} \cup (IF Kills THEN {"kill"} ELSE {}) : th' = [th EXCEPT ![t].exc = e]
   /\ nint' = nint + 1
   /\ UNCHANGED <<poolv, ad, be, committed, stalled, nkill, hist>>
@@ -762,7 +947,7 @@ KeepAlive ==
 
 KeepAlive2 ==
   /\ App(Reaper, "keep")
-  /\ th' = [th EXCEPT ![Reaper].pc = "maint", ![Reaper].stk = IF th[Reaper].ret THEN <<>> ELSE <<F("disc")>>]
+  /\ th' = [th EXCEPT ![Reaper].pc = "maint", ![Reaper].stk = IF th[Reaper].ret THEN <<>> ELSE <<D>>]
   /\ UNCHANGED <<poolv, ad, be, committed, env, hist>>
 
 \* return_from_maintenance; preconnect rescues what connect! raised
@@ -792,7 +977,7 @@ Reap2 ==
                /\ th' = [th EXCEPT ![Reaper].c = None, ![Reaper].pc = "idle"]
                /\ UNCHANGED <<pool, ad, leaked>>
           ELSE /\ pool' = pool \ {c}
-               /\ IF FixD THEN /\ th' = [th EXCEPT ![Reaper].pc = "drop", ![Reaper].stk = <<F("disc")>>]
+               /\ IF FixD THEN /\ th' = [th EXCEPT ![Reaper].pc = "drop", ![Reaper].stk = <<D>>]
                                /\ UNCHANGED <<owner, ad, be, leaked>>
                           ELSE /\ Forget(c) /\ owner' = [owner EXCEPT ![c] = None]
                                /\ th' = [th EXCEPT ![Reaper].c = None, ![Reaper].pc = "idle"]
@@ -804,7 +989,7 @@ Flush ==
   /\ \E c \in pool :
        /\ owner[c] = None
        /\ pool' = pool \ {c} /\ owner' = [owner EXCEPT ![c] = Reaper]
-       /\ th' = [th EXCEPT ![Reaper].c = c, ![Reaper].pc = "drop", ![Reaper].stk = <<F("disc")>>]
+       /\ th' = [th EXCEPT ![Reaper].c = c, ![Reaper].pc = "drop", ![Reaper].stk = <<D>>]
   /\ UNCHANGED <<maint, ad, be, committed, env, hist>>
 
 Dropped ==
@@ -813,11 +998,12 @@ Dropped ==
   /\ th' = [th EXCEPT ![Reaper].c = None, ![Reaper].pc = "idle", ![Reaper].exc = "none"]
   /\ UNCHANGED <<pool, maint, committed, env, stray, autoc, elsewhere>>
 
-Adapter == QReady \/ QReady2 \/ QSend \/ QWait \/ MLoop \/ MSet \/ Active \/ Pong
-           \/ VStart \/ VCheck \/ VEnd \/ RStart \/ RReset \/ RConfigure \/ RRestore \/ RLoop
-           \/ RSet \/ RFinish \/ DStart \/ DClose \/ RbInStart \/ RbInCheck \/ RbInPop
+Adapter == QReady \/ QReady2 \/ QSend \/ QWait \/ QRescued \/ MLoop \/ MSet \/ Active \/ Pong
+           \/ VStart \/ VCheck \/ VEnd \/ RStart \/ RReset \/ RConfigure \/ RConfigured \/ RRestore \/ RLoop
+           \/ RSet \/ RFinish \/ RRescued \/ REnsure \/ TaStart \/ TaRemove \/ TaMark \/ TaEnd \/ DFlags \/ DClose
+           \/ RbInStart \/ RbInDrain \/ RbInCheck \/ RbInPop
            \/ RbOutStart \/ RbOutPop \/ Unwind
-           \/ \E t \in Threads : QStart(t) \/ CancelStep(t, "reconnect", "reset") \/ CancelStep(t, "disc", "close")
+           \/ \E t \in Threads : QStart(t) \/ CancelStep(t, "reconnect", "reset") \/ CancelStep(t, "disc", "flags")
 Client(t) == Checkout(t) \/ BgWait(t) \/ Release(t) \/ Body(t) \/ Tx1(t) \/ Tx2(t) \/ In1(t) \/ In2(t)
              \/ In3(t) \/ Tx3(t) \/ Tx4(t) \/ Tx5(t) \/ AppRaise(t) \/ AfterRollback(t) \/ Interrupt(t)
 Next == Adapter \/ (\E t \in Clients : Client(t))
@@ -836,17 +1022,20 @@ Abandoned(c) ==
         /\ \E i \in 1..Len(Stk(t)) : \/ Stk(t)[i].m = "q" /\ Stk(t)[i].pc = "wait"
                                      \/ Stk(t)[i].m = "active" /\ Stk(t)[i].pc = "pong"
 \* t waits for an abandoned statement of the application to end: in
-\* discard_results, or in the `query ";"` of active?
+\* discard_results, in the `query ";"` of active?, or in the rollback of a
+\* savepoint whose cancel did nothing
 Drains(t) ==
   /\ Running(t) /\ ~Mysql
   /\ \/ Top(t).m = "q" /\ Top(t).pc = "send"
+     \/ Top(t).m = "rbin" /\ Top(t).pc = "drain"
      \/ Top(t).m = "active" /\ Top(t).pc = "start" /\ ~Fix60105
   /\ Busy(ad[C(t)].sock) /\ Abandoned(C(t)) /\ be[ad[C(t)].sock].kind \in {"w", "r"}
 \* t waits for a server that does not answer: in a cancel, or in a connect
 StalledIn(t) ==
   /\ Running(t) /\ stalled
   /\ \/ Top(t).m = "reconnect" /\ Top(t).pc = "reset"
-     \/ Top(t).m \in {"reconnect", "disc"} /\ Top(t).pc = "cancel" /\ Cancels(Top(t).m) /\ ad[C(t)].pend
+     \/ /\ Top(t).m \in {"reconnect", "disc"} /\ Top(t).pc = "cancel" /\ Cancels(Top(t).m) /\ ad[C(t)].pend
+        /\ ~CancelBounded
 
 \* rails/rails#60066: outside a transaction, nothing waits for an abandoned
 \* statement,
@@ -860,7 +1049,8 @@ NoCheckoutBehindAbandoned == ~(Starved /\ Drains(Reaper))
 \* rails/rails#58990: nor for a connection whose maintenance waits for a
 \* server that does not answer.
 NoCheckoutBehindStall == ~(Starved /\ StalledIn(Reaper))
-\* disconnect! never waits for the server.
+\* disconnect! never waits for the server without a bound: a cancel with a
+\* deadline (CancelBounded) waits for it at most, and is not counted.
 DisconnectNeverWaits == \A t \in Threads : StalledIn(t) => Top(t).m # "disc"
 \* The server runs no statement of the application for a client that is gone
 \* (one of configure_connection ends at once),
@@ -889,6 +1079,8 @@ NoAutocommit == ~autoc
 \* No connection is dropped with its socket open: its backend would stay
 \* until the garbage collector finds the PG::Connection.
 NoLeakedSocket == ~leaked
+\* FixF: the pool has no connection that refuses to connect.
+ThrownAwayIsRemoved == \A c \in pool : ~ad[c].thrown
 \* Only the thread that owns a connection runs anything on it.
 HolderOwns == \A t \in Threads : th[t].c # None => owner[th[t].c] = t
 =============================================================================
