@@ -78,6 +78,10 @@ check active_record/pool Pool late_unpin_disconnect     violation PinnedDisconne
 check active_record/pool Pool unpin_locked              pass
 check active_record/pool Pool unpin_locked_tx           pass
 check active_record/pool Pool unpin_locked_tx_any       pass
+# a second one: unpin_connection! in one critical section, and a group operation that keeps the monitor from its last look to the end of its block
+check active_record/pool Pool unpin_atomic              pass
+check active_record/pool Pool unpin_atomic_tx           pass
+check active_record/pool Pool unpin_atomic_tx_any       pass
 # fixed bugs, replayed
 check active_record/pool Pool before_4992df6            violation LeaseRecorded
 check active_record/pool Pool before_fb13445            violation NoLeak

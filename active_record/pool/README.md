@@ -243,7 +243,9 @@ sequenceDiagram
 | `Pin`, `NestedPin`, `UnpinA`, `Unpinned` | `#pin_connection!` (which puts the connection back into `@connections` when it is not there) and `#unpin_connection!` with `@pinned_connections_depth`, and the `checkin` of the last unpin |
 | `PinLock`, `PinEnter` | the loop of `#checkout` while a connection is pinned: `lock.synchronize` on the lock it read, then `synchronize`, the check that the connection and that lock are still the pinned ones, and `connection.verify`, which may take the pinned connection's lock. Before #58490, `@pinned_connection.verify` without that check |
 | `GPinnedDisc` | `#disconnect_pinned_connection` at the end of `#disconnect` and `#clear_reloadable_connections`, outside the monitor and the reaper lock, on the connection the block saw pinned |
-| `UnpinLock` | only with the design `UnpinLocksReaper`: `#unpin_connection!` inside the connection's lock, before it takes `@reaper_lock` |
+| `UnpinLock` | only with the designs: `#unpin_connection!` inside the connection's lock, before it takes `@reaper_lock` (`UnpinLocksReaper`) or the monitor (`UnpinAtomic`) |
+| `UnpinNow` | only with `UnpinAtomic`: the rest of `#unpin_connection!`, in one critical section |
+| `GMidBlock` | only with `GroupHoldsMonitor` and without `UnpinAtomic`: an unpin outside the monitor while the block of a group operation runs |
 | `TxBegin`, `TxEnd`, `GCall` | a thread that holds the pinned connection's lock for a while, as `TransactionManager#within_new_transaction` does around its block, and calls a group operation from there |
 | `GBlock`, `GResume` | a group operation that takes the pinned connection's lock while it has the monitor. In the replayed bugs, as `#checkout_for_exclusive_access` and `conn.disconnect!` did. On current main, the `checkin` of its block on a connection whose unpin is under way |
 | `Discard`, `ConnectDiscarded` | `#discard!`, and the second critical section of `#try_to_checkout_new_connection` on a discarded pool |
@@ -336,13 +338,16 @@ Without the last assumption of `pinned_group`, an unpin during a group operation
 | `late_unpin_raises` | the same, `NoPoolError` only | violated in 13 states |
 | `late_unpin_disconnect` | the same, `PinnedDisconnectIsPinned` only | violated in 16 states |
 
-### A design for the late unpin
+### Two designs for the late unpin
 
 | Configuration | Meaning | Result |
 |---|---|---|
 | `unpin_locked` | `pinned_group` with a pin or an unpin at any time, any thread running the group operation, and both changes of the design | holds, 4,839,154 states |
 | `unpin_locked_tx` | `pinned_tx` with a pin or an unpin at any time, and both changes | holds, 1,251,709 states |
 | `unpin_locked_tx_any` | `pinned_tx_any` the same way, with `PinnedDisconnectIsPinned` | holds, 7,099,037 states |
+| `unpin_atomic` | as `unpin_locked`, with the three changes of the second design | holds, 4,517,139 states |
+| `unpin_atomic_tx` | as `unpin_locked_tx` | holds, 1,224,201 states |
+| `unpin_atomic_tx_any` | as `unpin_locked_tx_any` | holds, 6,549,848 states |
 
 ### Replays
 
@@ -569,7 +574,7 @@ The trace TLC reports ends with the connection in the queue, before any thread c
 
 `disconnect!`, `clear_reloadable_connections` and `clear_reloadable_connections!` go through the same three reads. It takes a group operation in one thread while another thread unpins: a transactional test whose teardown runs while a server thread, or a thread the test started, disconnects or reloads the pool. Not seen in the wild. A loop of pins and unpins against a loop of `disconnect` did not hit it in four runs of ten seconds, 400,000 to 650,000 unpins and about 5,000 disconnects each: the windows are a few lines of Ruby wide.
 
-**A design.** Two changes, each a switch of the model that is off for current main:
+**A first design.** Two changes, each a switch of the model that is off for current main:
 
 - `UnpinLocksReaper`: `unpin_connection!` takes `@reaper_lock` around what it does, inside the connection's lock. A group operation and an unpin then exclude each other: the unpin waits for the block to end, or the group operation finds the connection unpinned and in use, and waits for it as for any other. The order is the one a transaction block that calls a group operation has, the connection's lock and then `@reaper_lock`, which #60263 made safe.
 - `RecheckPinnedDisc`: `disconnect_pinned_connection` runs after `@reaper_lock` is released, so the first change does not reach it. It calls `disconnect!` only when the connection it was given is still the pinned one, with the lock it took, as `checkout` does since #58490.
@@ -659,6 +664,132 @@ What it costs:
 - `discard!` takes `@reaper_lock` and then, in the MySQL adapters, the connection's lock. An unpin now takes them in the other order. The two already wait for each other through the monitor today, and `discard!` is for the child of a fork.
 
 `pin_connection!` is left alone: the model holds with a pin at any time.
+
+**A second design, without that wait.** The first design has `unpin_connection!` wait for the group operation. This one has it never wait for more than a critical section. The first two outcomes come from a group operation that counts the pinned connection once and trusts that count until its block is over: here it keeps no count, and the pin cannot end between its last look and the end of its block.
+
+- `UnpinAtomic`: `unpin_connection!` does what it does in one critical section of the monitor, inside the connection's lock, so `@pinned_connection` is written under the monitor. The order is the one its `checkin` already has.
+- `GroupHoldsMonitor`: a group operation keeps no count. In each round it has every connection when each is its own or the pinned one, and it keeps the monitor from the round that finds so to the end of its block. In the Ruby below it has the monitor from `reap` on, and gives it up only in `@cond.wait`, while it waits for a connection. The model checks the weaker version: `reap`, each round and each checkin after a timeout are steps other threads may come between.
+- `RecheckPinnedDisc`, as in the first design, with the check and the `disconnect!` inside the monitor: an unpin cannot come between the two, also when the pin has no lock.
+
+```ruby
+def unpin_connection! # :nodoc:
+  raise "There isn't a pinned connection #{object_id}" unless @pinned_connection
+
+  @pinned_connection.lock.synchronize do
+    synchronize do
+      @pinned_connections_depth -= 1
+      connection = @pinned_connection
+      @pinned_connection = nil if @pinned_connections_depth.zero?
+
+      if @pinned_connection.nil?
+        connection.pinned = false
+        connection.steal!
+        connection.lock_thread = nil
+        checkin(connection)
+      end
+    end
+  end
+end
+
+def disconnect_pinned_connection(connection)
+  lock = connection.lock
+  lock.synchronize do
+    synchronize do
+      connection.disconnect! if @pinned_connection.equal?(connection) && connection.lock.equal?(lock)
+    end
+  end
+end
+
+def with_exclusively_acquired_all_connections(raise_on_acquisition_timeout = true)
+  @reaper_lock.synchronize do
+    with_new_connections_blocked do
+      synchronize do
+        attempt_to_checkout_all_existing_connections(raise_on_acquisition_timeout)
+        yield
+      end
+    end
+  end
+end
+
+def attempt_to_checkout_all_existing_connections(raise_on_acquisition_timeout = true)
+  synchronize do
+    reap # No need to wait for dead owners
+  end
+
+  newly_checked_out = []
+  timeout_time      = Process.clock_gettime(Process::CLOCK_MONOTONIC) + (@checkout_timeout * 2)
+
+  @available.with_a_bias_for(ActiveSupport::IsolatedExecutionState.context) do
+    loop do
+      synchronize do
+        context = ActiveSupport::IsolatedExecutionState.context
+        return if @now_connecting == 0 && @connections.all? { |conn| conn.owner == context || conn.equal?(@pinned_connection) }
+
+        remaining_timeout = timeout_time - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        remaining_timeout = 0 if remaining_timeout < 0
+        newly_checked_out << checkout_for_exclusive_access(remaining_timeout)
+      end
+    end
+  end
+  # the rescues and the ensure as they are
+end
+```
+
+After, where the first diagram above has the unpin between the count and the block:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant P as pinning thread<br/>unpin_connection!
+  participant G as disconnect thread<br/>ConnectionPool#35;disconnect
+  Note over G: holds @reaper_lock and the monitor
+  G->>G: attempt_to_checkout_all_existing_connections:<br/>every connection is its own or the pinned one, return
+  Note over P: holds the pinned connection's lock
+  P->>G: unpin_connection!: synchronize waits for the monitor
+  G->>G: the block: pinned_connection = @pinned_connection,<br/>checkin conn does nothing for it,<br/>@connections = [pinned_connection]
+  Note over G: holds no lock
+  Note over P: holds the pinned connection's lock<br/>and the monitor
+  P->>P: @pinned_connections_depth -= 1, @pinned_connection = nil,<br/>connection.steal!, connection.lock_thread = nil,<br/>checkin(connection): conn.expire, @available.add conn
+  Note over P: holds no lock
+  Note over G: holds the lock it read, a NullLock by now,<br/>and the monitor
+  G->>G: disconnect_pinned_connection(pinned_connection):<br/>@pinned_connection.equal?(connection) is false, nothing to do
+```
+
+And where the first design costs the `disconnect` its timeout: it waits for a connection, and the thread that holds it pins it and unpins it.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant P as pinning thread<br/>pin_connection!, unpin_connection!
+  participant G as disconnect thread<br/>ConnectionPool#35;disconnect
+  Note over G: holds @reaper_lock and the monitor
+  G->>G: a connection is another thread's and not pinned:<br/>checkout_for_exclusive_access
+  Note over G: holds @reaper_lock
+  G->>G: @cond.wait
+  Note over P: holds no lock
+  P->>P: pin_connection!(true): @pinned_connection = connection
+  Note over P: holds the pinned connection's lock<br/>and the monitor
+  P->>G: unpin_connection!: @pinned_connection = nil, connection.steal!,<br/>checkin(connection): @available.add conn, @cond.signal
+  Note over P: holds no lock
+  Note over G: holds @reaper_lock and the monitor
+  G->>G: conn.lease, and every connection is its own:<br/>return, and the block
+```
+
+`unpin_atomic`, `unpin_atomic_tx` and `unpin_atomic_tx_any` hold with the three changes, with a pin or an unpin at any time, and `unpin_atomic` with any thread running the group operation. Each change is needed. On `late_unpin` with every invariant of `pinned_group`: without `GroupHoldsMonitor`, `GroupWaits` is violated in 12 states; without `UnpinAtomic`, `NoLockCycle` in 10; without `RecheckPinnedDisc`, `PinnedDisconnectIsPinned` in 15. These three were run once and are not in `bin/check`. The one without `UnpinAtomic` is not an interleaving the model found: the block is one step with `GroupHoldsMonitor`, so the unpin that writes `@pinned_connection` in the middle of it is an action of its own (`GMidBlock`), written with the wait of `late_unpin_deadlock` in it. The unpin that is one step further, and raises, is not modelled there.
+
+In Ruby, on a clone of `fe38b17a171` with the changes, the same tests as for the first design give the same results. Two more were written, run on main and on both designs, and not kept:
+
+| | main | first design | second design |
+|---|---|---|---|
+| a `disconnect` waits for a connection whose thread pins and unpins it | disconnects | `ExclusiveConnectionTimeoutError` | disconnects |
+| a pin without a lock is unpinned between the check of `disconnect_pinned_connection` and its `disconnect!` | the connection is closed under the thread that checked it out | the same | the unpin waits |
+
+What it costs:
+
+- `disconnect_pinned_connection` calls `disconnect!` on the pinned connection with the monitor, as the block does for every other connection. It takes the connection's lock first, so the order of #60262 is kept.
+- A group operation holds the monitor from `reap` to the end of its block, but for its waits. Today another thread may get the monitor between two of its critical sections, and finds new connections blocked.
+- The count is gone, and with it what `CountPinnedOnce` (#60257) decided: there is nothing to count twice. `CollectedBounded` says nothing with this design.
+- The model has every pin with a real lock, so the second row of the table rests on the Ruby run alone.
 
 ## Replays
 
