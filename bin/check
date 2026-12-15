@@ -70,6 +70,17 @@ check active_record/pool Pool pinned_unpin_in_flight    violation HolderOwns
 check active_record/pool Pool fibers_abandoned          violation temporal
 check active_record/pool Pool discard_during_connect    violation CheckoutReturnsLeased
 check active_record/pool Pool faults_maintenance        violation NoStrandedWaiter
+check active_record/pool Pool stalled                   violation NoWaiterBehindStalled
+check active_record/pool Pool stalled_raises            violation NoTimeoutWithRoom
+# rails/rails#59172, which is open; one deadline for the checkout on top of it; and remove waking the threads it leaves to maintenance
+check active_record/pool Pool stalled_59172                  pass
+check active_record/pool Pool stalled_59172_checkout_ends    pass
+check active_record/pool Pool stalled_59172_waiter           violation NoWaiterBehindStalled
+check active_record/pool Pool stalled_deadline               pass
+check active_record/pool Pool stalled_deadline_waiter        violation NoWaiterBehindStalled
+check active_record/pool Pool stalled_wake                   pass
+check active_record/pool Pool stalled_wake_flush_zero        pass
+check active_record/pool Pool stalled_wake_checkout_ends     pass
 # fixed bugs, replayed
 check active_record/pool Pool before_4992df6            violation LeaseRecorded
 check active_record/pool Pool before_fb13445            violation NoLeak
@@ -139,7 +150,11 @@ check active_record/interrupt Interrupt main_no_flush_orphan_lock               
 check active_record/interrupt Interrupt main_leak                               violation NoLeakedSocket
 check active_record/interrupt Interrupt main_three_interrupts_begin             violation NoStrayTransaction
 check active_record/interrupt Interrupt stalled_main                            violation NoCheckoutBehindStall
+check active_record/interrupt Interrupt stalled_main_raises                     violation NoTimeoutBehindStall
 check active_record/interrupt Interrupt main_four_interrupts_commit             violation CommitReachesTransaction
+# rails/rails#59172, which is open: the wait stays, and no longer raises
+check active_record/interrupt Interrupt stalled_59172                           pass
+check active_record/interrupt Interrupt stalled_59172_waits                     violation NoCheckoutBehindStall
 # replays: before rails/rails#60105, and it without one of the changes it merged with
 check active_record/interrupt Interrupt before_60105                            violation NoWaitOutsideTx
 check active_record/interrupt Interrupt before_60105_starved                    violation NoCheckoutBehindAbandoned
