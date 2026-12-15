@@ -135,7 +135,7 @@ The pinned configurations hold only under assumptions:
 Two things the model shows about group operations on a pinned pool, which no Ruby test here confirms:
 
 - A group operation by a thread other than the one that pinned steals the pinned connection and keeps owning it, since `checkin` does nothing for the pinned connection.
-- A pin or an unpin during a group operation changes what it has to collect under its feet.
+- A pin or an unpin during a group operation changes what it has to collect under its feet. Without that assumption `pinned_group` violates `GroupWaits` in 11 states: a thread pins the connection it holds once a `disconnect` has started, the `disconnect` counts it as the pinned one, and the thread unpins it, taking it back, while the `disconnect` works.
 
 ### Open on current main
 
@@ -156,7 +156,7 @@ Two things the model shows about group operations on a pinned pool, which no Rub
 | `before_60249` | #60249 | `NoStrandedWaiter` violated in 15 states |
 | `before_60249_flush` | the second half of #60249, with `flush(0)` at any time | `NoStrandedWaiter` violated in 22 states |
 | `before_60256` | #60256, with `disconnect!` during maintenance | `MaintainingCounts` violated in 17 states |
-| `before_60257` | #60257, with group operations while a connection is pinned | `GroupWaits` violated in 12 states |
+| `before_60257` | #60257, with group operations while a connection is pinned, under the assumptions of `pinned_group` | `GroupWaits` violated in 15 states |
 | `before_60257_spins` | the same, `CollectedBounded` only | violated in 14 states |
 | `before_60258` | #60258 | `AvailIsIdle` violated in 15 states |
 | `before_60259` | #60259, under fiber isolation | `GroupSignalledFirst` violated in 18 states |
@@ -166,6 +166,8 @@ Two things the model shows about group operations on a pinned pool, which no Rub
 | `before_58490` | #58490, `pinned` | `NoLockCycle` violated in 18 states |
 
 The replays but `before_58490` have one lock for every pin (`Repin` off), as the model had when they were written, and keep the traces they had.
+
+`before_60257` and `before_60257_spins` have the assumptions of `pinned_group` and the fix of #60258, so that #60257 alone decides them: with its fix both hold, 500,514 states. Without them both violate with the fix as well, through the orphan of #60258, a group operation by another thread keeping the pinned connection, or a pin and an unpin during the `disconnect`.
 
 ## Open findings
 
