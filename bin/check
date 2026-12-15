@@ -44,23 +44,17 @@ check active_record/pinned_lease PinnedLease before_60182    violation
 check active_record/pinned_lease PinnedLease after_60182     pass
 check active_record/pinned_lease PinnedLease unpin_in_flight violation
 
+# checked once for their size, not here (see active_record/pool/README.md): faults_checkout_ends, wide, flush_zero_checkout_ends, maintenance, maintenance_flush_zero, forced_maintenance, pinned_tx_any, unpin_locked_any, unpin_locked_tx, unpin_locked_tx_any, unpin_atomic_any, unpin_atomic_tx, unpin_atomic_tx_any, stalled_59172, stalled_59172_flush_zero, stalled_deadline, stalled_deadline_flush_zero, stalled_wake, stalled_wake_flush_zero, stalled_wake_faults
 # the code as it is
 check active_record/pool Pool main                      pass
 check active_record/pool Pool checkout_ends             pass
 check active_record/pool Pool faults                    pass
-check active_record/pool Pool faults_checkout_ends      pass
-check active_record/pool Pool wide                      pass
 check active_record/pool Pool flush_zero                pass
-check active_record/pool Pool flush_zero_checkout_ends  pass
-check active_record/pool Pool maintenance               pass
 check active_record/pool Pool maintenance_sync          pass
-check active_record/pool Pool maintenance_flush_zero    pass
 check active_record/pool Pool maintenance_checkout_ends pass
-check active_record/pool Pool forced_maintenance        pass
 check active_record/pool Pool pinned                    pass
 check active_record/pool Pool pinned_group              pass
 check active_record/pool Pool pinned_tx                 pass
-check active_record/pool Pool pinned_tx_any             pass
 check active_record/pool Pool fibers                    pass
 check active_record/pool Pool group_signalled_first     pass
 check active_record/pool Pool dead_reclaimed            pass
@@ -74,14 +68,17 @@ check active_record/pool Pool late_unpin                violation GroupWaits
 check active_record/pool Pool late_unpin_deadlock       violation NoLockCycle
 check active_record/pool Pool late_unpin_raises         violation NoPoolError
 check active_record/pool Pool late_unpin_disconnect     violation PinnedDisconnectIsPinned
-# a design for it: unpin_connection! takes the reaper lock, and the pinned connection is disconnected only while pinned
+check active_record/pool Pool stalled                   violation NoWaiterBehindStalled
+check active_record/pool Pool stalled_raises            violation NoTimeoutWithRoom
+# rails/rails#59172, which is open; one deadline for the checkout on top of it; and remove waking the threads it leaves to maintenance
+check active_record/pool Pool stalled_59172_checkout_ends    pass
+check active_record/pool Pool stalled_59172_waiter           violation NoWaiterBehindStalled
+check active_record/pool Pool stalled_deadline_checkout_ends pass
+check active_record/pool Pool stalled_deadline_waiter        violation NoWaiterBehindStalled
+check active_record/pool Pool stalled_wake_checkout_ends     pass
+# two designs for the late unpin: unpin_connection! takes the reaper lock; or it runs in one critical section, and a group operation keeps the monitor from its last look to the end of its block
 check active_record/pool Pool unpin_locked              pass
-check active_record/pool Pool unpin_locked_tx           pass
-check active_record/pool Pool unpin_locked_tx_any       pass
-# a second one: unpin_connection! in one critical section, and a group operation that keeps the monitor from its last look to the end of its block
 check active_record/pool Pool unpin_atomic              pass
-check active_record/pool Pool unpin_atomic_tx           pass
-check active_record/pool Pool unpin_atomic_tx_any       pass
 # fixed bugs, replayed
 check active_record/pool Pool before_4992df6            violation LeaseRecorded
 check active_record/pool Pool before_fb13445            violation NoLeak
@@ -106,6 +103,26 @@ check active_record/adapter Adapter deadline                    pass
 check active_record/adapter Adapter three_levels                pass
 check active_record/adapter Adapter eager                       pass
 check active_record/adapter Adapter user_savepoint              pass
+# the same where COMMIT and RELEASE SAVEPOINT are queries, and where the
+# application rescues a connection error inside a transaction block
+check active_record/adapter Adapter commit                      pass
+check active_record/adapter Adapter commit_user_savepoint       pass
+check active_record/adapter Adapter rescues                     pass
+check active_record/adapter Adapter rescues_returns             pass
+check active_record/adapter Adapter rescues_retries_two         pass
+check active_record/adapter Adapter rescues_deadline            pass
+check active_record/adapter Adapter rescues_user_savepoint      pass
+# open on rails/rails d02ce181e085, and the two designs
+check active_record/adapter Adapter restoring_begin_twice       violation NoInternalError
+check active_record/adapter Adapter release_elsewhere           violation ReleaseReachesSavepoint
+check active_record/adapter Adapter restores_first              pass
+check active_record/adapter Adapter verifies_before_commit      pass
+check active_record/adapter Adapter rescues_skips_restoring     violation NoInternalError
+check active_record/adapter Adapter designs                     pass
+check active_record/adapter Adapter designs_returns             pass
+check active_record/adapter Adapter designs_retries_two         pass
+check active_record/adapter Adapter designs_deadline            pass
+check active_record/adapter Adapter designs_user_savepoint      pass
 # other fixes for before_60349, variants not in rails/rails
 check active_record/adapter Adapter savepoint_resent            violation SavepointKept
 check active_record/adapter Adapter savepoint_resent_no_restart pass
@@ -126,8 +143,12 @@ check active_record/adapter Adapter before_60330                violation NoInte
 check active_record/adapter Adapter before_60349                violation SavepointKept
 check active_record/adapter Adapter before_60349_raises         violation NoInternalError
 check active_record/adapter Adapter before_60351                violation NoAutocommit
+check active_record/adapter Adapter before_60105                violation CommitReachesTransaction
+check active_record/adapter Adapter before_60562                violation NoAutocommit
+check active_record/adapter Adapter before_60564                violation NoAutocommit
 
-# rails/rails 96a9114192cb, where an interrupt can abandon a query: the code as it is
+# checked once for their size, not here (see active_record/interrupt/README.md): main_four_interrupts, pool_main, pool_stalled_main, pool_stalled_fixed, stalled_cancel_on_reconnect, stalled_59172
+# rails/rails d02ce181e085, where an interrupt can abandon a query: the code as it is
 check active_record/interrupt Interrupt main                                    pass
 check active_record/interrupt Interrupt main_two_interrupts                     pass
 check active_record/interrupt Interrupt main_lost_connection                    pass
@@ -135,9 +156,7 @@ check active_record/interrupt Interrupt main_lost_transactions                  
 check active_record/interrupt Interrupt main_failed_connect                     pass
 check active_record/interrupt Interrupt main_reconnect                          pass
 check active_record/interrupt Interrupt main_reconnect_two_interrupts           pass
-check active_record/interrupt Interrupt main_four_interrupts                    pass
-check active_record/interrupt Interrupt pool_main                               pass
-check active_record/interrupt Interrupt pool_stalled_main                       pass
+check active_record/interrupt Interrupt main_rescues_thrown                     pass
 # open on main: the wait inside a transaction, the statement each reconnect leaves running, with flush and without
 check active_record/interrupt Interrupt main_waits_in_tx                        violation NoWaitInTx
 check active_record/interrupt Interrupt main_orphan                             violation NoOrphan
@@ -147,11 +166,13 @@ check active_record/interrupt Interrupt pool_main_backends                      
 check active_record/interrupt Interrupt main_no_flush_orphan                    violation NoOrphan
 check active_record/interrupt Interrupt main_no_flush_backends                  violation BackendsBounded
 check active_record/interrupt Interrupt main_no_flush_orphan_lock               violation OrphanNeverBlocks
-# open on main: a connection thrown away, a third interrupt after BEGIN, a server that stops answering, and four interrupts around a COMMIT, which lose nothing more
-check active_record/interrupt Interrupt main_leak                               violation NoLeakedSocket
+# open on main: a third interrupt after BEGIN, a server that stops answering, and four interrupts around a COMMIT, which lose nothing more
 check active_record/interrupt Interrupt main_three_interrupts_begin             violation NoStrayTransaction
 check active_record/interrupt Interrupt stalled_main                            violation NoCheckoutBehindStall
+check active_record/interrupt Interrupt stalled_main_raises                     violation NoTimeoutBehindStall
 check active_record/interrupt Interrupt main_four_interrupts_commit             violation CommitReachesTransaction
+# rails/rails#59172, which is open: the wait stays, and no longer raises
+check active_record/interrupt Interrupt stalled_59172_waits                     violation NoCheckoutBehindStall
 # replays: before rails/rails#60105, and it without one of the changes it merged with
 check active_record/interrupt Interrupt before_60105                            violation NoWaitOutsideTx
 check active_record/interrupt Interrupt before_60105_starved                    violation NoCheckoutBehindAbandoned
@@ -169,6 +190,9 @@ check active_record/interrupt Interrupt before_60545                            
 check active_record/interrupt Interrupt before_60561                            violation CommitReachesTransaction
 check active_record/interrupt Interrupt before_60562                            violation NoAutocommit
 check active_record/interrupt Interrupt before_60562_failed_connect             violation NoAutocommit
+# replays: before rails/rails#60564, a connection thrown away and connected again, and an application that rescues around the block that threw it away
+check active_record/interrupt Interrupt before_60564                            violation NoLeakedSocket
+check active_record/interrupt Interrupt before_60564_rescues_thrown             violation NoAutocommit
 # #60562 on the cancel that is left out, and the shapes of it that do not hold
 check active_record/interrupt Interrupt keep_transactions                       pass
 check active_record/interrupt Interrupt keep_transactions_two_interrupts        pass
@@ -178,7 +202,7 @@ check active_record/interrupt Interrupt keep_transactions_unmasked              
 check active_record/interrupt Interrupt keep_transactions_thrown                violation NoAutocommit
 check active_record/interrupt Interrupt fixed_lost_transactions                 violation NoAutocommit
 check active_record/interrupt Interrupt fixed_thrown                            violation NoAutocommit
-# a design: a connection that was thrown away stays closed
+# #60564 on the cancel that is left out, and the shapes of it that do not hold
 check active_record/interrupt Interrupt thrown_away                             pass
 check active_record/interrupt Interrupt thrown_away_two_interrupts              pass
 check active_record/interrupt Interrupt thrown_away_lost_connection             pass
@@ -189,10 +213,9 @@ check active_record/interrupt Interrupt thrown_away_mark_last                   
 check active_record/interrupt Interrupt thrown_away_invalidate_only             violation NoLeakedSocket
 check active_record/interrupt Interrupt fixed_two_interrupts_leak               violation NoLeakedSocket
 check active_record/interrupt Interrupt fixed_lost_connection_leak              violation NoLeakedSocket
-# the design with #60562, on the cancel and on main
+# #60562 and #60564 together on the cancel
 check active_record/interrupt Interrupt fixed_all                               pass
 check active_record/interrupt Interrupt fixed_all_two_interrupts                pass
-check active_record/interrupt Interrupt thrown_away_on_main                     pass
 # the cancel before reset and close, which is left out of Rails (6ad658931228): bounded, blocking, late or skipped
 check active_record/interrupt Interrupt fixed                                   pass
 check active_record/interrupt Interrupt fixed_two_interrupts                    pass
@@ -200,7 +223,6 @@ check active_record/interrupt Interrupt fixed_lost_connection                   
 check active_record/interrupt Interrupt fixed_blocking_cancel                   pass
 check active_record/interrupt Interrupt pool_fixed                              pass
 check active_record/interrupt Interrupt stalled_fixed                           pass
-check active_record/interrupt Interrupt pool_stalled_fixed                      pass
 check active_record/interrupt Interrupt fixed_waits_in_tx                       violation NoWaitInTx
 check active_record/interrupt Interrupt stalled_fixed_orphan                    violation NoOrphan
 check active_record/interrupt Interrupt pool_stalled_fixed_checkout             violation NoCheckoutBehindStall
@@ -214,13 +236,13 @@ check active_record/interrupt Interrupt fixed_skipped_cancel_orphan             
 check active_record/interrupt Interrupt fixed_skipped_cancel_backends           violation BackendsBounded
 check active_record/interrupt Interrupt fixed_skipped_cancel_orphan_lock        violation OrphanNeverBlocks
 check active_record/interrupt Interrupt cancel_on_reconnect_orphan              violation NoOrphan
-check active_record/interrupt Interrupt stalled_cancel_on_reconnect             pass
 # Mysql2Adapter and TrilogyAdapter, which do not wait
 check active_record/interrupt Interrupt mysql                                   pass
 check active_record/interrupt Interrupt mysql_orphan                            violation NoOrphan
 check active_record/interrupt Interrupt mysql_backends                          violation BackendsBounded
 check active_record/interrupt Interrupt mysql_orphan_lock                       violation OrphanNeverBlocks
 
+# checked once for their size, not here (see active_support/parallelization/README.md): early_stop_stealing
 # the code as it is
 check active_support/parallelization Parallelization main                                 pass
 check active_support/parallelization Parallelization stealing                             pass
@@ -231,7 +253,6 @@ check active_support/parallelization Parallelization crash_stealing             
 check active_support/parallelization Parallelization interrupt                            pass
 check active_support/parallelization Parallelization interrupt_stealing                   pass
 check active_support/parallelization Parallelization early_stop                           pass
-check active_support/parallelization Parallelization early_stop_stealing                  pass
 check active_support/parallelization Parallelization early_stop_interrupt                 pass
 check active_support/parallelization Parallelization early_stop_interrupt_stealing        pass
 check active_support/parallelization Parallelization early_stop_once                      pass
@@ -303,6 +324,7 @@ check active_support/parallelization Parallelization before_60363_early_stop    
 check active_support/parallelization Parallelization before_60363_early_stop_stealing     violation temporal
 check active_support/parallelization Parallelization before_60363_silent                  violation NoSilentSkip
 check active_support/parallelization Parallelization before_60363_silent_stealing         violation NoSilentSkip
+# checked once for their size, not here (see action_cable/pubsub/README.md): settles_drops, settles_shutdown_anytime, leaves_two_streams, leaves_shutdown, fix_stopped_listener_restart_leaves, forget_alone_stale
 # the code as it is
 check action_cable/pubsub PubSub main                            pass
 check action_cable/pubsub PubSub two_streams                     pass
@@ -317,8 +339,6 @@ check action_cable/pubsub PubSub shutdown_anytime_returns        pass
 check action_cable/pubsub PubSub shutdown_then_subscribe         pass
 check action_cable/pubsub PubSub async                           pass
 check action_cable/pubsub PubSub settles                         pass
-check action_cable/pubsub PubSub settles_drops                   pass
-check action_cable/pubsub PubSub settles_shutdown_anytime        pass
 check action_cable/pubsub PubSub confirmed_once                  pass
 check action_cable/pubsub PubSub async_confirmed_once            pass
 check action_cable/pubsub PubSub no_leak                         pass
@@ -326,9 +346,7 @@ check action_cable/pubsub PubSub async_no_leak                   pass
 check action_cable/pubsub PubSub async_leaves                    pass
 check action_cable/pubsub PubSub confirmed_after_drops           pass
 check action_cable/pubsub PubSub leaves                          pass
-check action_cable/pubsub PubSub leaves_two_streams              pass
 check action_cable/pubsub PubSub leaves_drops                    pass
-check action_cable/pubsub PubSub leaves_shutdown                 pass
 check action_cable/pubsub PubSub no_confirmation_after_shutdown  pass
 check action_cable/pubsub PubSub pg_main                         pass
 check action_cable/pubsub PubSub pg_two_streams                  pass
@@ -415,7 +433,6 @@ check action_cable/pubsub PubSub fix_stopped_listener_quiet      pass
 check action_cable/pubsub PubSub fix_stopped_listener_returns    pass
 check action_cable/pubsub PubSub fix_stopped_listener_settles    pass
 check action_cable/pubsub PubSub fix_stopped_listener_restart    pass
-check action_cable/pubsub PubSub fix_stopped_listener_restart_leaves pass
 # two designs for the confirmation after a shutdown, which are not in
 # rails/rails: the guard, and the one that forgets with each of its halves alone
 check action_cable/pubsub PubSub fix_forgets                     pass
@@ -441,7 +458,6 @@ check action_cable/pubsub PubSub pg_guard_alone                  violation Stays
 # ConnectionError, which is also its first commit, and lets a timeout out without
 # taking its callback back
 check action_cable/pubsub PubSub forget_alone                    violation AllConfirmed
-check action_cable/pubsub PubSub forget_alone_stale              violation ConfirmedListens
 check action_cable/pubsub PubSub rescue_alone                    violation ConfirmedListens
 check action_cable/pubsub PubSub timeout_rescued                 violation ConfirmedListens
 check action_cable/pubsub PubSub timeout_rescued_unconfirmed     violation AllConfirmed

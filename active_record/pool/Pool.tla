@@ -52,7 +52,27 @@
    looked at again in every round, and it keeps the monitor from that look
    to the end of its block. FALSE is current main.
 
+   SkipStalled is the design of rails/rails#59172, which is open, and FALSE
+   for the code as it is: @maintaining maps each connection under maintenance
+   to the time it started, and one that has run for checkout_timeout or longer
+   counts as stalled. try_to_queue_for_background_connection, remove and flush
+   leave it out, and the wait behind maintenance lasts until the newest
+   maintenance it counted is stalled; then the checkout goes on to
+   try_to_checkout_new_connection instead of raising.
+
+   OneDeadline is a change on top of it, FALSE for the code as it is:
+   acquire_connection has one deadline, the wait behind maintenance ends at
+   it when it comes before that maintenance is stalled, and the last wait
+   gets what is left. With no clock, the deadline may pass at any moment.
+   WakeOnRemove is another, and FALSE for the code as it is: remove calls
+   @available.wake_all when it leaves a waiting thread to maintenance and
+   new connections are not blocked, so that one waiting in try_to_checkout_new_connection
+   establishes its own connection, as it does since #60268 after a connect
+   that failed.
+
    The others choose what the environment does.
+   Stalls lets maintenance work go on for checkout_timeout and longer, as a
+   connect to a server that does not answer does (rails/rails#58990).
    ConnectMayFail lets establishing a connection raise.
    SyncMaint has the reaper thread do the maintenance work itself, as it does
    without an async executor; Workers are the executor's threads otherwise.
@@ -93,7 +113,8 @@ CONSTANTS Clients, Reaper, Workers, Conns, None, Max, MaxDead, MinConns,
           PinStable, PinnedReloads, GroupByPinner,
           FixMaintaining, KeepPinned, BiasContext, LockOutside, UnlockFirst,
           TxLocks, WakeOnFailedConnect, Repin, RecheckPin, UnpinLocksReaper,
-          RecheckPinnedDisc, UnpinAtomic, GroupHoldsMonitor
+          RecheckPinnedDisc, UnpinAtomic, GroupHoldsMonitor,
+          SkipStalled, WakeOnRemove, OneDeadline, Stalls
 VARIABLES conns,          \* @connections
           owner,          \* AbstractAdapter#owner, None when not in use
           avail,          \* @available, the queue's elements
@@ -122,17 +143,26 @@ VARIABLES conns,          \* @connections
           discarded,      \* discarded?
           pdisc,          \* the thread has the pinned connection left to disconnect
           bgw,            \* the threads that wait for a connection under maintenance
-          rlock           \* the lock a thread read in checkout: "cur" the pinned
+          rlock,          \* the lock a thread read in checkout: "cur" the pinned
                           \* connection's; "held" or "free", that of a pin that
                           \* ended since, still held by its unpin or released
+          \* SkipStalled only:
+          stl,            \* the threads whose maintenance has run for
+                          \* checkout_timeout: `now - started_at < limit` is false
+          gstl,           \* the same for the limit a group operation passes,
+                          \* what is left of its own timeout
+          snap,           \* `upcoming` of a thread that waits behind maintenance:
+                          \* its wait lasts until the newest of them is stalled
+          bgp             \* where that thread goes on when the wait runs out
 base == <<conns, owner, avail, lease, stale, pc, loc, tmp, reapSet, bulk, alive,
           nowConnecting, blocking, reaperLock, gop, newly, err>>
 ext == <<maintaining, visited, pinned, pinner, collected>>
 ext2 == <<plock, mon, depth, rlock, discarded, pdisc, bgw>>
+ext3 == <<stl, gstl, snap, bgp>>
 vars == <<conns, owner, avail, lease, stale, pc, loc, tmp, reapSet, bulk, alive,
           nowConnecting, blocking, reaperLock, gop, newly, err,
           maintaining, visited, pinned, pinner, collected,
-          plock, mon, depth, rlock, discarded, pdisc, bgw>>
+          plock, mon, depth, rlock, discarded, pdisc, bgw, stl, gstl, snap, bgp>>
 
 Threads == Clients \cup {Reaper} \cup Workers
 MaintOn == SyncMaint \/ Workers # {}
@@ -156,6 +186,7 @@ Init == /\ conns = {} /\ avail = {}
         /\ plock = None /\ mon = None /\ depth = 0 /\ discarded = FALSE
         /\ pdisc = [t \in Threads |-> FALSE] /\ bgw = {}
         /\ rlock = [t \in Threads |-> "cur"]
+        /\ stl = {} /\ gstl = {} /\ snap = [t \in Threads |-> {}] /\ bgp = [t \in Threads |-> ""]
 
 \* --- the queue (connection_pool/queue.rb) ---
 Waiters == {t \in Threads : pc[t] \in {"waiting", "woken", "expired"}}
@@ -164,6 +195,26 @@ CanPoll == Cardinality(avail) > NumWaiting            \* can_remove_no_wait?
 IsGroup(t) == reaperLock = t /\ t # Reaper
 \* With GroupHoldsMonitor a group operation keeps no count: it looks at the owners.
 Counted(n) == IF GroupHoldsMonitor THEN 0 ELSE n
+\* upcoming_maintenance(limit, now), as thread t reads it under the monitor.
+\* #remove and #flush pass @checkout_timeout, a checkout its own timeout,
+\* which for a group operation is what is left of twice @checkout_timeout.
+Maint == {m \in Threads : pc[m] = "m_work"}
+UpcomingSet(t) == Maint \ (IF IsGroup(t) THEN gstl ELSE stl)
+Upcoming(t) == IF SkipStalled THEN Cardinality(UpcomingSet(t)) ELSE maintaining
+\* t starts to wait behind the maintenance it counted, and goes on at p
+BgSet(t, p) == IF SkipStalled
+                 THEN /\ snap' = [snap EXCEPT ![t] = UpcomingSet(t)]
+                      /\ bgp' = [bgp EXCEPT ![t] = p]
+                 ELSE UNCHANGED <<snap, bgp>>
+BgNone == UNCHANGED <<snap, bgp>>
+\* WakeOnRemove: @available.wake_all if upcoming.any? &&
+\* can_establish_new_connection?, in #remove, which has taken a connection
+\* out by then. Not while a group operation blocks new connections: the others
+\* would get ahead of it. #flush needs none: it takes idle connections, which
+\* no thread waits with.
+WakeLeft(t, p) == IF WakeOnRemove /\ Upcoming(t) > 0
+                     /\ blocking = 0 /\ Cardinality(conns) - 1 + nowConnecting < Max
+                    THEN [u \in Threads |-> IF p[u] = "waiting" THEN "woken" ELSE p[u]] ELSE p
 ForcedOp == gop \in {"disconnect!", "clear!"}
 
 \* @cond.signal: wakes one thread in @cond.wait, the group operation's thread
@@ -217,7 +268,7 @@ Poll(t) ==
 \* under maintenance instead of making one
 Bg(t) ==
   /\ pc[t] \in {"bg1", "bg2"}
-  /\ IF maintaining > NumWaiting
+  /\ IF Upcoming(t) > NumWaiting
        THEN IF CanPoll
               THEN \E c \in avail :
                      /\ avail' = avail \ {c}
@@ -319,6 +370,8 @@ Die(t) ==
 \* --- Queue#wait_poll ---
 Expire(t) ==                                          \* the timeout passes
   /\ pc[t] = "waiting"
+  \* upcoming.max + checkout_timeout - now: not before the newest is stalled
+  /\ bgp[t] # "" => OneDeadline \/ snap[t] \subseteq (IF IsGroup(t) THEN gstl ELSE stl)
   /\ pc' = [pc EXCEPT ![t] = "expired"]
   /\ UNCHANGED <<conns, owner, avail, lease, stale, loc, tmp, reapSet, bulk, alive,
                  nowConnecting, blocking, reaperLock, gop, newly, err>>
@@ -328,9 +381,13 @@ Expire(t) ==                                          \* the timeout passes
 \* WakeOnFailedConnect a thread that waits in try_to_checkout_new_connection
 \* and finds room for a connection establishes one. A thread that waits for a
 \* connection under maintenance (bgw) does not: there it waits with room.
+\* With SkipStalled the wait behind maintenance does not raise when it runs
+\* out: the rescue returns nil, and the checkout goes on (bgp) in a critical
+\* section of its own, a group operation in the one it has.
 Retries(t) == WakeOnFailedConnect /\ ~IsGroup(t) /\ t \notin bgw /\ CanConnect
 Wake(t) ==
   /\ pc[t] \in {"woken", "expired"}
+  /\ ~(pc[t] = "expired" /\ bgp[t] = "g_acq" /\ avail = {})     \* GAcq
   /\ IF avail # {}
        THEN \E c \in avail :
               /\ avail' = avail \ {c}
@@ -351,13 +408,18 @@ Wake(t) ==
                  \* a forced group operation gives up and goes on with what it has
                  ELSE /\ pc' = [pc EXCEPT ![t] =
                                   IF pc[t] = "woken" THEN "waiting"
+                                  ELSE IF bgp[t] = "g_final" THEN "waiting"
+                                  ELSE IF bgp[t] # "" THEN bgp[t]
                                   ELSE IF IsGroup(t) THEN (IF ForcedOp THEN "g_work" ELSE "g_fail")
                                   ELSE "idle"]
                       /\ UNCHANGED nowConnecting
   /\ bgw' = IF pc'[t] = "waiting" THEN bgw ELSE bgw \ {t}
+  /\ LET stays == pc[t] = "woken" /\ pc'[t] = "waiting"
+     IN /\ bgp' = IF stays THEN bgp ELSE [bgp EXCEPT ![t] = ""]
+        /\ snap' = IF stays THEN snap ELSE [snap EXCEPT ![t] = {}]
   /\ UNCHANGED <<conns, lease, stale, tmp, reapSet, bulk, alive,
                  blocking, reaperLock, gop, err,
-                 maintaining, visited, pinned, pinner>>
+                 maintaining, visited, pinned, pinner, stl, gstl>>
 
 \* --- reap, from acquire_connection or from the reaper thread ---
 Reap(t) ==                                            \* steal! from dead owners
@@ -386,10 +448,10 @@ Reaping(t) ==
               \/ /\ conns' = conns \ {c}                      \* remove
                  /\ owner' = [owner EXCEPT ![c] = IF @ = t THEN None ELSE @]
                  /\ reapSet' = [reapSet EXCEPT ![t] = @ \ {c}]
-                 /\ IF NumWaiting > maintaining               \* needs_new_connection
+                 /\ IF NumWaiting > Upcoming(t)               \* needs_new_connection
                       THEN /\ bulk' = [bulk EXCEPT ![t] = 1]
-                           /\ pc' = [pc EXCEPT ![t] = "mk_reserve"]
-                      ELSE UNCHANGED <<bulk, pc>>
+                           /\ pc' = [WakeLeft(t, pc) EXCEPT ![t] = "mk_reserve"]
+                      ELSE pc' = WakeLeft(t, pc) /\ UNCHANGED bulk
                  /\ avail' = avail \ {c}
                  /\ UNCHANGED reaperLock
               \/ /\ ~FixReap                                  \* reset! raises out of reap
@@ -464,8 +526,8 @@ ClientsQuiet == \A t \in Clients : pc[t] \in {"idle", "holding", "dead", "tx"}
 Flush ==
   /\ pc[Reaper] = "flush"
   /\ \E F \in SUBSET {c \in conns : owner[c] = None} :
-       LET need == IF FlushTopUp /\ NumWaiting > maintaining
-                     THEN Min(Cardinality(F), NumWaiting - maintaining) ELSE 0
+       LET need == IF FlushTopUp /\ NumWaiting > Upcoming(Reaper)
+                     THEN Min(Cardinality(F), NumWaiting - Upcoming(Reaper)) ELSE 0
        IN /\ F # {} => IdleTimeoutZero \/ ClientsQuiet
           \* idles_to_retain, unless everything is flushed
           /\ ~IdleTimeoutZero => Cardinality(conns \ F) >= Min(MinConns, Cardinality(conns))
@@ -532,7 +594,7 @@ MPick(m) ==
         /\ pc' = [pc EXCEPT ![m] = IF m = Reaper THEN "r_unlock" ELSE "idle"]
         /\ UNCHANGED <<owner, avail, tmp, maintaining>>
   /\ UNCHANGED <<conns, lease, stale, loc, reapSet, bulk, alive, nowConnecting,
-                 blocking, reaperLock, gop, newly, err, pinned, pinner, collected>>
+                 blocking, reaperLock, gop, newly, err, pinned, pinner, collected, ext3>>
 
 \* return_from_maintenance: conn.expire(false), @available.add_back, @maintaining -= 1.
 \* expire raises when the connection was stolen. Before #60256 that was before
@@ -550,8 +612,24 @@ MReturn(m) ==
             /\ visited' = [visited EXCEPT ![m] = {}]
             /\ maintaining' = IF FixMaintaining THEN maintaining - 1 ELSE maintaining
             /\ UNCHANGED <<owner, avail>>
+  \* @maintaining.delete(conn): a wait that counted it lasts no longer for it
+  /\ stl' = stl \ {m} /\ gstl' = gstl \ {m}
+  /\ snap' = [u \in Threads |-> snap[u] \ {m}]
   /\ UNCHANGED <<conns, lease, stale, loc, reapSet, bulk, alive, nowConnecting,
-                 blocking, reaperLock, gop, newly, err, pinned, pinner, collected>>
+                 blocking, reaperLock, gop, newly, err, pinned, pinner, collected, bgp>>
+
+\* Time passes: the maintenance of m has run for checkout_timeout, or for
+\* what a group operation has left (the next one starts with twice
+\* checkout_timeout again). Each is a clock read that some thread makes under
+\* the monitor.
+MStall(m) ==
+  /\ Stalls /\ pc[m] = "m_work" /\ m \notin stl
+  /\ stl' = stl \cup {m}
+  /\ UNCHANGED <<base, ext, ext2, gstl, snap, bgp>>
+MStallG(m) ==
+  /\ Stalls /\ pc[m] = "m_work" /\ m \notin gstl
+  /\ gstl' = gstl \cup {m}
+  /\ UNCHANGED <<base, ext, ext2, stl, snap, bgp>>
 
 \* --- pin_connection! and unpin_connection!, as transactional tests use them ---
 \* The thread pins the connection it leases.
@@ -678,6 +756,42 @@ GReap(t) ==
                  nowConnecting, blocking, reaperLock, gop, newly, err,
                  maintaining, visited, pinned, pinner>>
 
+\* The rest of acquire_connection for a group operation, which has the
+\* monitor throughout: reap, poll, and wait when that gave nothing. n is
+\* @num_waiting without this thread. With SkipStalled the second
+\* try_to_queue_for_background_connection may wait first ("g_final").
+GReapPoll(t, n) ==
+  \E K \in SUBSET DeadOwned :
+    LET av == avail \cup K
+        freed == [c \in Conns |-> IF c \in DeadOwned THEN None ELSE owner[c]]
+    IN /\ conns' = conns \ (DeadOwned \ K)
+       /\ lease' = Unlease(DeadOwned)
+       /\ IF Cardinality(av) > n
+            THEN \E c \in av :
+                   /\ avail' = av \ {c}
+                   /\ owner' = [freed EXCEPT ![c] = t]
+                   /\ newly' = newly \cup {c}
+                   /\ collected' = Counted(collected + 1)
+                   /\ pc' \in SignalN([pc EXCEPT ![t] = "g_loop"], Cardinality(K))
+                   /\ snap' = [snap EXCEPT ![t] = {}] /\ bgp' = [bgp EXCEPT ![t] = ""]
+            ELSE /\ avail' = av
+                 /\ owner' = freed
+                 /\ pc' \in {[q EXCEPT ![t] = "waiting"] : q \in SignalN([pc EXCEPT ![t] = "g_loop"], Cardinality(K))}
+                 /\ IF SkipStalled /\ MaintOn /\ Upcoming(t) > n
+                      THEN BgSet(t, "g_final")
+                      ELSE snap' = [snap EXCEPT ![t] = {}] /\ bgp' = [bgp EXCEPT ![t] = ""]
+                 /\ UNCHANGED <<newly, collected>>
+
+\* SkipStalled: the wait of a group operation behind maintenance ran out and
+\* nothing is in the queue. rescue ConnectionTimeoutError, and the rest of
+\* acquire_connection in the same critical section.
+GAcq(t) ==
+  /\ pc[t] = "expired" /\ bgp[t] = "g_acq" /\ avail = {}
+  /\ GReapPoll(t, NumWaiting - 1)
+  /\ UNCHANGED <<stale, loc, tmp, reapSet, bulk, alive,
+                 nowConnecting, blocking, reaperLock, gop, err,
+                 maintaining, visited, pinned, pinner, stl, gstl>>
+
 \* one round of its loop: done when it collected as many connections as the
 \* pool has, or checkout_for_exclusive_access. With a pinned connection every
 \* checkout returns that one, and each counts.
@@ -687,10 +801,12 @@ GLoop(t) ==
   /\ pc[t] = "g_loop" /\ ~Ready(t)
   /\ IF ~GroupHoldsMonitor /\ collected = Cardinality(conns) /\ nowConnecting = 0
        THEN /\ pc' = [pc EXCEPT ![t] = "g_work"]
+            /\ BgNone
             /\ UNCHANGED <<conns, owner, avail, lease, newly, collected>>
        ELSE IF pinned # None /\ ~CountPinnedOnce
          THEN /\ conns' = conns \cup {pinned}
               /\ collected' = Min(collected + 1, Max + 1)   \* past Max it never ends
+              /\ BgNone
               /\ UNCHANGED <<owner, avail, lease, newly, pc>>
        ELSE IF CanPoll
          THEN \E c \in avail :
@@ -698,32 +814,20 @@ GLoop(t) ==
                 /\ owner' = [owner EXCEPT ![c] = t]
                 /\ newly' = newly \cup {c}
                 /\ collected' = Counted(collected + 1)
+                /\ BgNone
                 /\ UNCHANGED <<conns, lease, pc>>
-       \* try_to_queue_for_background_connection waits, before any reap
-       ELSE IF MaintOn /\ maintaining > NumWaiting
+       \* try_to_queue_for_background_connection waits, before any reap. With
+       \* SkipStalled a wait that runs out goes on in GAcq.
+       ELSE IF MaintOn /\ Upcoming(t) > NumWaiting
          THEN /\ pc' = [pc EXCEPT ![t] = "waiting"]
+              /\ BgSet(t, "g_acq")
               /\ UNCHANGED <<conns, owner, avail, lease, newly, collected>>
          \* acquire_connection goes on under the monitor: reap, poll again,
          \* and wait when that gave nothing
-         ELSE \E K \in SUBSET DeadOwned :
-                LET av == avail \cup K
-                    freed == [c \in Conns |-> IF c \in DeadOwned THEN None ELSE owner[c]]
-                IN /\ conns' = conns \ (DeadOwned \ K)
-                   /\ lease' = Unlease(DeadOwned)
-                   /\ IF Cardinality(av) > NumWaiting
-                        THEN \E c \in av :
-                               /\ avail' = av \ {c}
-                               /\ owner' = [freed EXCEPT ![c] = t]
-                               /\ newly' = newly \cup {c}
-                               /\ collected' = Counted(collected + 1)
-                               /\ pc' \in SignalN(pc, Cardinality(K))
-                        ELSE /\ avail' = av
-                             /\ owner' = freed
-                             /\ pc' \in {[q EXCEPT ![t] = "waiting"] : q \in SignalN(pc, Cardinality(K))}
-                             /\ UNCHANGED <<newly, collected>>
+         ELSE GReapPoll(t, NumWaiting)
   /\ UNCHANGED <<stale, loc, tmp, reapSet, bulk, alive,
                  nowConnecting, blocking, reaperLock, gop, err,
-                 maintaining, visited, pinned, pinner>>
+                 maintaining, visited, pinned, pinner, stl, gstl>>
 
 \* the block: every connection in use is stolen and checked in, then dropped.
 \* Checking in the pinned connection does nothing: the thread keeps it. Since
@@ -999,49 +1103,64 @@ Plain ==
 NoLocks == UNCHANGED <<plock, mon, depth, rlock, discarded, pdisc>>
 BgStep(t) == /\ Free /\ Bg(t) /\ UNCHANGED ext /\ NoLocks
              /\ bgw' = IF pc'[t] = "waiting" THEN bgw \cup {t} ELSE bgw
+             /\ IF pc'[t] = "waiting" THEN BgSet(t, IF pc[t] = "bg1" THEN "new1" ELSE "new2") ELSE BgNone
+             /\ UNCHANGED <<stl, gstl>>
 WakeStep(t) == Free /\ Wake(t) /\ NoLocks
 Next ==
-  \/ Free /\ Plain /\ UNCHANGED ext /\ UNCHANGED ext2
+  \/ Free /\ Plain /\ UNCHANGED ext /\ UNCHANGED ext2 /\ UNCHANGED ext3
   \/ \E t \in Clients : BgStep(t) \/ WakeStep(t)
   \/ /\ Free /\ UNCHANGED ext2
-     /\ \/ \E t \in Clients : GUnlock(t) \/ ((GReap(t) \/ GLoop(t)) /\ ~Blocked(t))
+     /\ \/ \E t \in Clients : \/ (GUnlock(t) /\ gstl' = {} /\ UNCHANGED <<stl, snap, bgp>>)
+                               \/ (GReap(t) /\ ~Blocked(t) /\ UNCHANGED ext3)
+                               \/ (GLoop(t) /\ ~Blocked(t))
         \/ \E m \in Workers \cup {Reaper} : MPick(m) \/ MReturn(m)
-  \/ \E t \in Clients :
-       \* the model has one lock: no pin while the last unpin is inside its own
-       \/ Free /\ plock = None /\ Pin(t) /\ depth' = 1 /\ UNCHANGED <<plock, mon, rlock, discarded, pdisc, bgw>>
-       \/ NestedPin(t) \/ UnpinLock(t) \/ UnpinA(t) \/ UnpinNow(t) \/ PinLock(t)
-       \/ Free /\ PinEnter(t) /\ Unlock(t) /\ UNCHANGED <<ext, depth, discarded, pdisc, bgw>>
-       \/ Free /\ Unpinned(t) /\ Unlock(t) /\ UNCHANGED <<ext, mon, depth, discarded, pdisc, bgw>>
-       \/ Free /\ GWork(t) /\ ~Blocked(t) /\ UNCHANGED <<ext, plock, mon, depth, rlock, discarded, bgw>>
-       \/ GPinnedDisc(t) \/ TxBegin(t) \/ TxEnd(t) \/ GCall(t)
-       \/ GBlock(t) \/ GResume(t) \/ GMidBlock(t) \/ Discard(t) \/ ConnectDiscarded(t)
+  \/ \E t \in Clients : Free /\ UNCHANGED ext2 /\ GAcq(t)
+  \/ \E m \in Workers \cup {Reaper} : Free /\ (MStall(m) \/ MStallG(m))
+  \/ /\ UNCHANGED ext3
+     /\ \E t \in Clients :
+          \* the model has one lock: no pin while the last unpin is inside its own
+          \/ Free /\ plock = None /\ Pin(t) /\ depth' = 1 /\ UNCHANGED <<plock, mon, rlock, discarded, pdisc, bgw>>
+          \/ NestedPin(t) \/ UnpinLock(t) \/ UnpinA(t) \/ UnpinNow(t) \/ PinLock(t)
+          \/ Free /\ PinEnter(t) /\ Unlock(t) /\ UNCHANGED <<ext, depth, discarded, pdisc, bgw>>
+          \/ Free /\ Unpinned(t) /\ Unlock(t) /\ UNCHANGED <<ext, mon, depth, discarded, pdisc, bgw>>
+          \/ Free /\ GWork(t) /\ ~Blocked(t) /\ UNCHANGED <<ext, plock, mon, depth, rlock, discarded, bgw>>
+          \/ GPinnedDisc(t) \/ TxBegin(t) \/ TxEnd(t) \/ GCall(t)
+          \/ GBlock(t) \/ GResume(t) \/ GMidBlock(t) \/ Discard(t) \/ ConnectDiscarded(t)
 Spec == Init /\ [][Next]_vars
 
 \* A thread that can take a step of its checkout takes it, and the clock runs:
 \* a thread that keeps going back to wait reaches its timeout.
 Checkout(t) ==
   \/ WakeStep(t) \/ BgStep(t)
-  \/ /\ Free /\ UNCHANGED ext /\ UNCHANGED ext2
+  \/ /\ Free /\ UNCHANGED ext /\ UNCHANGED ext2 /\ UNCHANGED ext3
      /\ \/ Poll(t) \/ TryNew(t) \/ Connect(t) \/ Store(t)
         \/ Reap(t) \/ Reaping(t) \/ MkReserve(t) \/ MkConnect(t) \/ MkCheckin(t)
-  \/ PinLock(t)
-  \/ Free /\ PinEnter(t) /\ Unlock(t) /\ UNCHANGED <<ext, depth, discarded, pdisc, bgw>>
-FairSpec == Spec /\ \A t \in Clients :
-              /\ WF_vars(Checkout(t))
-              /\ SF_vars(Free /\ Expire(t) /\ UNCHANGED ext /\ UNCHANGED ext2)
+  \/ (PinLock(t) /\ UNCHANGED ext3)
+  \* a thread that has the monitor goes on
+  \/ (Free /\ UNCHANGED ext2 /\ GAcq(t))
+  \/ (Free /\ PinEnter(t) /\ Unlock(t) /\ UNCHANGED <<ext, depth, discarded, pdisc, bgw>> /\ UNCHANGED ext3)
+\* ... and a maintenance that does not return comes to count as stalled.
+FairSpec == /\ Spec
+            /\ \A t \in Clients :
+                 /\ WF_vars(Checkout(t))
+                 /\ SF_vars(Free /\ Expire(t) /\ UNCHANGED ext /\ UNCHANGED ext2 /\ UNCHANGED ext3)
+            /\ \A m \in Workers \cup {Reaper} : WF_vars(Free /\ MStall(m)) /\ WF_vars(Free /\ MStallG(m))
 
 \* The reaper thread gets the reaper lock again and again, and goes on.
 ReaperSteps ==
-  /\ Free /\ UNCHANGED ext /\ UNCHANGED ext2
+  /\ Free /\ UNCHANGED ext /\ UNCHANGED ext2 /\ UNCHANGED ext3
   /\ \/ Reap(Reaper) \/ Reaping(Reaper) \/ Flush \/ Prepopulate \/ RUnlock
      \/ MkReserve(Reaper) \/ MkConnect(Reaper) \/ MkCheckin(Reaper)
 GroupSteps(t) ==
   \/ /\ Free /\ UNCHANGED ext2
-     /\ \/ GUnlock(t) \/ ((GReap(t) \/ GLoop(t)) /\ ~Blocked(t))
-        \/ UNCHANGED ext /\ (GFail(t) \/ GEnsure(t))
-  \/ Free /\ GWork(t) /\ ~Blocked(t) /\ UNCHANGED <<ext, plock, mon, depth, rlock, discarded, bgw>>
-  \/ GPinnedDisc(t)
-ReaperSpec == FairSpec /\ SF_vars(Free /\ RStart /\ UNCHANGED ext /\ UNCHANGED ext2)
+     /\ \/ (GUnlock(t) /\ gstl' = {} /\ UNCHANGED <<stl, snap, bgp>>)
+        \/ (GReap(t) /\ ~Blocked(t) /\ UNCHANGED ext3)
+        \/ (GLoop(t) /\ ~Blocked(t))
+        \/ (UNCHANGED ext /\ UNCHANGED ext3 /\ (GFail(t) \/ GEnsure(t)))
+  \/ (Free /\ UNCHANGED ext2 /\ GAcq(t))
+  \/ (Free /\ GWork(t) /\ ~Blocked(t) /\ UNCHANGED <<ext, plock, mon, depth, rlock, discarded, bgw>> /\ UNCHANGED ext3)
+  \/ (GPinnedDisc(t) /\ UNCHANGED ext3)
+ReaperSpec == FairSpec /\ SF_vars(Free /\ RStart /\ UNCHANGED ext /\ UNCHANGED ext2 /\ UNCHANGED ext3)
                        /\ WF_vars(ReaperSteps)
                        /\ \A t \in Clients : WF_vars(GroupSteps(t))
 
@@ -1079,6 +1198,24 @@ NoStrandedWaiter ==
   Quiescent => \A t \in Threads : pc[t] = "waiting" =>
                  /\ avail = {}
                  /\ IsGroup(t) \/ blocking > 0 \/ Cardinality(conns) = Max
+
+\* rails/rails#58990: nor while the only maintenance left is stalled. With
+\* SkipStalled a thread that waits behind maintenance is not counted: that
+\* wait runs out by itself, once the maintenance it counted is stalled or
+\* some time after it returned, and the thread goes on to
+\* try_to_checkout_new_connection. What is counted is every other wait, and
+\* on main every wait.
+StalledQuiescent == \A t \in Threads :
+                      pc[t] \in {"idle", "holding", "waiting", "dead"} \/ (pc[t] = "m_work" /\ t \in stl)
+NoWaiterBehindStalled ==
+  StalledQuiescent => \A t \in Threads : pc[t] = "waiting" /\ bgp[t] = "" =>
+                        /\ avail = {}
+                        /\ IsGroup(t) \/ blocking > 0 \/ Cardinality(conns) = Max
+
+\* And no checkout raises ConnectionTimeoutError while the pool has room for
+\* a connection it could establish. A property of steps.
+NoTimeoutWithRoom ==
+  [][\A t \in Clients : pc[t] = "expired" /\ pc'[t] = "idle" => ~CanConnect]_vars
 
 NoPoolError == err \in {"", Stray}
 \* A group operation calls disconnect! on the connection it saw pinned only

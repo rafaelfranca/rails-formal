@@ -1,14 +1,14 @@
 ----------------------------- MODULE Interrupt -----------------------------
 (* A query that an exception which is not a StandardError abandons, in
    ActiveRecord::ConnectionAdapters::AbstractAdapter, PostgreSQLAdapter and
-   ConnectionPool as of rails/rails 96a9114192cb, with the server's side of
+   ConnectionPool as of rails/rails d02ce181e085, with the server's side of
    each connection: a backend that goes on running the statement, in its
    transaction and with its lock, until the statement ends or is cancelled.
    rails/rails#60066 is the bug, and rails/rails#60105, merged as
    bd1d29a32690, the fix this model was used to check, with
-   rails/rails#60545, #60561 and #60562, merged as 599c887858bc,
-   2a215b2ee499 and 96a9114192cb. It also checks the cancel #60105 had at
-   6ad658931228 and left out, and a design. README.md maps actions to
+   rails/rails#60545, #60561, #60562 and #60564, merged as 599c887858bc,
+   2a215b2ee499, 96a9114192cb and d02ce181e085. It also checks the cancel
+   #60105 had at 6ad658931228 and left out. README.md maps actions to
    methods.
 
    Pool.tla has no adapter and Adapter.tla has one thread and no server, so
@@ -42,8 +42,8 @@
               PG::Connection#cancel, which waits for the server
    CancelLate a bounded cancel may also give up on a server that answers,
               but not within the deadline
-   Five changes this model was used to design, all merged: #60105 has A, B
-   and D, #60545 is C, #60562 is E, and #60561 widens B:
+   Six changes this model was used to design, all merged: #60105 has A, B
+   and D, #60545 is C, #60562 is E, #60564 is F, and #60561 widens B:
    FixA       rollback_savepoint_transaction cancels the statement in flight
               and reads its result before it asks active?
    FixB       the COMMIT of a transaction that sent statements is never sent
@@ -67,12 +67,14 @@
               attempt_configure_connection block, so while the rescue runs
               (Thread.handle_interrupt), and only for
               restore_transactions: true. "unmasked" has no mask
-   One more, for what they leave, in no pull request:
    FixF       a connection that a transaction block threw away is not
               connected again: throw_away! marks the adapter, and
               reconnect! raises ConnectionNotEstablished for one that is
-              marked. "masked" is pool.remove, the mark and disconnect!
-              with interrupts deferred until all three are done;
+              marked. "masked" is what #60564 merged: pool.remove, the mark
+              and disconnect! with interrupts deferred until all three are
+              done (Thread.handle_interrupt). It leaves the pinned
+              connection and one with a NullPool unmarked, and the model
+              has neither;
               "thrown" is the same without the mask, and "closed" is
               disconnect!, pool.remove, the mark without it.
               "invalidate" has no mark: the block invalidates the
@@ -89,6 +91,11 @@
               Exception does not
    MaxInt     how many interrupts and kills, MaxKill how many backends the
               server may terminate (pg_terminate_backend, a restart)
+   FixStall   rails/rails#59172, which is open: @maintaining maps each
+              connection under maintenance to the time it started, one that
+              has run for checkout_timeout no longer counts, and a wait
+              behind maintenance that runs out goes on to
+              try_to_checkout_new_connection instead of raising
    Stalls     the server may stop answering new connections and cancel
               requests, as behind a blackholed route (rails/rails#58990),
               and stays so
@@ -108,11 +115,13 @@ EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS Clients, Idlers, Reaper, Conns, None, Backends,
           Mysql, Fix60105, Cancel, CancelBounded, CancelLate, FixA, FixB, FixC, FixD, FixE, FixF,
-          Rescues, Kills, MaxInt, MaxKill, Stalls, ReaperOps, Shapes
+          Rescues, Kills, MaxInt, MaxKill, Stalls, ReaperOps, Shapes, FixStall
 
 VARIABLES pool,      \* @connections
           owner,     \* AbstractAdapter#owner of each connection, or None
-          maint,     \* @maintaining
+          maint,     \* @maintaining: "no" for a connection that is not in it,
+                     \* "fresh" while `now - started_at < checkout_timeout`,
+                     \* "stalled" after (FixStall)
           ad,        \* each adapter: sock its @raw_connection (0 nil, or the
                      \* backend it reaches), pend libpq has a command in
                      \* progress, @verified, recent (@last_activity within
@@ -171,7 +180,7 @@ F(m) == [m |-> m, pc |-> "start", kind |-> "", mt |-> FALSE, ar |-> FALSE, tok |
 D == [F("disc") EXCEPT !.pc = "cancel"]
 Q(kind, tok, mt, ar) == [F("q") EXCEPT !.kind = kind, !.tok = tok, !.mt = mt, !.ar = ar]
 
-Init == /\ pool = {} /\ owner = [c \in Conns |-> None] /\ maint = 0
+Init == /\ pool = {} /\ owner = [c \in Conns |-> None] /\ maint = [c \in Conns |-> "no"]
         /\ ad = [c \in Conns |-> Fresh]
         /\ be = [b \in Backends |-> Free]
         /\ committed = {} /\ stalled = FALSE
@@ -776,27 +785,43 @@ Unwind ==
 
 \* --- the pool ----------------------------------------------------------------
 Waiting == {t \in Clients : th[t].pc = "bgwait"}
+\* upcoming_maintenance(checkout_timeout, now).size, and before #59172 @maintaining
+Upcoming == Cardinality({c \in Conns : maint[c] = "fresh" \/ (~FixStall /\ maint[c] # "no")})
+Room == Cardinality(pool) < Cardinality(Conns)
+\* the reaper waits for a server that does not answer: in a connect, or in a
+\* cancel without a deadline
+ReaperStalled ==
+  /\ Running(Reaper) /\ stalled
+  /\ \/ Top(Reaper).m = "reconnect" /\ Top(Reaper).pc = "reset"
+     \/ /\ Top(Reaper).m \in {"reconnect", "disc"} /\ Top(Reaper).pc = "cancel" /\ Cancels(Top(Reaper).m)
+        /\ ad[C(Reaper)].pend /\ ~CancelBounded
 \* a connection nobody holds any more goes with its socket
 Forget(c) == /\ leaked' = (leaked \/ (ad[c].sock # 0 /\ be[ad[c].sock].st \in {"idle", "run"}))
              /\ be' = Drop(be, ad[c].sock)
              /\ ad' = [ad EXCEPT ![c] = Fresh]
 
 \* checkout: a connection from the queue (checkout_and_verify: clean!), or
-\* try_to_queue_for_background_connection, or a new one
+\* try_to_queue_for_background_connection, or a new one. With FixStall a wait
+\* behind maintenance that ran out comes back at "new", past the first two.
 Checkout(t) ==
-  /\ App(t, "idle") /\ th[t].alive /\ th[t].c = None
+  /\ (App(t, "idle") \/ App(t, "new")) /\ th[t].alive /\ th[t].c = None
   /\ LET idle == {c \in pool : owner[c] = None}
          start(c) == [th EXCEPT ![t] = [@ EXCEPT !.c = c, !.pc = "body", !.acked = {}, !.undone = {}, !.pexc = "none", !.csent = FALSE, !.sawErr = FALSE]]
      IN \/ \E c \in idle, r \in BOOLEAN :
+             /\ th[t].pc = "idle"
              /\ owner' = [owner EXCEPT ![c] = t]
              /\ ad' = [ad EXCEPT ![c].verified = FALSE, ![c].recent = @ /\ r]
              /\ th' = start(c)
              /\ committed' = committed \ Toks(t)
              /\ UNCHANGED <<pool, maint>>
-        \/ /\ idle = {} /\ maint > Cardinality(Waiting)
+        \/ /\ th[t].pc = "idle" /\ idle = {} /\ Upcoming > Cardinality(Waiting)
            /\ th' = [th EXCEPT ![t].pc = "bgwait"]
            /\ UNCHANGED <<poolv, ad, committed>>
-        \/ /\ idle = {} /\ ~(maint > Cardinality(Waiting))
+        \* a full pool: the rest of acquire_connection, from its start
+        \/ /\ th[t].pc = "new" /\ ~Room
+           /\ th' = [th EXCEPT ![t].pc = "idle"]
+           /\ UNCHANGED <<poolv, ad, committed>>
+        \/ /\ th[t].pc = "new" \/ (idle = {} /\ ~(Upcoming > Cardinality(Waiting)))
            /\ \E c \in Conns \ pool :
                 /\ owner[c] = None
                 /\ pool' = pool \cup {c} /\ owner' = [owner EXCEPT ![c] = t]
@@ -806,11 +831,24 @@ Checkout(t) ==
                 /\ UNCHANGED maint
   /\ UNCHANGED <<be, env, hist>>
 
-\* the wait ends: with a connection in the queue, or with ConnectionTimeoutError
+\* the wait ends: with a connection in the queue, or with
+\* ConnectionTimeoutError. With FixStall it returns nil instead, when the
+\* maintenance it counted is stalled, and also earlier here: that maintenance
+\* may have returned and another begun, and with one deadline for the whole
+\* checkout (712e09c2b351) the deadline may come first.
 BgWait(t) ==
   /\ App(t, "bgwait")
-  /\ th' = [th EXCEPT ![t].pc = "idle"]
+  /\ LET idle == {c \in pool : owner[c] = None}
+         \* rescue ConnectionTimeoutError; nil
+         rescued == FixStall /\ idle = {}
+     IN th' = [th EXCEPT ![t].pc = IF rescued THEN "new" ELSE "idle"]
   /\ UNCHANGED <<poolv, ad, be, committed, env, hist>>
+
+\* Time passes: a maintenance has run for checkout_timeout.
+MaintStalls ==
+  /\ FixStall
+  /\ \E c \in Conns : maint[c] = "fresh" /\ maint' = [maint EXCEPT ![c] = "stalled"]
+  /\ UNCHANGED <<pool, owner, ad, be, committed, th, env, hist>>
 
 \* checkin, at the end of with_connection; a killed thread ends after it
 Release(t) ==
@@ -975,13 +1013,13 @@ Interrupt(t) ==
   /\ UNCHANGED <<poolv, ad, be, committed, stalled, nkill, hist>>
 
 \* --- the reaper --------------------------------------------------------------
-Lease(c, n) == /\ owner' = [owner EXCEPT ![c] = Reaper] /\ maint' = maint + n /\ UNCHANGED pool
+Lease(c) == /\ owner' = [owner EXCEPT ![c] = Reaper] /\ maint' = [maint EXCEPT ![c] = "fresh"] /\ UNCHANGED pool
 \* preconnect: connect! on a connection that is not connected or not verified
 Preconnect ==
   /\ "preconnect" \in ReaperOps /\ App(Reaper, "idle")
   /\ \E c \in pool :
        /\ owner[c] = None /\ (ad[c].sock = 0 \/ ~ad[c].verified)
-       /\ Lease(c, 1)
+       /\ Lease(c)
        /\ th' = [th EXCEPT ![Reaper].c = c, ![Reaper].pc = "maint", ![Reaper].stk = <<F("verify")>>]
   /\ UNCHANGED <<ad, be, committed, env, hist>>
 
@@ -990,7 +1028,7 @@ KeepAlive ==
   /\ "keepalive" \in ReaperOps /\ App(Reaper, "idle")
   /\ \E c \in pool :
        /\ owner[c] = None /\ ad[c].sock # 0
-       /\ Lease(c, 1)
+       /\ Lease(c)
        /\ th' = [th EXCEPT ![Reaper].c = c, ![Reaper].pc = "keep", ![Reaper].stk = <<F("active")>>]
   /\ UNCHANGED <<ad, be, committed, env, hist>>
 
@@ -1002,7 +1040,7 @@ KeepAlive2 ==
 \* return_from_maintenance; preconnect rescues what connect! raised
 Return ==
   /\ Stk(Reaper) = <<>> /\ th[Reaper].pc = "maint"
-  /\ owner' = [owner EXCEPT ![C(Reaper)] = None] /\ maint' = maint - 1
+  /\ owner' = [owner EXCEPT ![C(Reaper)] = None] /\ maint' = [maint EXCEPT ![C(Reaper)] = "no"]
   /\ th' = [th EXCEPT ![Reaper].c = None, ![Reaper].pc = "idle", ![Reaper].exc = "none"]
   /\ UNCHANGED <<pool, ad, be, committed, env, hist>>
 
@@ -1056,7 +1094,7 @@ Adapter == QReady \/ QReady2 \/ QVerified \/ QSend \/ QWait \/ QRescued \/ MLoop
 Client(t) == Checkout(t) \/ BgWait(t) \/ Release(t) \/ Body(t) \/ Tx1(t) \/ Tx2(t) \/ In1(t) \/ In2(t)
              \/ In3(t) \/ Tx3(t) \/ Tx4(t) \/ Tx5(t) \/ Rc(t) \/ AppRaise(t) \/ AfterRollback(t) \/ Interrupt(t)
 Next == Adapter \/ (\E t \in Clients : Client(t))
-        \/ Preconnect \/ KeepAlive \/ KeepAlive2 \/ Return \/ Reap \/ Reap2 \/ Flush \/ Dropped
+        \/ MaintStalls \/ Preconnect \/ KeepAlive \/ KeepAlive2 \/ Return \/ Reap \/ Reap2 \/ Flush \/ Dropped
         \/ (\E b \in Backends : ServerLock(b) \/ ServerFinish(b) \/ ServerKill(b)) \/ Stall
 
 Spec == Init /\ [][Next]_vars
@@ -1098,6 +1136,15 @@ NoCheckoutBehindAbandoned == ~(Starved /\ Drains(Reaper))
 \* rails/rails#58990: nor for a connection whose maintenance waits for a
 \* server that does not answer.
 NoCheckoutBehindStall == ~(Starved /\ StalledIn(Reaper))
+\* rails/rails#59172 keeps that wait and bounds it: what it ends is the
+\* ConnectionTimeoutError of a checkout the pool had room for.
+\* A property of steps: the wait of a checkout does not end with nothing in
+\* the queue, as it does when it raises, while the pool has room and the
+\* maintenance waits for such a server.
+NoTimeoutBehindStall ==
+  [][\A t \in Clients :
+       th[t].pc = "bgwait" /\ th'[t].pc = "idle"
+         => ~(Room /\ ReaperStalled /\ \A c \in pool : owner[c] # None)]_vars
 \* disconnect! never waits for the server without a bound: a cancel with a
 \* deadline (CancelBounded) waits for it at most, and is not counted.
 DisconnectNeverWaits == \A t \in Threads : StalledIn(t) => Top(t).m # "disc"

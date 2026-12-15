@@ -1,10 +1,13 @@
 ------------------------------ MODULE Adapter ------------------------------
 (* Queries, verify! and reconnect! of
    ActiveRecord::ConnectionAdapters::AbstractAdapter with its
-   TransactionManager, as of rails/rails 0ee00c2d630e. One thread, so there
+   TransactionManager, as of rails/rails d02ce181e085. One thread, so there
    are no interleavings: what is explored is which round trip to the server
    fails. One step of the model is one round trip (a query, a ping, a
    connect) with the Ruby around it. README.md maps actions to methods.
+
+   Interrupts, and what #60105, #60545 and #60561 do about a query one
+   abandoned, are in Interrupt.tla.
 
    The call stack is explicit. Nothing says which method calls which query:
    every query, the application's, the one configure_connection sends and the
@@ -78,7 +81,34 @@
                        checkout of a pinned connection called verify! there
                        too
 
-   The others choose the environment. With Eager the application also begins
+   These three are TRUE for the code as it is, and FALSE replays the code
+   before the fix. Each needs an application that rescues an error inside a
+   transaction block (Rescues), and the first and the last a COMMIT that is
+   a query (CommitQueries).
+   CommitGuard         #60105: restorable? is false while commit_transaction
+                       commits a transaction that is dirty?
+                       (@committing_dirty), so its COMMIT does not reconnect
+   KeepTxOnFailure     #60562: a reconnect!(restore_transactions: true) that
+                       fails puts back the TransactionManager it found and
+                       sets @needs_reconnect (keep_transactions_on_failure)
+   RefusesThrownAway   #60564: throw_away! marks the adapter, and reconnect!
+                       raises ConnectionNotEstablished for one that is
+                       marked
+
+   These two are fixes for what the model finds on the code as it is, checked
+   as designs. Neither is in rails/rails: FALSE is the code as it is.
+   VerifiesBeforeCommit commit_transaction calls verify before it pops a
+                       transaction that is materialized?, so a reconnect
+                       restores that one too
+   RestoresFirst       materialize_transactions calls verify! first when a
+                       transaction is @restoring, which a failed reconnect
+                       left it (#60562)
+
+   The others choose the environment. With Rescues the application may
+   rescue the connection error of a call inside the transaction blocks it is in,
+   and go on there. With CommitQueries the end of a block that commits is
+   commit_transaction with its COMMIT or RELEASE SAVEPOINT as a query that
+   can fail, and what within_new_transaction does when it raises. With Eager the application also begins
    transactions with _lazy: false. Retries is connection_retries.
    MaxFaults is how many round trips of one call the server may drop, MaxTx
    how deep the application nests transactions. With Timed a failed round
@@ -90,10 +120,12 @@ EXTENDS Naturals, Sequences
 CONSTANTS Retries, MaxFaults, MaxTx, Fix59567, RestoreResumes, KeepTxOnRetry,
           RestartSkipsRestore, RecheckDeadline, SavepointKeepsClean,
           ClearsUnmat, RestoreGuard, SkipsRestoring, BareSavepoint,
-          UserSavepoint, DirtyVerify, Eager, Timed, Deadline, MaxClock, DepthBound, ConnectBound, DeadlineBound
+          UserSavepoint, DirtyVerify, CommitGuard, KeepTxOnFailure,
+          RefusesThrownAway, RestoresFirst, VerifiesBeforeCommit, Rescues, CommitQueries, Eager, Timed, Deadline, MaxClock, DepthBound, ConnectBound, DeadlineBound
 
 VARIABLES stack,    \* the call stack, the running method last
-          exc,      \* the exception being raised: "none", "conn", "internal"
+          exc,      \* the exception being raised: "none", "conn", "internal",
+                    \* or "rejected", a RELEASE SAVEPOINT the server refused
           result,   \* what the application's last call did: "none" while one
                     \* runs or after it was read, "ok", or the exception
           ad,       \* the adapter: @raw_connection ("nil", "live", or "lost":
@@ -110,25 +142,35 @@ VARIABLES stack,    \* the call stack, the running method last
                     \* it was in, 0 when it holds none
           clock, faults,                  \* of the running call
           sent, connects, resentAfter, allowed, \* history of the last call
-          lost      \* a query of it reached the server outside any transaction,
+          lost,     \* a query of it reached the server outside any transaction,
                     \* from inside a block
+          misplaced \* its COMMIT, of a transaction that sent queries, reached
+                    \* a connection that has no transaction
+
+\* without the COMMIT as a query, the end of a block dirties its parent with
+\* no round trip, also on a connection a rescued error left closed
+ASSUME Rescues => CommitQueries
 
 srv == <<srvTx, srvSp>>
 app == <<appTx, appSp>>
 env == <<clock, faults>>
-hist == <<sent, connects, resentAfter, allowed, lost>>
+hist == <<sent, connects, resentAfter, allowed, lost, misplaced>>
 vars == <<stack, exc, result, ad, tms, cur, srv, app, env, hist>>
 SrvGone == srvTx' = 0 /\ srvSp' = 0   \* the server lost the connection
 
-EmptyTm == [txs |-> <<>>, unmat |-> FALSE, busy |-> FALSE]
+\* committing is @committing_dirty
+EmptyTm == [txs |-> <<>>, unmat |-> FALSE, busy |-> FALSE, committing |-> FALSE]
 Blank == [m |-> "", pc |-> "start", kind |-> "", ar |-> FALSE, mt |-> FALSE,
           hasB |-> FALSE, left |-> 0, dl |-> 0, rcn |-> FALSE, r |-> FALSE,
           tm |-> 0, i |-> 0, restore |-> FALSE, old |-> 0, saved |-> FALSE,
-          wasBusy |-> FALSE, j |-> FALSE]
+          wasBusy |-> FALSE, j |-> FALSE, keep |-> 0, wrote |-> FALSE]
 \* kind: "app", "config", "begin" or "savepoint", and for the savepoint of
 \* the application "usp" (SAVEPOINT), "resp" (the same, sent by a restore),
-\* "rbsp" (ROLLBACK TO SAVEPOINT) and "relsp" (RELEASE SAVEPOINT); ar and mt
-\* are allow_retry and materialize_transactions
+\* "rbsp" (ROLLBACK TO SAVEPOINT) and "relsp" (RELEASE SAVEPOINT), and for
+\* commit_transaction "commit" (COMMIT) and "release" (the RELEASE SAVEPOINT
+\* of a transaction, where i is how many transactions and savepoints the
+\* server has open when it has that one); ar and mt are allow_retry and
+\* materialize_transactions
 Query(kind, ar, mt) == [Blank EXCEPT !.m = "query", !.kind = kind, !.ar = ar, !.mt = mt]
 Verify == [Blank EXCEPT !.m = "verify"]
 Reconnect(restore) == [Blank EXCEPT !.m = "reconnect", !.restore = restore]
@@ -169,7 +211,7 @@ SpResent == UserSavepoint \in {"resent", "resent_no_restart"}
 SpTracked == UserSavepoint \in {"resent", "resent_no_restart", "no_restore"}
 Restartable(t) == t.joinable /\ ~t.dirty
                   /\ ~(UserSavepoint \in {"resent_no_restart", "no_restore"} /\ t.usp)
-Restorable(m) == \A i \in 1..Len(Txs(m)) :
+Restorable(m) == ~tms[m].committing /\ \A i \in 1..Len(Txs(m)) :
                    ~Txs(m)[i].dirty /\ ~(UserSavepoint = "no_restore" /\ Txs(m)[i].usp)
 \* the restore of the i-th transaction, which has a BEGIN or SAVEPOINT, sends
 \* the savepoint of the application next: it was made in that transaction or
@@ -187,11 +229,12 @@ Max(a, b) == IF a > b THEN a ELSE b
 
 Init == /\ stack = <<>> /\ exc = "none" /\ result = "none"
         /\ ad = [raw |-> "nil", verified |-> FALSE, needs |-> FALSE,
-                 recent |-> FALSE, configuring |-> FALSE]
+                 recent |-> FALSE, configuring |-> FALSE, thrown |-> FALSE]
         /\ tms = <<EmptyTm>> /\ cur = 1 /\ srvTx = 0 /\ appTx = 0
         /\ srvSp = 0 /\ appSp = 0
         /\ clock = 0 /\ faults = 0
         /\ sent = 0 /\ connects = 0 /\ resentAfter = 0 /\ allowed = 0 /\ lost = FALSE
+        /\ misplaced = FALSE
 
 \* --- a query: QueryIntent#execute! and #execute_intent ---------------------
 QStart ==
@@ -255,12 +298,21 @@ QSend ==
             /\ \/ /\ ad.raw = "live" /\ c = clock /\ rejects
                   /\ Finish("internal")
                   /\ UNCHANGED <<ad, tms, srv, faults, sent>>
+               \* the RELEASE SAVEPOINT of a transaction whose savepoint the
+               \* server does not have: StatementInvalid too, told apart
+               \/ /\ ad.raw = "live" /\ c = clock /\ f.kind = "release" /\ srvTx < f.i
+                  /\ Finish("rejected")
+                  /\ UNCHANGED <<ad, tms, srv, faults, sent>>
                \/ /\ ad.raw = "live" /\ c = clock /\ ~rejects
+                  /\ ~(f.kind = "release" /\ srvTx < f.i)
                   /\ ad' = [ad EXCEPT !.verified = TRUE, !.recent = TRUE]
                   /\ srvTx' = IF f.kind \in {"begin", "savepoint"} /\ srvTx <= MaxTx
-                                THEN srvTx + 1 ELSE srvTx
+                                THEN srvTx + 1
+                              ELSE IF f.kind = "commit" THEN 0
+                              ELSE IF f.kind = "release" THEN f.i - 1 ELSE srvTx
                   /\ srvSp' = IF f.kind \in {"usp", "resp"} THEN srvTx
-                               ELSE IF f.kind = "relsp" THEN 0 ELSE srvSp
+                               ELSE IF f.kind \in {"relsp", "commit"} THEN 0
+                               ELSE IF f.kind = "release" /\ srvSp >= f.i THEN 0 ELSE srvSp
                   /\ sent' = sent + own
                   /\ tms' = IF f.mt THEN Dirtied ELSE tms
                   /\ Finish("none")
@@ -271,6 +323,10 @@ QSend ==
                \/ /\ ad.raw = "lost" /\ Fail("conn", c) /\ UNCHANGED <<faults, sent>>
                \/ /\ ad.raw = "nil" /\ Fail("internal", c) /\ UNCHANGED <<faults, sent>>
   /\ lost' = (lost \/ (sent' > sent /\ srvTx = 0 /\ appTx > 0))
+  \* a COMMIT is never the call itself, so it returned when the stack is
+  \* shorter and nothing is being raised
+  /\ misplaced' = (misplaced \/ (Top.kind = "commit" /\ Top.wrote /\ srvTx = 0
+                                  /\ Len(stack') < Len(stack) /\ exc' = "none"))
   /\ UNCHANGED <<cur, app, connects, allowed>>
 
 \* --- TransactionManager#materialize_transactions ----------------------------
@@ -278,6 +334,11 @@ MStart ==
   /\ At("mat", "start")
   /\ IF tms[Top.tm].busy \/ ~tms[Top.tm].unmat
        THEN Finish("none") /\ UNCHANGED tms
+     ELSE IF RestoresFirst /\ ~Top.r /\ \E i \in 1..Len(Txs(Top.tm)) : Txs(Top.tm)[i].pending
+       \* a design: a transaction a failed reconnect left @restoring is
+       \* restored, by verify!, before anything is materialized
+       \* (r: it has done so)
+       THEN Call([Top EXCEPT !.r = TRUE], Verify) /\ UNCHANGED <<exc, result, tms>>
        ELSE /\ tms' = [tms EXCEPT ![Top.tm].busy = TRUE]
             /\ SetTop([Top EXCEPT !.pc = "loop", !.i = 1])
             /\ UNCHANGED <<exc, result>>
@@ -346,15 +407,20 @@ VEnd ==
 
 \* --- reconnect! --------------------------------------------------------------
 \* build_retry_budget, and attempt_configure_connection sets
-\* @configuring_connection. Since #60351 (DirtyVerify "raises") it raises
-\* first when it restores transactions that are not restorable?
+\* @configuring_connection. Since #60564 (RefusesThrownAway) it raises
+\* ConnectionNotEstablished first on a connection that was thrown away, and
+\* since #60351 (DirtyVerify "raises") ConnectionFailed when it restores
+\* transactions that are not restorable? Since #60562 (KeepTxOnFailure)
+\* keep_transactions_on_failure remembers @transaction_manager (keep).
 RStart ==
   /\ At("reconnect", "start")
-  /\ IF Top.restore /\ DirtyVerify = "raises" /\ ~Restorable(cur)
+  /\ IF RefusesThrownAway /\ ad.thrown
+       THEN Finish("conn") /\ UNCHANGED ad
+     ELSE IF Top.restore /\ DirtyVerify = "raises" /\ ~Restorable(cur)
        THEN /\ ad' = [ad EXCEPT !.verified = FALSE]
             /\ Finish("conn")
        ELSE /\ SetTop([Top EXCEPT !.pc = "connect", !.left = Retries, !.dl = clock + Deadline,
-                                  !.saved = ad.configuring])
+                                  !.saved = ad.configuring, !.keep = cur])
             /\ ad' = [ad EXCEPT !.configuring = TRUE]
             /\ UNCHANGED <<exc, result>>
   /\ UNCHANGED <<tms, cur, srv, app, env, hist>>
@@ -378,7 +444,7 @@ RConnect ==
              /\ ad' = [ad EXCEPT !.raw = "nil"]
              /\ exc' = "conn"
              /\ UNCHANGED <<stack, tms, cur>>
-  /\ UNCHANGED <<result, app, sent, resentAfter, allowed, lost>>
+  /\ UNCHANGED <<result, app, sent, resentAfter, allowed, lost, misplaced>>
 
 \* configure_connection: no query, or one
 RConfigure ==
@@ -455,7 +521,10 @@ RFinish ==
 \* reset_transaction. The model does it here, on the retry: when reconnect!
 \* gives up, disconnect! resets the transactions anyway, and a restore! that
 \* raises runs after the swap at the end of reset_transaction, when cur is
-\* Top.old already.
+\* Top.old already. Since #60562 (KeepTxOnFailure) the rescue of
+\* keep_transactions_on_failure then puts back the TransactionManager that
+\* reconnect!(restore_transactions: true) found and sets @needs_reconnect;
+\* before, the empty one of disconnect! stayed.
 RRescue ==
   /\ Raised({"reconnect"})
   /\ IF exc = "conn" /\ Top.left > 0 /\ ~Expired(Top.dl, clock)
@@ -465,11 +534,12 @@ RRescue ==
             /\ cur' = IF KeepTxOnRetry /\ Top.old # 0 THEN Top.old ELSE cur
             /\ tms' = Unguarded(Top)
             /\ UNCHANGED <<result, ad, srv>>
-       ELSE /\ ad' = [ad EXCEPT !.raw = "nil", !.verified = FALSE, !.needs = FALSE,
-                                !.recent = FALSE, !.configuring = Top.saved]
+       ELSE /\ LET keeps == KeepTxOnFailure /\ Top.restore
+               IN /\ ad' = [ad EXCEPT !.raw = "nil", !.verified = FALSE, !.needs = keeps,
+                                      !.recent = FALSE, !.configuring = Top.saved]
+                  /\ tms' = IF keeps THEN Unguarded(Top) ELSE Append(Unguarded(Top), EmptyTm)
+                  /\ cur' = IF keeps THEN Top.keep ELSE Len(tms) + 1
             /\ SrvGone
-            /\ tms' = Append(Unguarded(Top), EmptyTm)
-            /\ cur' = Len(tms) + 1
             /\ Finish(exc)
             /\ UNCHANGED clock
   /\ UNCHANGED <<app, faults, hist>>
@@ -484,6 +554,7 @@ Unwind ==
 Idle == stack = <<>> /\ result = "none"
 StartCall(f) == /\ stack' = <<f>> /\ clock' = 0 /\ faults' = 0
                 /\ sent' = 0 /\ connects' = 0 /\ resentAfter' = 0 /\ lost' = FALSE
+                /\ misplaced' = FALSE
                 \* how often the server may get the application's query
                 /\ allowed' = IF f.kind # "app" THEN 0
                               ELSE IF f.ar /\ Restorable(cur) THEN 2 ELSE 1
@@ -579,7 +650,7 @@ UDone ==
 \* block it made it in.
 AppClose ==
   /\ Idle /\ Txs(cur) # <<>> /\ appTx = Len(Txs(cur))
-  /\ \E commit \in BOOLEAN :
+  /\ \E commit \in IF CommitQueries THEN {FALSE} ELSE BOOLEAN :
        LET ts == Txs(cur)  n == Len(ts)  t == ts[n]
            rest == SubSeq(ts, 1, n - 1)
            dirties == commit /\ n > 1 /\ (t.dirty \/ (t.kind = "savepoint" /\ t.mat))
@@ -594,16 +665,132 @@ AppClose ==
   /\ appSp' = IF appSp > appTx' THEN 0 ELSE appSp
   /\ UNCHANGED <<stack, exc, result, ad, cur, env, hist>>
 
-\* Between two calls: the application reads the result, and leaves its
-\* transaction blocks when it was an exception. Time may pass, a checkout may
-\* clear @verified (clean!), and the server may close the connection.
+\* commit_transaction with CommitQueries, where the COMMIT of a real
+\* transaction and the RELEASE SAVEPOINT of a savepoint are queries:
+\* query_command with allow_retry: false and materialize_transactions: true,
+\* as on PostgreSQL and MySQL, so the RELEASE dirties the parent. The
+\* transaction is popped first, and a dirty one dirties its parent. Since
+\* #60105 (CommitGuard) @committing_dirty then makes restorable? false while a
+\* transaction that is dirty? commits, so its COMMIT does not reconnect. A
+\* transaction that restarts its parent sends nothing, and so does one that
+\* is not materialized: the @begin_sent of #60545 is false again once a
+\* BEGIN raised, so without interrupts it is true only when @materialized is. The block is over
+\* however the commit ends.
+AppCommit ==
+  /\ CommitQueries /\ Idle /\ Txs(cur) # <<>> /\ appTx = Len(Txs(cur))
+  /\ StartCall([Blank EXCEPT !.m = "commit", !.tm = cur])
+
+\* a design: commit_transaction calls verify before it pops a transaction
+\* that is materialized and clean, so a reconnect restores that one too. Not
+\* for a transaction that restarts its parent, which sends nothing. The
+\* verify is inside the begin whose ensure pops, so the transaction is
+\* popped when it raises too (CRescue)
+CVerify ==
+  /\ At("commit", "start")
+  \* verify returns at once when @verified, after a recent query, or when
+  \* the transactions are not restorable?
+  /\ IF VerifiesBeforeCommit /\ Txs(cur)[Len(Txs(cur))].kind # "restart"
+             /\ Mat(cur, Len(Txs(cur))) /\ Restorable(cur)
+             /\ ~ad.verified /\ ~ad.recent
+       THEN Call([Top EXCEPT !.pc = "pop"], Verify)
+       ELSE SetTop([Top EXCEPT !.pc = "pop"])
+  /\ UNCHANGED <<exc, result, ad, tms, cur, srv, app, env, hist>>
+
+CStart ==
+  /\ At("commit", "pop")
+  /\ LET ts == Txs(cur)  n == Len(ts)  t == ts[n]
+         rest == SubSeq(ts, 1, n - 1)
+         \* how many the server has open when it has this one
+         level == Len(SelectSeq(ts, LAMBDA x : x.kind # "restart"))
+         f == [Top EXCEPT !.pc = "done"]
+     IN /\ tms' = [tms EXCEPT ![cur].txs = IF n > 1 /\ t.dirty THEN [rest EXCEPT ![n - 1].dirty = TRUE]
+                                                             ELSE rest,
+                              ![cur].unmat = IF ClearsUnmat THEN \E i \in 1..(n - 1) : ~Mat(cur, i)
+                                                            ELSE @,
+                              ![cur].committing = CommitGuard /\ t.dirty]
+        /\ IF t.kind # "restart" /\ t.mat
+             THEN Call(f, [Query(IF t.kind = "real" THEN "commit" ELSE "release", FALSE, TRUE)
+                             EXCEPT !.i = level, !.wrote = t.dirty])
+             ELSE SetTop(f)
+  /\ appTx' = appTx - 1
+  /\ appSp' = IF appSp > appTx' THEN 0 ELSE appSp
+  /\ UNCHANGED <<exc, result, ad, cur, srv, env, hist>>
+
+CDone ==
+  /\ At("commit", "done")
+  /\ tms' = [tms EXCEPT ![Top.tm].committing = FALSE]
+  /\ Finish("none")
+  /\ UNCHANGED <<ad, cur, srv, app, env, hist>>
+
+\* The ensure of commit_transaction, and what within_new_transaction does
+\* when the commit raised. ConnectionFailed invalidates the transaction,
+\* which is then not completed, so throw_away! removes the connection from
+\* the pool, marks it (#60564) and disconnects it. Any other error rolls the
+\* transaction back first. After ConnectionNotEstablished, which a connect
+\* that failed or was refused raises and which leaves no connection, that
+\* rollback sends nothing and completes the transaction, and the connection
+\* stays; a reconnect that failed later, in its restore, raises
+\* ConnectionFailed and leaves no connection either. The model has one
+\* connection error, so with no connection it allows both, which is more
+\* than Ruby does. The connection is in a pool and not pinned: throw_away!
+\* does not mark a pinned one, or one of a NullPool. After an error of the server, which here is a RELEASE SAVEPOINT it
+\* rejects, the ROLLBACK TO SAVEPOINT is rejected too, and the connection is
+\* thrown away. Left out: the reconnect that rollback may try.
+CRescue ==
+  /\ Raised({"commit"})
+  \* when the verify of the design raised, the ensure around it pops
+  /\ LET popped == IF Top.pc = "pop"
+                     THEN [tms EXCEPT ![Top.tm].txs = SubSeq(@, 1, Len(@) - 1)] ELSE tms
+     IN
+     \/ /\ exc = "conn" /\ ad.raw = "nil"
+        /\ tms' = [popped EXCEPT ![Top.tm].committing = FALSE]
+        /\ UNCHANGED <<ad, cur, srv>>
+     \/ /\ ad' = [ad EXCEPT !.raw = "nil", !.verified = FALSE, !.needs = FALSE,
+                             !.recent = FALSE, !.thrown = TRUE]
+        /\ tms' = Append([popped EXCEPT ![Top.tm].committing = FALSE], EmptyTm)
+        /\ cur' = Len(tms) + 1
+        /\ SrvGone
+  /\ appTx' = IF Top.pc = "pop" THEN appTx - 1 ELSE appTx
+  /\ appSp' = IF appSp > appTx' THEN 0 ELSE appSp
+  /\ Finish(exc)
+  /\ UNCHANGED <<env, hist>>
+
+\* The end of a block whose transaction the adapter does not have any more,
+\* after a failed reconnect before #60562 or on a connection that was thrown
+\* away. Left out: the block still has the TransactionManager it began in,
+\* whose COMMIT or ROLLBACK goes to the adapter all the same. The pool does not have a connection that was
+\* thrown away, so after its last block the application gets another.
+AppLeave ==
+  /\ Idle /\ appTx > Len(Txs(cur))
+  /\ appTx' = appTx - 1
+  /\ appSp' = IF appSp > appTx' THEN 0 ELSE appSp
+  /\ IF appTx' = 0 /\ ad.thrown
+       THEN /\ ad' = [raw |-> "nil", verified |-> FALSE, needs |-> FALSE,
+                      recent |-> FALSE, configuring |-> FALSE, thrown |-> FALSE]
+            /\ SrvGone
+       ELSE UNCHANGED <<ad, srv>>
+  /\ UNCHANGED <<stack, exc, result, tms, cur, env, hist>>
+
+\* Between two calls: the application reads the result. When it was an
+\* exception it leaves its transaction blocks, and gets another connection
+\* if this one was thrown away; or, with Rescues, it rescues a connection
+\* error inside the blocks it is in and goes on. Time may pass, a checkout may
+\* clear @verified (clean!), and the server may close the connection. With
+\* CommitQueries no checkout happens inside a transaction block, where the
+\* thread has the connection and a pinned one is not cleaned: without that,
+\* a COMMIT or RELEASE SAVEPOINT would verify, and reconnect, where it does
+\* not in Ruby. The configurations without CommitQueries keep that checkout.
 Rest ==
   /\ stack = <<>> /\ result # "none"
   /\ result' = "none"
-  /\ \E v \in BOOLEAN, r \in BOOLEAN, kill \in BOOLEAN :
+  /\ \E v \in BOOLEAN, r \in BOOLEAN, kill \in BOOLEAN, stays \in BOOLEAN :
+       /\ stays => (result = "ok" \/ (Rescues /\ appTx > 0 /\ result = "conn"))
+       /\ ~stays => result # "ok"
+       /\ (CommitQueries /\ stays /\ appTx > 0) => v
        /\ ad' = [ad EXCEPT !.verified = @ /\ v, !.recent = @ /\ r,
-                           !.raw = IF kill /\ @ = "live" THEN "lost" ELSE @]
-       /\ IF result = "ok"
+                           !.raw = IF kill /\ @ = "live" THEN "lost" ELSE @,
+                           !.thrown = @ /\ stays]
+       /\ IF stays
             THEN /\ tms' = <<tms[cur]>> /\ UNCHANGED app
                  /\ IF kill THEN SrvGone ELSE UNCHANGED srv
             ELSE tms' = <<EmptyTm>> /\ SrvGone /\ appTx' = 0 /\ appSp' = 0
@@ -613,8 +800,8 @@ Rest ==
 Run == QStart \/ QReady \/ QReady2 \/ QSend \/ MStart \/ MLoop \/ MDone \/ MRescue
        \/ VStart \/ VEnd \/ RStart \/ RConnect \/ RConfigure \/ RRestore \/ RLoop
        \/ RDone \/ RSavepoint \/ RFinish \/ RRescue \/ Unwind \/ EStart \/ EPush
-       \/ UStart \/ UDone
-Next == Run \/ AppQuery \/ AppVerify \/ AppBegin \/ AppBeginEager \/ AppSavepoint
+       \/ UStart \/ UDone \/ CVerify \/ CStart \/ CDone \/ CRescue
+Next == Run \/ AppCommit \/ AppLeave \/ AppQuery \/ AppVerify \/ AppBegin \/ AppBeginEager \/ AppSavepoint
         \/ AppClose \/ Rest
 
 Spec == Init /\ [][Next]_vars
@@ -633,7 +820,11 @@ NoInternalError == exc # "internal" /\ result # "internal"
 \* After a call that returned, the adapter has the application's transactions,
 TxKept == result = "ok" => Len(Txs(cur)) = appTx
 \* each has its BEGIN or will get it before the next query,
-Materializes == result = "ok" => \A i \in 1..Len(Txs(cur)) : Mat(cur, i) \/ tms[cur].unmat
+\* from materialize_transactions or, when a reconnect that failed left it
+\* @restoring (#60562), from the reconnect the next query has to make,
+Materializes == result = "ok" => \A i \in 1..Len(Txs(cur)) :
+                  \/ Mat(cur, i) \/ tms[cur].unmat
+                  \/ Txs(cur)[Owner(cur, i)].pending /\ (ad.needs \/ ad.raw = "nil")
 \* and the server has as many open as the adapter thinks.
 TxAgreement == (result = "ok" /\ ad.raw = "live")
                  => srvTx = Len(SelectSeq(Txs(cur), LAMBDA t : t.kind # "restart" /\ t.mat))
@@ -643,6 +834,12 @@ SavepointKept == (stack = <<>> /\ result \in {"none", "ok"} /\ ad.raw = "live" /
 \* No query of the application, sent from inside a transaction block, reaches
 \* the server outside any transaction, where it is committed at once.
 NoAutocommit == ~lost
+\* The COMMIT of a transaction that sent queries goes to the connection that
+\* has it, never to a new one, where it commits nothing and returns.
+CommitReachesTransaction == ~misplaced
+\* The RELEASE SAVEPOINT of a transaction goes to a connection that has its
+\* savepoint.
+ReleaseReachesSavepoint == exc # "rejected" /\ result # "rejected"
 \* After a call that raised, the adapter does not count a dead connection as verified.
 RaiseLeavesClean == result \notin {"none", "ok"} => ~(ad.verified /\ ad.raw # "live")
 \* No query is sent again later than DeadlineBound ticks after it was first sent.
