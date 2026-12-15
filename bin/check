@@ -105,17 +105,15 @@ check active_record/adapter Adapter rescues_returns             pass
 check active_record/adapter Adapter rescues_retries_two         pass
 check active_record/adapter Adapter rescues_deadline            pass
 check active_record/adapter Adapter rescues_user_savepoint      pass
-# open on rails/rails d02ce181e085, and the two designs
-check active_record/adapter Adapter restoring_begin_twice       violation NoInternalError
+# open on rails/rails bc6dccadaa84, and the design
 check active_record/adapter Adapter release_elsewhere           violation ReleaseReachesSavepoint
-check active_record/adapter Adapter restores_first              pass
-check active_record/adapter Adapter verifies_before_commit      pass
-check active_record/adapter Adapter rescues_skips_restoring     violation NoInternalError
 check active_record/adapter Adapter designs                     pass
 check active_record/adapter Adapter designs_returns             pass
 check active_record/adapter Adapter designs_retries_two         pass
 check active_record/adapter Adapter designs_deadline            pass
 check active_record/adapter Adapter designs_user_savepoint      pass
+# another fix for before_60593, checked as a design
+check active_record/adapter Adapter rescues_skips_restoring     violation NoInternalError
 # other fixes for before_60349, variants not in rails/rails
 check active_record/adapter Adapter savepoint_resent            violation SavepointKept
 check active_record/adapter Adapter savepoint_resent_no_restart pass
@@ -139,6 +137,7 @@ check active_record/adapter Adapter before_60351                violation NoAuto
 check active_record/adapter Adapter before_60105                violation CommitReachesTransaction
 check active_record/adapter Adapter before_60562                violation NoAutocommit
 check active_record/adapter Adapter before_60564                violation NoAutocommit
+check active_record/adapter Adapter before_60593                violation NoInternalError
 
 # checked once for their size, not here (see active_record/interrupt/README.md): main_four_interrupts, pool_main, pool_stalled_main, pool_stalled_fixed, stalled_cancel_on_reconnect, stalled_59172
 # rails/rails d02ce181e085, where an interrupt can abandon a query: the code as it is
