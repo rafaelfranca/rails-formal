@@ -352,6 +352,21 @@ The replays but `before_58490` have one lock for every pin (`Repin` off), as the
 
 `before_60257` and `before_60257_spins` have the assumptions of `pinned_group` and the fix of #60258, so that #60257 alone decides them: with its fix both hold, 500,514 states. Without them both violate with the fix as well, through the orphan of #60258, a group operation by another thread keeping the pinned connection, or a pin and an unpin during the `disconnect`.
 
+
+### Checked once, not in `bin/check`
+
+These have more than a million states, so they are not in `bin/check`. Each was checked once with manyan when it was moved out; the tables above say what each checks.
+
+| Configuration | Result |
+|---|---|
+| `faults_checkout_ends` | holds, 1,258,585 states |
+| `flush_zero_checkout_ends` | holds, 1,238,600 states |
+| `forced_maintenance` | holds, 13,035,455 states |
+| `maintenance` | holds, 1,638,363 states |
+| `maintenance_flush_zero` | holds, 1,741,793 states |
+| `pinned_tx_any` | holds, 6,008,743 states |
+| `wide` | holds, 1,134,148 states |
+
 ## Open findings
 
 `pinned_unpin_in_flight`, an unpin while another thread has the pinned connection from `lease_connection`:

@@ -276,6 +276,19 @@ sequenceDiagram
 | `mysql` | the two adapters as the request describes them, with B, C, D and E, which are in code every adapter shares (B as #60561 has it, where `query_in_progress?` is false): `NoWaitOutsideTx`, `NoWaitInTx`, `RolledBackStaysOut`, `CommitReachesTransaction`, `CommitMeansCommitted`, `NoStrayTransaction`, `NoLeakedSocket` and the checkouts | holds, 80,058 states |
 | `mysql_orphan`, `mysql_backends`, `mysql_orphan_lock` | the same | `NoOrphan`, `BackendsBounded` and `OrphanNeverBlocks` violated in 34, 39 and 58 states |
 
+
+### Checked once, not in `bin/check`
+
+These have more than a million states, so they are not in `bin/check`. Each was checked once with manyan when it was moved out; the tables above say what each checks.
+
+| Configuration | Result |
+|---|---|
+| `main_four_interrupts` | holds, 7,189,555 states |
+| `pool_main` | holds, 3,273,919 states |
+| `pool_stalled_fixed` | holds, 2,057,470 states |
+| `pool_stalled_main` | holds, 6,547,838 states |
+| `stalled_cancel_on_reconnect` | holds, 5,232,554 states |
+
 ## Replayed: #60105, #60545, #60561, #60562 and #60564
 
 ### #60105 and #60545

@@ -62,9 +62,9 @@ The second keeps the images in `OUT`.
 nix shell nixpkgs#tlaplus -c bin/check
 ```
 
-`bin/check` runs every configuration and compares the outcome (pass, or the property that is violated) with the expected one. It takes about twenty-two minutes on 12 cores, most of them the temporal properties of the `*_checkout_ends` configurations of the pool.
+`bin/check` runs the configurations and compares the outcome (pass, or the property that is violated) with the expected one. Configurations of more than a million states are checked once and left out of it; each model's README lists them with their results.
 
-Set `TLC_BIN` to use another TLC-compatible command, or a `tlc` you built yourself. With [manyan](https://github.com/soasme/manyan), `bin/check` takes about three and a half minutes:
+Set `TLC_BIN` to use another TLC-compatible command, or a `tlc` you built yourself. With [manyan](https://github.com/soasme/manyan) it is much faster, and it is the everyday check:
 
 ```sh
 TLC_BIN=manyan bin/check
@@ -130,7 +130,7 @@ Every model's README has the same sections, in this order, where it has somethin
 
 - **Findings:** each finding in one line, with its configuration, its fix and its Ruby test.
 - **The model:** what one step is, the Ruby each action stands for, and the properties.
-- **Configurations:** every configuration in `bin/check`, with what it allows and its result. "Holds, 93,100 states" is the number of distinct states TLC visits. "Violated in 15 states" is the length of the trace TLC reports.
+- **Configurations:** every configuration, with what it allows and its result, and a list of those checked once and not in `bin/check`. "Holds, 93,100 states" is the number of distinct states TLC visits. "Violated in 15 states" is the length of the trace TLC reports.
 - **Open findings** and **Replays:** the trace, the fix and the Ruby test of each.
 - **Not modelled:** the interleavings and callers the model leaves out.
 
