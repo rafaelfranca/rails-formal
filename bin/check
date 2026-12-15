@@ -2,9 +2,15 @@
 # Runs every model with TLC and compares the outcome with what is expected.
 # Needs `tlc` on PATH, e.g. `nix shell nixpkgs#tlaplus -c bin/check`.
 # Set TLC_BIN to use another TLC-compatible command.
+# With paths, e.g. `bin/check active_record/pool`, runs only the models in them.
 set -u
 TLC_BIN=${TLC_BIN:-tlc}
 cd "$(dirname "$0")/.."
+paths=("${@%/}")
+for p in "${paths[@]}"; do
+  grep -Eq "^check $p(/[^ ]*)? " bin/check || { echo "bin/check: no configuration in $p" >&2; exit 2; }
+done
+[ ${#paths[@]} -gt 0 ] && echo "checking ${paths[*]}"
 status=0
 total=0 failed=()
 beat= meta=
@@ -12,7 +18,15 @@ beat= meta=
 trap '[ -n "$beat" ] && kill "$beat" 2>/dev/null; [ -n "$meta" ] && rm -rf "$meta"' EXIT
 trap 'exit 130' INT TERM
 
+selected() { # <dir>: whether the paths given, if any, include it
+  [ ${#paths[@]} -eq 0 ] && return 0
+  local p
+  for p in "${paths[@]}"; do [[ $1 == "$p" || $1 == "$p"/* ]] && return 0; done
+  return 1
+}
+
 check() { # <dir> <module> <config> <pass|violation> [violated invariant or action property, or "temporal"]
+  selected "$1" || return 0
   local out
   # TLC names its directory after the second it starts in, which two runs may share
   meta=$(mktemp -d)
