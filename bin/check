@@ -44,7 +44,7 @@ check active_record/pinned_lease PinnedLease before_60182    violation
 check active_record/pinned_lease PinnedLease after_60182     pass
 check active_record/pinned_lease PinnedLease unpin_in_flight violation
 
-# checked once for their size, not here (see active_record/pool/README.md): faults_checkout_ends, wide, flush_zero_checkout_ends, maintenance, maintenance_flush_zero, forced_maintenance, pinned_tx_any, stalled_59172, stalled_59172_flush_zero, stalled_deadline, stalled_deadline_flush_zero, stalled_wake, stalled_wake_flush_zero, stalled_wake_faults
+# checked once for their size, not here (see active_record/pool/README.md): faults_checkout_ends, wide, flush_zero_checkout_ends, maintenance, maintenance_flush_zero, forced_maintenance, pinned_tx_any, unpin_locked_any, unpin_locked_tx, unpin_locked_tx_any, unpin_atomic_any, unpin_atomic_tx, unpin_atomic_tx_any, stalled_59172, stalled_59172_flush_zero, stalled_deadline, stalled_deadline_flush_zero, stalled_wake, stalled_wake_flush_zero, stalled_wake_faults
 # the code as it is
 check active_record/pool Pool main                      pass
 check active_record/pool Pool checkout_ends             pass
@@ -64,6 +64,10 @@ check active_record/pool Pool pinned_unpin_in_flight    violation HolderOwns
 check active_record/pool Pool fibers_abandoned          violation temporal
 check active_record/pool Pool discard_during_connect    violation CheckoutReturnsLeased
 check active_record/pool Pool faults_maintenance        violation NoStrandedWaiter
+check active_record/pool Pool late_unpin                violation GroupWaits
+check active_record/pool Pool late_unpin_deadlock       violation NoLockCycle
+check active_record/pool Pool late_unpin_raises         violation NoPoolError
+check active_record/pool Pool late_unpin_disconnect     violation PinnedDisconnectIsPinned
 check active_record/pool Pool stalled                   violation NoWaiterBehindStalled
 check active_record/pool Pool stalled_raises            violation NoTimeoutWithRoom
 # rails/rails#59172, which is open; one deadline for the checkout on top of it; and remove waking the threads it leaves to maintenance
@@ -72,6 +76,9 @@ check active_record/pool Pool stalled_59172_waiter           violation NoWaiterB
 check active_record/pool Pool stalled_deadline_checkout_ends pass
 check active_record/pool Pool stalled_deadline_waiter        violation NoWaiterBehindStalled
 check active_record/pool Pool stalled_wake_checkout_ends     pass
+# two designs for the late unpin: unpin_connection! takes the reaper lock; or it runs in one critical section, and a group operation keeps the monitor from its last look to the end of its block
+check active_record/pool Pool unpin_locked              pass
+check active_record/pool Pool unpin_atomic              pass
 # fixed bugs, replayed
 check active_record/pool Pool before_4992df6            violation LeaseRecorded
 check active_record/pool Pool before_fb13445            violation NoLeak
