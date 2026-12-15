@@ -1,14 +1,14 @@
 ----------------------------- MODULE Interrupt -----------------------------
 (* A query that an exception which is not a StandardError abandons, in
    ActiveRecord::ConnectionAdapters::AbstractAdapter, PostgreSQLAdapter and
-   ConnectionPool as of rails/rails bd1d29a32690, with the server's side of
+   ConnectionPool as of rails/rails 599c887858bc, with the server's side of
    each connection: a backend that goes on running the statement, in its
    transaction and with its lock, until the statement ends or is cancelled.
    rails/rails#60066 is the bug, and rails/rails#60105, merged as
-   bd1d29a32690, the fix this model was used to check. It also checks
-   rails/rails#60545 (c3391d45383d, open), the cancel #60105 had at
-   6ad658931228 and left out, and three designs. README.md maps actions to
-   methods.
+   bd1d29a32690, the fix this model was used to check, with
+   rails/rails#60545, merged as 599c887858bc. It also checks the cancel
+   #60105 had at 6ad658931228 and left out, and three designs. README.md
+   maps actions to methods.
 
    Pool.tla has no adapter and Adapter.tla has one thread and no server, so
    neither can say "the server still runs it". This module has a little of
@@ -41,8 +41,8 @@
               PG::Connection#cancel, which waits for the server
    CancelLate a bounded cancel may also give up on a server that answers,
               but not within the deadline
-   Four changes this model was used to design. #60105 merged with A, B and
-   D, and #60545 is C:
+   Four changes this model was used to design, all merged: #60105 has A, B
+   and D, and #60545 is C:
    FixA       rollback_savepoint_transaction cancels the statement in flight
               and reads its result before it asks active?
    FixB       the COMMIT of a transaction that sent statements is never sent

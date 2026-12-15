@@ -1,8 +1,8 @@
 diff --git a/activerecord/lib/active_record/connection_adapters/abstract/transaction.rb b/activerecord/lib/active_record/connection_adapters/abstract/transaction.rb
-index 357abb3659f3..034619bbc069 100644
+index cabba0905aae..e90c23939678 100644
 --- a/activerecord/lib/active_record/connection_adapters/abstract/transaction.rb
 +++ b/activerecord/lib/active_record/connection_adapters/abstract/transaction.rb
-@@ -663,8 +663,10 @@ def commit_transaction
+@@ -672,8 +672,10 @@ def commit_transaction
  
            begin
              # A COMMIT of a transaction that sent queries must not reconnect:

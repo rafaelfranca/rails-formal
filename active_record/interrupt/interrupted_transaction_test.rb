@@ -11,8 +11,9 @@
 # of BEGIN and the last three, which are open. The first two tests pass on
 # both: they fail on 9df8cafbd96e, the first commit of #60105 alone. On the
 # merge the one of two interrupts, the first of BEGIN and the last three
-# fail: rails/rails#60545 (c3391d45383d) is for BEGIN, and the others pass
-# with designs.diff, which is in no pull request.
+# fail. rails/rails#60545 merged as 599c887858bc: the first of BEGIN fails
+# on its first parent, bda154313d6a, and passes on it. The other four are
+# open, and pass with designs.diff, which is in no pull request.
 require_relative "postgresql_helper"
 
 class InterruptedTransactionTest < ActiveRecord::TestCase
