@@ -1,13 +1,14 @@
 # frozen_string_literal: true
 
 # Replays on the real adapter the trace TLC finds for ReleaseReachesSavepoint
-# (release_elsewhere.cfg). Copy into activerecord/test/cases/ of a
-# rails/rails checkout and run:
+# (before_60597.cfg). Copy into activerecord/test/cases/ of a rails/rails
+# checkout and run:
 #
 #   cd activerecord && bin/test test/cases/savepoint_release_test.rb
 #
-# The assertions describe what should hold, so the test fails on rails/rails
-# bc6dccadaa84, where the finding is open. It fails before
+# The assertions describe what should hold, so the test passes on rails/rails
+# a42d5fc731f7, the merge of https://github.com/rails/rails/pull/60597, and
+# fails on its first parent 1540b32b617f. It fails before
 # https://github.com/rails/rails/pull/60562 too, which keeps the transactions
 # of a block when a reconnect fails: the block commits through the
 # TransactionManager it began in, whichever one the adapter has.
