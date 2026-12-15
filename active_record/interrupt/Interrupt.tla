@@ -1,13 +1,16 @@
 ----------------------------- MODULE Interrupt -----------------------------
 (* A query that an exception which is not a StandardError abandons, in
    ActiveRecord::ConnectionAdapters::AbstractAdapter, PostgreSQLAdapter and
-   ConnectionPool as of rails/rails d02ce181e085, with the server's side of
+   ConnectionPool as of rails/rails 8b2071180a6a, with the server's side of
    each connection: a backend that goes on running the statement, in its
    transaction and with its lock, until the statement ends or is cancelled.
    rails/rails#60066 is the bug, and rails/rails#60105, merged as
    bd1d29a32690, the fix this model was used to check, with
-   rails/rails#60545, #60561, #60562 and #60564, merged as 599c887858bc,
-   2a215b2ee499, 96a9114192cb and d02ce181e085. It also checks the cancel
+   rails/rails#60545, #60561, #60562, #60564, #60594 and #60598, merged as
+   599c887858bc, 2a215b2ee499, 96a9114192cb, d02ce181e085, c1c937c7c141 and
+   8b2071180a6a.
+   rails/rails#60593, merged as bc6dccadaa84, is a finding of Adapter.tla,
+   and a step here (Fix60593). It also checks the cancel
    #60105 had at 6ad658931228 and left out. README.md maps actions to
    methods.
 
@@ -79,6 +82,23 @@
               disconnect!, pool.remove, the mark without it.
               "invalidate" has no mark: the block invalidates the
               transactions around it, so that their rollback sends nothing
+   FixG       the outer ensure of within_new_transaction, which throws away
+              a connection whose transaction is not completed, runs with
+              interrupts deferred. "masked" is what #60594 merged alone:
+              Thread.handle_interrupt(Object => :never) is its first
+              statement, around the test, throw_away! and incomplete!, so
+              no method is called in the ensure before the mask begins.
+              "popped" is main, with what #60598 merged on top of it: the
+              ensure also takes the block's transaction off the @stack,
+              where an interrupt outside the block's rescue left it, so
+              that the block around it does not commit it in place of its
+              own. "exception" masks Exception, which does not hold back
+              Thread#kill; "none" is the code before #60594, where the mask
+              begins inside throw_away!, two method calls later
+   Fix60593   #60593: materialize_transactions calls verify! first when a
+              transaction on the stack is restoring, which a reconnect that
+              failed inside its restore leaves. The finding, a BEGIN sent
+              twice, is Adapter.tla's: no property here sees it
 
    The environment:
    Rescues    the exceptions the application may rescue inside a transaction
@@ -89,6 +109,11 @@
               block whose rollback raised, which threw the connection away
    Kills      Thread#kill may arrive too: ensure clauses run, rescue
               Exception does not
+   Outside    an interrupt or kill may also arrive in within_new_transaction
+              outside its rescue: as begin_transaction is called, and once
+              the block returned, before commit_transaction is called.
+              FALSE in the configurations of the cancel #60105 left out,
+              which are as they were checked
    MaxInt     how many interrupts and kills, MaxKill how many backends the
               server may terminate (pg_terminate_backend, a restart)
    FixStall   rails/rails#59172, which is open: @maintaining maps each
@@ -114,8 +139,8 @@
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS Clients, Idlers, Reaper, Conns, None, Backends,
-          Mysql, Fix60105, Cancel, CancelBounded, CancelLate, FixA, FixB, FixC, FixD, FixE, FixF,
-          Rescues, Kills, MaxInt, MaxKill, Stalls, ReaperOps, Shapes, FixStall
+          Mysql, Fix60105, Cancel, CancelBounded, CancelLate, FixA, FixB, FixC, FixD, FixE, FixF, FixG,
+          Rescues, Kills, Outside, MaxInt, MaxKill, Stalls, ReaperOps, Shapes, FixStall, Fix60593
 
 VARIABLES pool,      \* @connections
           owner,     \* AbstractAdapter#owner of each connection, or None
@@ -291,11 +316,21 @@ Dirtied(a) == IF a.detached \/ OnStack(a) = {} THEN a.txs
 \* downgrade_connection_after_error
 Downgraded(a, needs) == [a EXCEPT !.verified = FALSE, !.recent = FALSE, !.needs = @ \/ needs]
 
-\* with_raw_connection, or execute_intent: materialize_transactions
+\* with_raw_connection, or execute_intent: materialize_transactions. Since
+\* #60593 it calls verify! first when a transaction is restoring; what that
+\* raises leaves the query
 QStart(t) ==
   /\ At(t, "q", "start")
-  /\ th' = [th EXCEPT ![t].stk = IF Top(t).mt /\ Unmat(ad[C(t)]) # {}
-                                   THEN Call(t, "ready", F("mat")) ELSE Goto(t, "ready")]
+  /\ LET a == ad[C(t)]  unmat == Top(t).mt /\ Unmat(a) # {}
+     IN th' = [th EXCEPT ![t].stk = IF unmat /\ Fix60593 /\ \E i \in OnStack(a) : a.txs[i].restoring
+                                      THEN Call(t, "start2", F("verify"))
+                                    ELSE IF unmat THEN Call(t, "ready", F("mat")) ELSE Goto(t, "ready")]
+  /\ UNCHANGED <<poolv, ad, be, committed, env, hist>>
+
+\* ... and then each materialize! that is still to do
+QStart2(t) ==
+  /\ At(t, "q", "start2")
+  /\ th' = [th EXCEPT ![t].stk = IF Unmat(ad[C(t)]) # {} THEN Call(t, "ready", F("mat")) ELSE Goto(t, "ready")]
   /\ UNCHANGED <<poolv, ad, be, committed, env, hist>>
 
 \* ensure_connection_ready: connect! if !connected? && reconnect_can_restore_state?
@@ -707,12 +742,15 @@ TaMark ==
     /\ UNCHANGED <<poolv, be, committed, env, hist>>
 
 \* FixF "invalidate", after throw_away!: the transactions around the block
-\* went with the connection. With "masked" the mask ends here
+\* went with the connection. With "masked" the mask ends here, and so does
+\* the one of FixG, after `transaction&.incomplete!`
 TaEnd ==
   \E t \in Threads :
     /\ At(t, "ta", "end")
-    /\ ad' = [ad EXCEPT ![C(t)].txs = IF FixF = "invalidate" THEN [i \in DOMAIN @ |-> [@[i] EXCEPT !.inval = TRUE]] ELSE @]
-    /\ \E d \in IF FixF = "masked" THEN Deferred("none") ELSE {<<"none", 0>>} :
+    /\ ad' = [ad EXCEPT ![C(t)].txs = IF FixF = "invalidate" THEN [i \in DOMAIN @ |-> [@[i] EXCEPT !.inval = TRUE]]
+                                      \* FixG "popped", #60598: the block takes its own transaction off the stack
+                                      ELSE IF FixG = "popped" /\ th[t].pc = "tai" THEN SubSeq(@, 1, 1) ELSE @]
+    /\ \E d \in IF FixF = "masked" \/ FixG # "none" THEN Deferred("none") ELSE {<<"none", 0>>} :
          /\ th' = [th EXCEPT ![t].stk = Pop(t), ![t].exc = d[1]]
          /\ nint' = nint + d[2]
     /\ UNCHANGED <<poolv, be, committed, stalled, nkill, hist>>
@@ -894,6 +932,12 @@ Rc(t) == /\ App(t, "rc")
 Tx1(t) == /\ App(t, "tx1") /\ Stmt(t, "tx2", Q("w", <<t, 1>>, TRUE, FALSE))
           /\ UNCHANGED <<poolv, ad, be, committed, env, hist>>
 
+\* An inner block left its savepoint on the @stack: an interrupt once it
+\* returned, before its commit_transaction was called. The stack is that of
+\* the TransactionManager the outer block is a method of, whether or not
+\* throw_away! gave the adapter a new one
+Stale(t) == Len(ad[C(t)].txs) = 2 /\ ad[C(t)].txs[2].on
+
 \* transaction(requires_new: true), a savepoint when its parent is dirty; a
 \* parent that is not would be restarted instead, which is left out
 Tx2(t) ==
@@ -933,11 +977,26 @@ Tx3(t) ==
 \* began with, also once the adapter has another
 Tx4(t) ==
   /\ App(t, "tx4")
-  /\ ad' = [ad EXCEPT ![C(t)].txs[1].on = FALSE]
-  /\ IF ad[C(t)].txs[1].mat \/ (FixC /\ ad[C(t)].txs[1].begun)
-       THEN Stmt(t, "tx5", Q("commit", NoTok, TRUE, FALSE))
-                            ELSE th' = [th EXCEPT ![t].pc = "tx5"]
+  /\ IF Stale(t)
+       \* transaction = @stack.last is the savepoint an inner block left:
+       \* pop, dirty the parent, RELEASE SAVEPOINT, and no COMMIT
+       THEN LET a == ad[C(t)]
+            IN /\ ad' = [ad EXCEPT ![C(t)].txs = <<[a.txs[1] EXCEPT !.dirty = @ \/ a.txs[2].dirty]>>]
+               /\ IF a.txs[2].mat THEN Stmt(t, "txs", Q("relsp", NoTok, TRUE, FALSE))
+                                  ELSE th' = [th EXCEPT ![t].pc = "txs"]
+       ELSE /\ ad' = [ad EXCEPT ![C(t)].txs[1].on = FALSE]
+            /\ IF ad[C(t)].txs[1].mat \/ (FixC /\ ad[C(t)].txs[1].begun)
+                 THEN Stmt(t, "tx5", Q("commit", NoTok, TRUE, FALSE))
+                 ELSE th' = [th EXCEPT ![t].pc = "tx5"]
   /\ UNCHANGED <<poolv, be, committed, env, hist>>
+
+\* ... and the ensure of within_new_transaction finds the block's own
+\* transaction not completed: throw_away!, with no exception on its way, so
+\* the block returns (AfterRollback)
+TxStale(t) ==
+  /\ App(t, "txs")
+  /\ th' = [th EXCEPT ![t].pc = "tar", ![t].stk = <<F("ta")>>]
+  /\ UNCHANGED <<poolv, ad, be, committed, env, hist>>
 
 \* the block returned
 Tx5(t) == /\ App(t, "tx5")
@@ -953,6 +1012,9 @@ ThrowAway(t, p) == /\ th' = [th EXCEPT ![t].exc = "none", ![t].pc = p, ![t].stk 
 \* rollback_transaction, for the exception e
 RollBack(t, m, p, e) == /\ th' = [th EXCEPT ![t].exc = "none", ![t].pexc = e, ![t].pc = p, ![t].stk = <<F(m)>>]
                         /\ UNCHANGED poolv
+\* the rescue Exception of the outer block: rollback_transaction is of
+\* @stack.last, which is the savepoint an inner block left there
+RollBackOuter(t, e) == IF Stale(t) THEN RollBack(t, "rbin", "rbs", e) ELSE RollBack(t, "rbout", "rbo", e)
 \* the request ends: with_connection checks the connection in. A killed
 \* thread that leased its connection (lease_connection) keeps it.
 Ends(t, e) ==
@@ -972,23 +1034,26 @@ AppRaise(t) ==
   /\ LET e == th[t].exc  p == th[t].pc
          rescues == e \in Rescues /\ (~ad[C(t)].detached \/ "lost" \in Rescues)
          carryOn == th' = [th EXCEPT ![t].exc = "none", ![t].sawErr = @ \/ e = "err"] /\ UNCHANGED poolv
-     IN CASE p \in {"tx2", "tx4"} -> (rescues /\ carryOn) \/ RollBack(t, "rbout", "rbo", e)
+     IN CASE p \in {"tx2", "tx4"} -> (rescues /\ carryOn) \/ RollBackOuter(t, e)
           [] p = "in2" -> (rescues /\ carryOn) \/ RollBack(t, "rbin", "rbi", e)
           [] p = "in1" -> RollBack(t, "rbin", "rbi", e)
-          [] p \in {"tx1", "tx3", "in3"} -> RollBack(t, "rbout", "rbo", e)
+          [] p \in {"tx1", "tx3", "in3"} -> RollBackOuter(t, e)
           \* in commit_transaction: a StandardError invalidates, an interrupt
           \* rolls back (rescue Exception), a kill runs neither; the outer
           \* ensure throws away a connection whose transaction is not completed
-          [] p = "tx5" -> IF e = "int" THEN RollBack(t, "rbout", "rbo", e) ELSE ThrowAway(t, "tao")
+          [] p \in {"tx5", "txs"} -> IF e = "int" THEN RollBack(t, "rbout", "rbo", e) ELSE ThrowAway(t, "tao")
           [] p = "rbi" -> ThrowAway(t, "tai")
-          [] p = "rbo" -> ThrowAway(t, "tao")
-          [] p \in {"tai", "tao"} -> carryOn
+          [] p \in {"rbo", "rbs"} -> ThrowAway(t, "tao")
+          \* out of the ensure, in place of the exception that was on its
+          \* way. A Thread#raise in a thread that is being killed takes the
+          \* place of the kill too: the thread goes on if something rescues it
+          [] p \in {"tai", "tao"} -> th' = [th EXCEPT ![t].exc = "none", ![t].pexc = e] /\ UNCHANGED poolv
           [] OTHER -> Ends(t, e) /\ UNCHANGED poolv
   /\ UNCHANGED <<ad, be, committed, env, hist>>
 
 \* the rollback is done: the exception goes on
 AfterRollback(t) ==
-  /\ Stk(t) = <<>> /\ th[t].exc = "none" /\ th[t].pc \in {"rbi", "tai", "rbo", "tao"}
+  /\ Stk(t) = <<>> /\ th[t].exc = "none" /\ th[t].pc \in {"rbi", "tai", "rbo", "tao", "rbs", "tar"}
   /\ LET e == th[t].pexc
      IN CASE th[t].pc = "rbi" ->
                \/ /\ e \in Rescues /\ (~ad[C(t)].detached \/ "lost" \in Rescues)
@@ -999,7 +1064,13 @@ AfterRollback(t) ==
           [] th[t].pc = "tai" ->
                \/ /\ e \in Rescues /\ "thrown" \in Rescues
                   /\ th' = [th EXCEPT ![t].pc = "tx3", ![t].pexc = "none", ![t].sawErr = @ \/ e = "err"]
-               \/ th' = [th EXCEPT ![t].pc = "rbo", ![t].stk = <<F("rbout")>>]
+               \/ th' = IF Stale(t) THEN [th EXCEPT ![t].pc = "rbs", ![t].stk = <<F("rbin")>>]
+                        ELSE [th EXCEPT ![t].pc = "rbo", ![t].stk = <<F("rbout")>>]
+          \* the savepoint is rolled back and popped, and the outer block's
+          \* own transaction is not completed: its ensure, throw_away!
+          [] th[t].pc = "rbs" -> th' = [th EXCEPT ![t].pc = "tao", ![t].stk = <<F("ta")>>]
+          \* the outer block returns, with no COMMIT sent
+          [] th[t].pc = "tar" -> th' = [th EXCEPT ![t].pc = "tx5"]
           [] OTHER -> Ends(t, e)
   /\ UNCHANGED <<poolv, ad, be, committed, env, hist>>
 
@@ -1008,9 +1079,37 @@ Interrupt(t) ==
   /\ ~(FixE = "masked" /\ At(t, "reconnect", "ensure"))
   \* before the mask of throw_away! begins it may, and then nothing of it runs
   /\ ~(FixF = "masked" /\ \E i \in 1..Len(Stk(t)) : Stk(t)[i].m = "ta" /\ Stk(t)[i].pc # "start")
-  /\ \E e \in {"int"} \cup (IF Kills THEN {"kill"} ELSE {}) : th' = [th EXCEPT ![t].exc = e]
+  \* FixG: nor anywhere in the outer ensure of within_new_transaction.
+  \* "exception" does not hold back a kill
+  /\ \E e \in {"int"} \cup (IF Kills THEN {"kill"} ELSE {}) :
+       /\ ~(th[t].pc \in {"tai", "tao", "tar"} /\ (FixG \in {"masked", "popped"} \/ (FixG = "exception" /\ e = "int")))
+       /\ th' = [th EXCEPT ![t].exc = e]
   /\ nint' = nint + 1
   /\ UNCHANGED <<poolv, ad, be, committed, stalled, nkill, hist>>
+
+\* An interrupt in within_new_transaction where no rescue of it is around:
+\* as begin_transaction is called (`transaction` is nil), or once the block
+\* returned, in the inner ensure before commit_transaction
+\* is called. Nothing rolls back: the outer ensure throws the connection
+\* away, since a transaction that is nil or not completed is all it asks.
+\* Once a block with requires_new returned, its savepoint stays on the
+\* stack (Stale), where the outer block commits or rolls back it in place of
+\* its own transaction. Left out: one inside begin_transaction after it
+\* pushed the transaction.
+InterruptOutsideRescue(t) ==
+  /\ Outside /\ nint < MaxInt /\ t \notin Idlers /\ th[t].alive
+  /\ \E e \in {"int"} \cup (IF Kills THEN {"kill"} ELSE {}) :
+       \/ /\ App(t, "tx1") \/ App(t, "tx4")
+          /\ th' = [th EXCEPT ![t] = [(IF th[t].pc = "tx4" THEN OuterGone(t, @) ELSE @)
+                                        EXCEPT !.pexc = e, !.pc = "tao", !.stk = <<F("ta")>>]]
+          /\ ad' = [ad EXCEPT ![C(t)].txs = IF th[t].pc = "tx1" THEN <<>> ELSE @]
+       \/ /\ App(t, "in1") \/ App(t, "in2")
+          /\ th' = [th EXCEPT ![t] = [(IF th[t].pc = "in2" THEN InnerGone(t, @) ELSE @)
+                                        EXCEPT !.pexc = e, !.pc = "tai", !.stk = <<F("ta")>>]]
+          \* before begin_transaction there is no savepoint yet
+          /\ ad' = [ad EXCEPT ![C(t)].txs = IF th[t].pc = "in1" THEN SubSeq(@, 1, 1) ELSE @]
+  /\ nint' = nint + 1
+  /\ UNCHANGED <<poolv, be, committed, stalled, nkill, hist>>
 
 \* --- the reaper --------------------------------------------------------------
 Lease(c) == /\ owner' = [owner EXCEPT ![c] = Reaper] /\ maint' = [maint EXCEPT ![c] = "fresh"] /\ UNCHANGED pool
@@ -1090,9 +1189,10 @@ Adapter == QReady \/ QReady2 \/ QVerified \/ QSend \/ QWait \/ QRescued \/ MLoop
            \/ RSet \/ RFinish \/ RDone \/ RRescued \/ REnsure \/ TaStart \/ TaRemove \/ TaMark \/ TaEnd \/ DFlags \/ DClose
            \/ RbInStart \/ RbInDrain \/ RbInCheck \/ RbInPop
            \/ RbOutStart \/ RbOutPop \/ Unwind
-           \/ \E t \in Threads : QStart(t) \/ CancelStep(t, "reconnect", "reset") \/ CancelStep(t, "disc", "flags")
+           \/ \E t \in Threads : QStart(t) \/ QStart2(t) \/ CancelStep(t, "reconnect", "reset") \/ CancelStep(t, "disc", "flags")
 Client(t) == Checkout(t) \/ BgWait(t) \/ Release(t) \/ Body(t) \/ Tx1(t) \/ Tx2(t) \/ In1(t) \/ In2(t)
-             \/ In3(t) \/ Tx3(t) \/ Tx4(t) \/ Tx5(t) \/ Rc(t) \/ AppRaise(t) \/ AfterRollback(t) \/ Interrupt(t)
+             \/ In3(t) \/ Tx3(t) \/ Tx4(t) \/ TxStale(t) \/ Tx5(t) \/ Rc(t) \/ AppRaise(t) \/ AfterRollback(t) \/ Interrupt(t)
+             \/ InterruptOutsideRescue(t)
 Next == Adapter \/ (\E t \in Clients : Client(t))
         \/ MaintStalls \/ Preconnect \/ KeepAlive \/ KeepAlive2 \/ Return \/ Reap \/ Reap2 \/ Flush \/ Dropped
         \/ (\E b \in Backends : ServerLock(b) \/ ServerFinish(b) \/ ServerKill(b)) \/ Stall
@@ -1168,6 +1268,10 @@ CommitReachesTransaction == ~elsewhere
 CommitMeansCommitted == \A t \in Clients : (App(t, "tx5") /\ ~th[t].sawErr) => th[t].acked \subseteq committed
 \* What a block that raised wrote is never committed.
 RolledBackStaysOut == \A t \in Clients : th[t].undone \cap committed = {}
+\* No connection waits in the pool with a transaction open on the server:
+\* its next user would be inside it.
+CheckedInClean == \A c \in pool : owner[c] = None /\ ad[c].sock # 0 =>
+                    ~(be[ad[c].sock].st = "idle" /\ be[ad[c].sock].tx)
 \* A statement outside any transaction block runs outside any transaction,
 NoStrayTransaction == ~stray
 \* and one inside a block runs in a transaction.
