@@ -12,8 +12,11 @@
 # both: they fail on 9df8cafbd96e, the first commit of #60105 alone. On the
 # merge the one of two interrupts, the first of BEGIN and the last three
 # fail. rails/rails#60545 merged as 599c887858bc: the first of BEGIN fails
-# on its first parent, bda154313d6a, and passes on it. The other four are
-# open, and pass with designs.diff, which is in no pull request.
+# on its first parent, bda154313d6a, and passes on it. rails/rails#60561
+# merged as 2a215b2ee499: the one of two interrupts fails on 599c887858bc
+# and passes on it. rails/rails#60562 merged as 96a9114192cb: the two of a
+# connect fail on 2a215b2ee499 and pass on it. The last one is open, and
+# passes with designs.diff, which is in no pull request.
 require_relative "postgresql_helper"
 
 class InterruptedTransactionTest < ActiveRecord::TestCase
@@ -63,10 +66,10 @@ class InterruptedTransactionTest < ActiveRecord::TestCase
     assert_equal [1], ids, "the block returned, and nothing was committed"
   end
 
-  # CommitReachesTransaction with two interrupts, with #60105 only: the first
+  # CommitReachesTransaction with two interrupts, before #60561: the first
   # abandons the first statement of the block, and the second arrives in the
   # rescue of perform_sync_attempt before dirty_current_transaction. The
-  # transaction stays clean, so the COMMIT reconnects all the same.
+  # transaction stays clean, so the COMMIT reconnected all the same.
   def test_a_transaction_that_returns_after_two_interrupts_is_committed
     returned = false
     new_pool.with_connection do |connection|
@@ -160,7 +163,7 @@ class InterruptedTransactionTest < ActiveRecord::TestCase
     assert_equal [2], ids, "the next request's row was not committed"
   end
 
-  # NoAutocommit, on main too: the interrupt arrives while reconnect! runs
+  # NoAutocommit, before #60562: the interrupt arrives while reconnect! runs
   # configure_connection for the connect of the first BEGIN. Its rescue calls
   # disconnect!, which replaces the TransactionManager, and the application
   # rescues the interrupt and goes on inside its block.
@@ -188,9 +191,9 @@ class InterruptedTransactionTest < ActiveRecord::TestCase
     assert_empty ids, "a row written inside a block that rolled back was committed"
   end
 
-  # The same without an interrupt (main_failed_connect): the server ends the
-  # new connection while it is configured, and the application rescues the
-  # error of its statement.
+  # The same without an interrupt (before_60562_failed_connect): the server
+  # ends the new connection while it is configured, and the application
+  # rescues the error of its statement.
   def test_a_block_that_rescues_a_failed_connect_stays_in_its_transaction
     failures = 1
     new_pool(connection_retries: 0).with_connection do |connection|

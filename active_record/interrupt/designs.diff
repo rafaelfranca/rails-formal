@@ -1,22 +1,5 @@
-diff --git a/activerecord/lib/active_record/connection_adapters/abstract/transaction.rb b/activerecord/lib/active_record/connection_adapters/abstract/transaction.rb
-index cabba0905aae..e90c23939678 100644
---- a/activerecord/lib/active_record/connection_adapters/abstract/transaction.rb
-+++ b/activerecord/lib/active_record/connection_adapters/abstract/transaction.rb
-@@ -672,8 +672,10 @@ def commit_transaction
- 
-           begin
-             # A COMMIT of a transaction that sent queries must not reconnect:
--            # the new connection has nothing to commit.
--            @committing_dirty = transaction.dirty?
-+            # the new connection has nothing to commit. An interrupt can
-+            # abandon a query before the transaction is marked dirty.
-+            @committing_dirty = transaction.dirty? ||
-+              (transaction.materialized? && @connection.query_in_progress?)
-             transaction.commit
-           rescue ActiveRecord::TransactionRollbackError
-             # A failed COMMIT has already ended the transaction, so the caller
 diff --git a/activerecord/lib/active_record/connection_adapters/abstract_adapter.rb b/activerecord/lib/active_record/connection_adapters/abstract_adapter.rb
-index c66a3ab6bf3a..6adef9e86e23 100644
+index 20594b24ef94..3edba424819a 100644
 --- a/activerecord/lib/active_record/connection_adapters/abstract_adapter.rb
 +++ b/activerecord/lib/active_record/connection_adapters/abstract_adapter.rb
 @@ -220,6 +220,7 @@ def initialize(config_or_deprecated_connection, deprecated_logger = nil, depreca
@@ -40,87 +23,8 @@ index c66a3ab6bf3a..6adef9e86e23 100644
            if restore_transactions && !transaction_manager.restorable?
              # The open transaction already sent queries, so a new connection
              # cannot bring it back, and returning without it would let the
-@@ -872,31 +879,50 @@ def reconnect!(restore_transactions: false)
-             )
-           end
+@@ -951,8 +958,15 @@ def query_in_progress? # :nodoc:
  
--          attempt_configure_connection do
--            @allow_preconnect = false
-+          transactions = @transaction_manager if restore_transactions
- 
--            reconnect
--            @needs_reconnect = false
-+          # As ThreadMonitor#synchronize does: an interrupt cannot arrive
-+          # between the failure and the rescue that deals with it.
-+          Thread.handle_interrupt(Object => :never) do
-+            Thread.handle_interrupt(Object => :immediate) do
-+              attempt_configure_connection do
-+                @allow_preconnect = false
- 
--            enable_lazy_transactions!
--            @raw_connection_dirty = false
--            @last_activity = @connected_since = Process.clock_gettime(Process::CLOCK_MONOTONIC)
--            @verified = true
--            @allow_preconnect = true
-+                reconnect
-+                @needs_reconnect = false
- 
--            reset_transaction(restore: restore_transactions) do
--              clear_cache!(new_connection: true)
--              configure_connection
--            end
--          rescue => original_exception
--            translated_exception = translate_exception_class(original_exception, nil, nil)
-+                enable_lazy_transactions!
-+                @raw_connection_dirty = false
-+                @last_activity = @connected_since = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-+                @verified = true
-+                @allow_preconnect = true
- 
--            if retryable_connection_error?(translated_exception) && budget.consume
--              backoff(budget.attempts_used)
--              retry
--            end
-+                reset_transaction(restore: restore_transactions) do
-+                  clear_cache!(new_connection: true)
-+                  configure_connection
-+                end
-+              rescue => original_exception
-+                translated_exception = translate_exception_class(original_exception, nil, nil)
-+
-+                if retryable_connection_error?(translated_exception) && budget.consume
-+                  backoff(budget.attempts_used)
-+                  retry
-+                end
- 
--            raise translated_exception
-+                raise translated_exception
-+              end
-+            end
-+          rescue Exception
-+            if transactions
-+              # The failed reconnect disconnected, which dropped the
-+              # transactions. The block they belong to is still running: it
-+              # keeps them, or what it does next would run outside any
-+              # transaction. They may say materialized of a connection that
-+              # got no BEGIN, so the next query reconnects and restores them.
-+              @transaction_manager = transactions
-+              @needs_reconnect = true
-+            end
-+            raise
-           end
-         end
-       end
-@@ -941,10 +967,23 @@ def reset!
-         end
-       end
- 
-+      # Whether the server may still be running a query this connection sent
-+      # and gave up on.
-+      def query_in_progress? # :nodoc:
-+        false
-+      end
-+
        # Removes the connection from the pool and disconnect it.
        def throw_away!
 -        pool.remove self
@@ -137,33 +41,3 @@ index c66a3ab6bf3a..6adef9e86e23 100644
        end
  
        # Clear any caching the database adapter may be doing.
-diff --git a/activerecord/lib/active_record/connection_adapters/postgresql_adapter.rb b/activerecord/lib/active_record/connection_adapters/postgresql_adapter.rb
-index 7d9fbcc477d9..a9dc87ef9222 100644
---- a/activerecord/lib/active_record/connection_adapters/postgresql_adapter.rb
-+++ b/activerecord/lib/active_record/connection_adapters/postgresql_adapter.rb
-@@ -515,6 +515,12 @@ def clear_cache!(new_connection: false)
-         @schema_search_path = nil if new_connection
-       end
- 
-+      def query_in_progress? # :nodoc:
-+        @raw_connection&.transaction_status == ::PG::PQTRANS_ACTIVE
-+      rescue PG::Error
-+        false
-+      end
-+
-       # Disconnects from the database if already connected. Otherwise, this
-       # method does nothing.
-       def disconnect!
-@@ -1266,12 +1272,6 @@ def skip_verification?(allow_retry:, reconnectable:)
-           super
-         end
- 
--        def query_in_progress?
--          @raw_connection&.transaction_status == ::PG::PQTRANS_ACTIVE
--        rescue PG::Error
--          false
--        end
--
-         # Canonical spellings for PostgreSQL GUC names that use non-lowercase
-         # casing. parameter_status is case-sensitive, so we need the exact
-         # name the server reports.
