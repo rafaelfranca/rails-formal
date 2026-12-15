@@ -1,12 +1,14 @@
 ----------------------------- MODULE Interrupt -----------------------------
 (* A query that an exception which is not a StandardError abandons, in
    ActiveRecord::ConnectionAdapters::AbstractAdapter, PostgreSQLAdapter and
-   ConnectionPool as of rails/rails 640e7706a24, with the server's side of
+   ConnectionPool as of rails/rails bd1d29a32690, with the server's side of
    each connection: a backend that goes on running the statement, in its
    transaction and with its lock, until the statement ends or is cancelled.
-   rails/rails#60066 is the bug, rails/rails#60105 (873ed8c533f6, open) the
-   fix this model checks, with rails/rails#60545 (43a7a6a8d835, open) and
-   the cancel #60105 had at 6ad658931228. README.md maps actions to methods.
+   rails/rails#60066 is the bug, and rails/rails#60105, merged as
+   bd1d29a32690, the fix this model was used to check. It also checks
+   rails/rails#60545 (c3391d45383d, open), the cancel #60105 had at
+   6ad658931228 and left out, and three designs. README.md maps actions to
+   methods.
 
    Pool.tla has no adapter and Adapter.tla has one thread and no server, so
    neither can say "the server still runs it". This module has a little of
@@ -30,7 +32,7 @@
               is false then when the connection can be restored
    Cancel     cancel_query before `reset` in reconnect and first thing in
               disconnect! ("both"), as #60105 had it in a7181fafe072, which
-              is held back.
+              did not merge.
               "reconnect" has only the first, "none" neither, and "skipped"
               none in a rollback either, as with libpq >= 18 and pg < 1.6
    CancelBounded  cancel_query is PG::CancelConnection with a deadline (pg >=
@@ -39,12 +41,17 @@
               PG::Connection#cancel, which waits for the server
    CancelLate a bounded cancel may also give up on a server that answers,
               but not within the deadline
-   Four changes this model was used to design. #60105 has A, B and D, and
-   #60545 is C:
+   Four changes this model was used to design. #60105 merged with A, B and
+   D, and #60545 is C:
    FixA       rollback_savepoint_transaction cancels the statement in flight
               and reads its result before it asks active?
    FixB       the COMMIT of a transaction that sent statements is never sent
-              after a reconnect: reconnect_can_restore_state? is false for it
+              after a reconnect: reconnect_can_restore_state? is false for
+              it. "dirty" is what #60105 merged: for a transaction that is
+              dirty?. An interrupt can keep one that sent a statement
+              clean, so two more, in no pull request: "materialized", for
+              one whose BEGIN was sent, and "in_flight", for a dirty one
+              and for a materialized one while a command is in progress
    FixC       a RealTransaction whose BEGIN was sent is committed or rolled
               back, whether or not @materialized was set
    FixD       ConnectionPool#reap calls disconnect! on the connection it
@@ -253,7 +260,11 @@ Restorable(a) == a.detached \/ \A i \in OnStack(a) : ~a.txs[i].dirty
 \* reconnect_can_restore_state?, for the query f
 \* FixB: @committing_dirty is a flag of the TransactionManager that commits,
 \* which the adapter asks only while it is its own
-CanRestore(a, f) == ~a.configuring /\ Restorable(a) /\ ~(FixB /\ ~a.detached /\ f.kind = "commit" /\ a.txs[1].dirty)
+Committing(a) == CASE FixB = "dirty" -> a.txs[1].dirty
+                   [] FixB = "materialized" -> a.txs[1].mat \/ (FixC /\ a.txs[1].begun)
+                   [] FixB = "in_flight" -> a.txs[1].dirty \/ (a.txs[1].mat /\ a.pend)
+                   [] OTHER -> FALSE
+CanRestore(a, f) == ~a.configuring /\ Restorable(a) /\ ~(~a.detached /\ f.kind = "commit" /\ Committing(a))
 Skip(a, f) ==
   IF Fix60105 /\ ~Mysql /\ CanRestore(a, f) /\ a.pend THEN FALSE
   ELSE \/ a.verified /\ a.sock # 0 /\ ~a.needs

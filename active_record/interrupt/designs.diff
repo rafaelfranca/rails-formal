@@ -1,5 +1,22 @@
+diff --git a/activerecord/lib/active_record/connection_adapters/abstract/transaction.rb b/activerecord/lib/active_record/connection_adapters/abstract/transaction.rb
+index 357abb3659f3..034619bbc069 100644
+--- a/activerecord/lib/active_record/connection_adapters/abstract/transaction.rb
++++ b/activerecord/lib/active_record/connection_adapters/abstract/transaction.rb
+@@ -663,8 +663,10 @@ def commit_transaction
+ 
+           begin
+             # A COMMIT of a transaction that sent queries must not reconnect:
+-            # the new connection has nothing to commit.
+-            @committing_dirty = transaction.dirty?
++            # the new connection has nothing to commit. An interrupt can
++            # abandon a query before the transaction is marked dirty.
++            @committing_dirty = transaction.dirty? ||
++              (transaction.materialized? && @connection.query_in_progress?)
+             transaction.commit
+           rescue ActiveRecord::TransactionRollbackError
+             # A failed COMMIT has already ended the transaction, so the caller
 diff --git a/activerecord/lib/active_record/connection_adapters/abstract_adapter.rb b/activerecord/lib/active_record/connection_adapters/abstract_adapter.rb
-index c66a3ab6bf3a..08e887259cce 100644
+index c66a3ab6bf3a..6adef9e86e23 100644
 --- a/activerecord/lib/active_record/connection_adapters/abstract_adapter.rb
 +++ b/activerecord/lib/active_record/connection_adapters/abstract_adapter.rb
 @@ -220,6 +220,7 @@ def initialize(config_or_deprecated_connection, deprecated_logger = nil, depreca
@@ -94,8 +111,16 @@ index c66a3ab6bf3a..08e887259cce 100644
            end
          end
        end
-@@ -943,8 +969,15 @@ def reset!
+@@ -941,10 +967,23 @@ def reset!
+         end
+       end
  
++      # Whether the server may still be running a query this connection sent
++      # and gave up on.
++      def query_in_progress? # :nodoc:
++        false
++      end
++
        # Removes the connection from the pool and disconnect it.
        def throw_away!
 -        pool.remove self
@@ -112,3 +137,33 @@ index c66a3ab6bf3a..08e887259cce 100644
        end
  
        # Clear any caching the database adapter may be doing.
+diff --git a/activerecord/lib/active_record/connection_adapters/postgresql_adapter.rb b/activerecord/lib/active_record/connection_adapters/postgresql_adapter.rb
+index 7d9fbcc477d9..a9dc87ef9222 100644
+--- a/activerecord/lib/active_record/connection_adapters/postgresql_adapter.rb
++++ b/activerecord/lib/active_record/connection_adapters/postgresql_adapter.rb
+@@ -515,6 +515,12 @@ def clear_cache!(new_connection: false)
+         @schema_search_path = nil if new_connection
+       end
+ 
++      def query_in_progress? # :nodoc:
++        @raw_connection&.transaction_status == ::PG::PQTRANS_ACTIVE
++      rescue PG::Error
++        false
++      end
++
+       # Disconnects from the database if already connected. Otherwise, this
+       # method does nothing.
+       def disconnect!
+@@ -1266,12 +1272,6 @@ def skip_verification?(allow_retry:, reconnectable:)
+           super
+         end
+ 
+-        def query_in_progress?
+-          @raw_connection&.transaction_status == ::PG::PQTRANS_ACTIVE
+-        rescue PG::Error
+-          false
+-        end
+-
+         # Canonical spellings for PostgreSQL GUC names that use non-lowercase
+         # casing. parameter_status is case-sensitive, so we need the exact
+         # name the server reports.

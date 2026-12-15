@@ -6,10 +6,13 @@
 #
 #   PGDATABASE=activerecord_unittest bin/test test/cases/interrupted_transaction_test.rb
 #
-# On 640e7706a24 (main) the two of BEGIN, the one of the lost connection and
-# the last three fail. On 873ed8c533f6 (rails/rails#60105) the first of BEGIN
-# and the last three fail, and with 43a7a6a8d835 (rails/rails#60545) the last
-# three. Those pass with designs.diff, which is in no pull request.
+# rails/rails#60105 merged as bd1d29a32690. On its first parent, 5431776e9964,
+# the one of the lost connection fails, which the merge fixes, and the two
+# of BEGIN and the last three, which are open. The first two tests pass on
+# both: they fail on 9df8cafbd96e, the first commit of #60105 alone. On the
+# merge the one of two interrupts, the first of BEGIN and the last three
+# fail: rails/rails#60545 (c3391d45383d) is for BEGIN, and the others pass
+# with designs.diff, which is in no pull request.
 require_relative "postgresql_helper"
 
 class InterruptedTransactionTest < ActiveRecord::TestCase

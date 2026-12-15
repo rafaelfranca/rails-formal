@@ -6,10 +6,11 @@
 #
 #   PGDATABASE=activerecord_unittest bin/test test/cases/abandoned_query_test.rb
 #
-# On 640e7706a24 (main) the first three, the one of flush and the last fail.
-# On 873ed8c533f6 (#60105) the one of flush, the one of the backends and the
-# one of the abandoned UPDATE fail: they pass with a cancel before reset and
-# close, as #60105 had it at 6ad658931228.
+# rails/rails#60105 merged as bd1d29a32690. On its first parent, 5431776e9964,
+# the first three, the one of flush and the one of reap fail. On the merge
+# the one of flush, the one of the backends and the one of the abandoned
+# UPDATE fail: they are open, and pass with a cancel before reset and close,
+# as #60105 had it at 6ad658931228.
 require_relative "postgresql_helper"
 
 class AbandonedQueryTest < ActiveRecord::TestCase
