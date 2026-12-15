@@ -6,11 +6,11 @@ The parent process runs a DRb server, two forked workers take three tests from i
 
 ## Findings
 
-Five findings of this model are fixed. The model also replays #57052 and #59730.
+Five findings of this model are fixed. The model also replays #57053 and #59730.
 
 | Finding | Configuration | Fix | Ruby test | Fails on |
 |---|---|---|---|---|
-| A worker that dies during the shutdown leaves it waiting forever | `before_57052` | [#57052](https://github.com/rails/rails/pull/57052) | | |
+| A worker that dies during the shutdown leaves it waiting forever | `before_57052` | [#57053](https://github.com/rails/rails/pull/57053) | | |
 | A teardown that raises leaves the run passing | `before_59730` | [#59730](https://github.com/rails/rails/pull/59730) | | |
 | The shutdown waits forever for the tests of a worker that died | `before_60320`, `before_60320_stealing` | [#60320](https://github.com/rails/rails/pull/60320) | `dead_worker_pending_test.rb` | `2a50fce994f9` |
 | A worker that fails in its teardown without a `StandardError` leaves the run passing | `before_60323` | [#60323](https://github.com/rails/rails/pull/60323) | `teardown_silent_test.rb` | `a086b0e5cda8` |
@@ -29,6 +29,112 @@ The Ruby tests were run against `e98e4d81f5f6` and `a157e4977455`, with a stand-
 
 ## The model
 
+### The code
+
+The diagrams of this page are of the Ruby, with its names. A participant is a process, or a thread of the DRb server in the parent, a note says which locks it holds from there on, and the step that breaks a property is in red, with the name of the property.
+
+**The processes and what they share.** No process holds a lock from one step to the next: the maps of the server are `Concurrent::Map`s, and the distributor takes its `@mutex` only inside one call. So the diagrams below have no lock notes, and what goes wrong is the order of the steps.
+
+```mermaid
+flowchart LR
+  P["parent process, main thread<br/>Parallelization#start, #shutdown,<br/>Server#shutdown"]
+  D["DRb server threads, in the parent<br/>Server#start_worker, pop, record,<br/>report_worker_error, stop_worker"]
+  W["worker processes, forked<br/>Worker#start: after_fork,<br/>work_from_queue, run_cleanup"]
+  pids[["@worker_pids, a Concurrent::Map<br/>the active workers, no lock"]]
+  died[["@worker_died, a plain ivar<br/>only the main thread uses it"]]
+  mutex[["@mutex of the distributor<br/>guards @closed, @next_worker<br/>and the wait on @cv"]]
+  rep[["reporter.synchronize<br/>guards the reporter"]]
+  P -- "fork, waitpid" --> W
+  W -- "DRb calls, each waits<br/>for its answer" --> D
+  P -- "start_worker, active_workers?,<br/>remove_dead_workers" --> pids
+  D -- "start_worker,<br/>stop_worker" --> pids
+  P -- "remove_dead_workers sets it,<br/>Server#shutdown reads it" --> died
+  P -- "pending?, close" --> mutex
+  D -- "pop, interrupt" --> mutex
+  D -- "record" --> rep
+  P -- "record_worker_errors" --> rep
+```
+
+**The start and one test,** on current main, with one of the workers. Every finding below is another order of these steps and those of the shutdown, or a process that ends between two of them.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant P as parent process<br/>Parallelization#35;start
+  participant S as DRb server thread<br/>Server, in the parent
+  participant W as worker process<br/>Worker#35;start
+  Note over P,W: no process holds a lock from one step to the next
+  P->>W: Worker#35;start: fork
+  P->>P: @queue_server.start_worker(worker.id, pid):<br/>@worker_pids[worker_id] = worker_pid
+  W->>S: @queue.start_worker(@id, Process.pid):<br/>@worker_pids[worker_id] = worker_pid
+  W->>W: after_fork: the parallelize_setup hooks
+  W->>S: @queue.pop(@number): @distributor.take,<br/>the test goes to @in_flight
+  S-->>W: the test
+  W->>W: perform_job: Minitest.run_one_method
+  W->>S: @queue.record(reporter, result):<br/>@in_flight.delete, reporter.record(result)
+```
+
+**The shutdown,** as `Parallelization#shutdown` runs it on current main once the tests are queued.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant P as parent process<br/>Parallelization#35;shutdown
+  participant S as DRb server thread<br/>Server, in the parent
+  participant W as worker process<br/>Worker#35;start
+  P->>P: reap_worker(pid, Process::WNOHANG) for each pid,<br/>remove_dead_workers: no worker is dead
+  P->>P: Server#35;shutdown: @distributor.pending? is false,<br/>@distributor.close
+  W->>S: @queue.pop(@number)
+  S-->>W: nil: its queue is closed and empty
+  W->>W: run_cleanup: the parallelize_teardown hooks
+  W->>S: @queue.stop_worker(@id):<br/>@worker_pids.delete(worker_id)
+  W-->>P: the process ends with a status of zero
+  P->>P: wait_for_active_workers: active_workers? is false,<br/>@in_flight is empty
+  P->>P: reap_worker(pid) for each pid:<br/>@worker_exit_statuses[pid] = result.last
+  P->>P: report_failed_exit: status.success?,<br/>record_worker_errors: @worker_errors is empty
+```
+
+**A worker process.** `Accounted`, `NoLateResult`, `StopsEarlyOrClosed`, `EarlyFails` and `EarlyReported` are about where it is.
+
+```mermaid
+stateDiagram-v2
+  direction LR
+  state "exited, status of zero" as exited
+  state "exited, non-zero status" as failed
+  [*] --> starting: fork
+  starting --> running: pop returns a test
+  running --> idle: record
+  idle --> running: pop returns a test
+  starting --> stopping: pop returns nil
+  idle --> stopping: pop returns nil
+  running --> stopping: Interrupt, or an exception<br/>rescued as stopped_early
+  stopping --> exited: stop_worker, or<br/>report_cleanup_error(stopped_early)
+  stopping --> failed: an exception<br/>leaves the ensure
+  running --> failed: the process dies
+```
+
+`starting`, `idle` and `stopping` are the process titles `Worker#start` sets. A hook of `after_fork` that raises anything but a `StandardError` takes `starting` to `stopping` too, and the process may die in any state, not only in `running`.
+
+**The shutdown in the parent.** `DrainEnds` says it leaves the first loop, `WaitEnds` that it leaves the second, and `ShutdownEnds` that it gets to the end.
+
+```mermaid
+stateDiagram-v2
+  direction LR
+  state "sweep" as sweep
+  state "first loop of Server shutdown" as drain
+  state "wait_for_active_workers" as wait
+  state "blocking reap_worker(pid)" as join
+  state "record_worker_errors" as done
+  [*] --> sweep: Parallelization shutdown
+  sweep --> drain: reap_worker(pid, WNOHANG),<br/>remove_dead_workers
+  drain --> wait: no test is pending, or @worker_died:<br/>@distributor.close
+  wait --> join: active_workers? is false,<br/>the tests of @in_flight are failed
+  join --> done: every worker process has ended:<br/>report_failed_exit
+  done --> [*]
+```
+
+In the first loop and in `wait_for_active_workers` the parent runs `reap_dead_workers` and sleeps 0.1 second, again and again.
+
 ### Steps
 
 - One step of a worker is one DRb call with the Ruby before it.
@@ -40,7 +146,7 @@ The Ruby tests were run against `e98e4d81f5f6` and `a157e4977455`, with a stand-
 
 | Fix | Constant | The code as it is | The code before |
 |---|---|---|---|
-| #57052 | `Reaps` | `TRUE` | `FALSE` |
+| #57053 | `Reaps` | `TRUE` | `FALSE` |
 | #59730 | `ReportsTeardown` | `TRUE` | `FALSE` |
 | #60320 | `DrainReaps` | `TRUE` | `FALSE` |
 | #60323 | `ExitStatus` | `"all"` | `"none"` |
@@ -155,7 +261,7 @@ With work stealing and every fault of `early_stop_report_fails` at once the prop
 
 | Configuration | The code before | Result |
 |---|---|---|
-| `before_57052` | #57052 | `WaitEnds` violated |
+| `before_57052` | #57053 | `WaitEnds` violated |
 | `before_59730` | #59730 | `Accounted` violated |
 | `before_60320`, `before_60320_stealing` | #60320 | `DrainEnds` violated |
 | `before_60323` | #60323 | `Accounted` violated |
@@ -192,17 +298,69 @@ The last four check `Accounted`, `NoLateResult`, `StopsEarlyOrClosed`, `EarlyFai
 
 The configurations with every fault at once, without and with work stealing, hold as well. They were checked once with manyan and are not in `bin/check` for their size: 2.2 and 7.0 million states for `reports`, 2.4 and 7.7 for `reports_late`, 1.5 and 4.8 for `reports_no_stop`.
 
+
+### Checked once, not in `bin/check`
+
+These have more than a million states, so they are not in `bin/check`. Each was checked once with manyan when it was moved out; the tables above say what each checks.
+
+| Configuration | Result |
+|---|---|
+| `early_stop_stealing` | holds, 1,087,204 states |
+
 ## Open findings
 
 ### With work stealing, a worker whose `parallelize_setup` raised may record no result
 
 `setup_unreported_stealing`: a `StandardError` of a `parallelize_setup` hook is kept in `@setup_exception` and added to every result that worker records. With work stealing the other workers may take all of its tests while its hook runs, and it records none: the run passes with a broken setup.
 
+`setup_unreported_stealing`, with `w1` that takes every test while the hook of `w2` runs:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant P as parent process<br/>Parallelization#35;shutdown
+  participant S as DRb server thread<br/>Server, in the parent
+  participant W1 as worker w1<br/>work_from_queue
+  participant W2 as worker w2<br/>Worker#35;start
+  W1->>S: @queue.pop(@number), @queue.record:<br/>its own tests, t1 and t3
+  W1->>S: @queue.pop(@number): its queue is empty,<br/>steal takes t2 from the queue of w2
+  P->>P: Server#35;shutdown: @distributor.pending? is false,<br/>@distributor.close
+  W1->>S: @queue.record(reporter, result) for t2
+  W1->>S: pop returns nil: run_cleanup,<br/>@queue.stop_worker(@id)
+  W2->>S: @queue.start_worker(@id, Process.pid)
+  W2->>W2: after_fork raises a StandardError:<br/>rescue => @setup_exception
+  W2->>S: @queue.pop(@number) returns nil:<br/>no add_setup_exception(result)
+  W2->>S: run_cleanup, @queue.stop_worker(@id),<br/>the process ends with a status of zero
+  rect rgb(255, 225, 225)
+    P->>P: report_failed_exit: status.success?,<br/>record_worker_errors: @worker_errors is empty
+    Note over P,W2: ✗ SetupReported: @setup_exception<br/>was added to no result, the run passes
+  end
+```
+
 `setup_unreported_test.rb` shows it with a hook that raises once the other worker has run every test. Without work stealing the worker has tests of its own when there are at least as many tests as workers, and the model, where each worker has one, finds no trace (`setup_unreported`).
 
 ### The tests left in a dead worker's queue get no result
 
 `crash_unreported`: #60320 closes the distributor and leaves the tests in a dead worker's queue there. Without work stealing no living worker takes them, and nothing fails them.
+
+In the shortest trace both workers die before their first `pop`. No worker is left to take a test, so no test has a result, and the run fails by their exit statuses:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant P as parent process<br/>Parallelization#35;shutdown
+  participant W as workers w1 and w2<br/>Worker#35;start
+  P->>W: Parallelization#35;start: fork,<br/>@queue_server.start_worker(worker.id, pid)
+  W->>W: both processes die,<br/>t1 and t3 in the queue of w1, t2 in that of w2
+  P->>P: reap_worker(pid, Process::WNOHANG) returns both,<br/>remove_dead_workers: @worker_died = true
+  P->>P: Server#35;shutdown: !@worker_died is false,<br/>the first loop does not wait
+  P->>P: @distributor.close: the tests stay in @queues
+  P->>P: wait_for_active_workers: active_workers? is false,<br/>@in_flight is empty, no test is failed
+  rect rgb(255, 225, 225)
+    P->>P: report_failed_exit for both,<br/>record_worker_errors
+    Note over P,W: ✗ AllReported: t1, t2 and t3 have no result
+  end
+```
 
 The tests of #60320 assert that, so it is a choice. The test the worker died in is failed as not reported, and the run fails by it. A worker that dies between two tests has none in flight; since #60323 its exit status fails the run, still without results for the tests it never ran.
 
@@ -212,7 +370,32 @@ The tests of #60320 assert that, so it is a choice. The test the worker died in 
 
 `before_57052`: the queues are empty and closed, and `wait_for_active_workers` waits until every worker has called `stop_worker`. A worker that died never does. Only the sweep at the start of `Parallelization#shutdown` looked for dead workers, so one that died after it was waited for forever.
 
-**Fix.** [#57052](https://github.com/rails/rails/pull/57052) reaps in the loop.
+**Fix.** [#57053](https://github.com/rails/rails/pull/57053), merged as `09967838046c`, reaps in the loop. It fixes the issue [#57052](https://github.com/rails/rails/issues/57052), whose number the configuration has.
+
+`before_57052`, with every result recorded and both workers idle:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant P as parent process<br/>Parallelization#35;shutdown
+  participant S as DRb server thread<br/>Server, in the parent
+  participant W as workers w1 and w2<br/>work_from_queue
+  P->>P: Process.waitpid(pid, Process::WNOHANG)<br/>for each pid: no worker is dead
+  W->>S: @queue.record(reporter, result):<br/>the last results
+  W->>W: w2 dies, idle
+  P->>P: Server#35;shutdown: @distributor.pending? is false,<br/>@distributor.close
+  W->>W: w1 dies before its pop returns nil
+  alt before #35;57053
+    rect rgb(255, 225, 225)
+      P->>P: wait_for_active_workers: active_workers? is true,<br/>sleep 0.1, again and again
+      Note over P,W: ✗ WaitEnds: no stop_worker will come
+    end
+  else since #35;57053
+    P->>P: reap_dead_workers: Process.waitpid(pid, Process::WNOHANG)<br/>returns both pids
+    P->>P: remove_dead_workers: @active_workers.delete(worker_id),<br/>@worker_pids.delete(worker_id)
+    P->>P: active_workers? is false: the loop ends
+  end
+```
 
 ### A teardown that raises leaves the run passing
 
@@ -222,15 +405,89 @@ The model finds this only because `TeardownRaises` says so. There is no interlea
 
 **Fix.** [#59730](https://github.com/rails/rails/pull/59730) reports what the teardown raises with `report_worker_error`, and records the errors after the blocking `waitpid` of every worker.
 
+`before_59730`, and the same teardown since the fix:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant P as parent process<br/>Parallelization#35;shutdown
+  participant S as DRb server thread<br/>Server, in the parent
+  participant W as worker process<br/>Worker#35;start
+  W->>S: @queue.pop(@number) returns nil
+  W->>W: ensure: run_cleanup,<br/>a parallelize_teardown hook raises
+  alt before #35;59730
+    W->>W: the ensure ends there: no @queue.stop_worker(@id),<br/>the process ends with the exception
+    P->>P: reap_dead_workers, remove_dead_workers:<br/>the worker is no longer active
+    P->>P: Process.waitpid(pid) for each pid
+    rect rgb(255, 225, 225)
+      P->>P: Parallelization#35;shutdown returns
+      Note over P,W: ✗ Accounted: every test has passed,<br/>and nothing says the teardown raised
+    end
+  else since #35;59730
+    W->>S: rescue => error, report_cleanup_error(error):<br/>@worker_errors << [worker_number, error]
+    W->>S: ensure: @queue.stop_worker(@id)
+    P->>P: wait_for_active_workers ends,<br/>Process.waitpid(pid) for each pid
+    P->>P: record_worker_errors: a failed result<br/>named parallelize_teardown
+  end
+```
+
 `records_early` shows what that order was for. Before #60331 a worker that had not called `start_worker` yet was not active, so the server could find no active worker while that worker had still to run its teardown. Errors recorded at that point missed the one it reported later. With #60331 the worker is active from its fork, and the model no longer finds a trace for the early order.
+
+`records_early`, with work stealing and `w2` that starts late:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant P as parent process<br/>Server#35;shutdown
+  participant S as DRb server thread<br/>Server, in the parent
+  participant W1 as worker w1
+  participant W2 as worker w2<br/>Worker#35;start
+  W1->>S: @queue.start_worker, then every test:<br/>its own and, by steal, the one of w2
+  P->>P: @distributor.pending? is false,<br/>@distributor.close
+  W1->>S: run_cleanup, @queue.stop_worker(@id)
+  P->>P: wait_for_active_workers: active_workers? is false,<br/>w2 has not called start_worker
+  P->>P: record_worker_errors, at the end of Server#35;shutdown:<br/>@worker_errors is empty
+  W2->>S: @queue.start_worker(@id, Process.pid),<br/>@queue.pop(@number) returns nil
+  W2->>W2: run_cleanup: a parallelize_teardown hook raises
+  W2->>S: report_cleanup_error(error):<br/>@worker_errors << [worker_number, error]
+  W2->>S: @queue.stop_worker(@id), the process ends<br/>with a status of zero
+  rect rgb(255, 225, 225)
+    P->>P: reap_worker(pid) for each pid,<br/>Parallelization#35;shutdown returns
+    Note over P,W2: ✗ Accounted: the error of w2<br/>is in @worker_errors, and never recorded
+  end
+```
 
 ### The shutdown waits forever for the tests of a worker that died
 
-`before_60320`: the first loop of `Server#shutdown` waited until the queues were empty, and did not look for dead workers; #57052 added that to the second loop only. A worker that died while its own queue still had a test left the shutdown waiting forever.
+`before_60320`: the first loop of `Server#shutdown` waited until the queues were empty, and did not look for dead workers; #57053 added that to the second loop only. A worker that died while its own queue still had a test left the shutdown waiting forever.
 
 With work stealing another worker takes those tests, and the wait was forever only once every worker was dead (`before_60320_stealing`).
 
 **Fix.** [#60320](https://github.com/rails/rails/pull/60320) reaps in the first loop too, and ends it once a worker has died. The distributor is closed, and the living workers still take what is left in their own queues, or in every queue with work stealing.
+
+`before_60320`. In the trace both workers die; the diagram keeps `w1`, whose queue has `t1` and `t3`:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant P as parent process<br/>Parallelization#35;shutdown
+  participant S as DRb server thread<br/>Server#35;start_worker
+  participant W1 as worker w1<br/>Worker#35;start
+  W1->>S: @queue.start_worker(@id, Process.pid)
+  P->>P: Process.waitpid(pid, Process::WNOHANG) is nil for w1,<br/>remove_dead_workers has nothing to remove
+  W1->>W1: the process dies
+  S->>S: @active_workers[worker_id] = true,<br/>@worker_pids[worker_id] = worker_pid
+  alt before #35;60320
+    rect rgb(255, 225, 225)
+      P->>P: Server#35;shutdown: while @distributor.pending?,<br/>sleep 0.1, again and again
+      Note over P,W1: ✗ DrainEnds: nobody takes t1 and t3
+    end
+  else since #35;60320
+    P->>P: while @distributor.pending? && !@worker_died:<br/>reap_dead_workers finds the pid of w1
+    P->>P: remove_dead_workers: @active_workers.delete,<br/>@worker_pids.delete, @worker_died = true
+    P->>P: the loop ends: @distributor.close,<br/>wait_for_active_workers
+  end
+```
 
 Both configurations leave out a worker that dies before `start_worker`, which #60320 did not cover (`before_60331`). `dead_worker_pending_test.rb` replays it.
 
@@ -243,6 +500,35 @@ A worker that died while it ran a test was accounted for, since that test is fai
 In the trace `w1` starts and dies while idle, the sweep reaps it and the first loop ends, and `w2` dies before `start_worker`: the shutdown ends with no result and no error.
 
 **Fix.** [#60323](https://github.com/rails/rails/pull/60323) reaps every worker through `Server#reap_worker`, which keeps its exit status: in the sweep at the start of `Parallelization#shutdown`, in `reap_dead_workers` and in the blocking `waitpid` at the end. After that last one it reports each non-zero status as a teardown error, which `record_worker_errors` of #59730 records as a failed `parallelize_teardown` result.
+
+`before_60323`, and the same deaths since the fix:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant P as parent process<br/>Parallelization#35;shutdown
+  participant S as DRb server thread<br/>Server, in the parent
+  participant W1 as worker w1
+  participant W2 as worker w2
+  W1->>S: @queue.start_worker(@id, Process.pid)
+  W1->>W1: the process dies, idle
+  alt before #35;60323
+    P->>P: Process.waitpid(pid, Process::WNOHANG) returns w1:<br/>its exit status is dropped
+    P->>P: remove_dead_workers: @worker_died = true.<br/>Server#35;shutdown: no wait, no active worker
+    W2->>W2: the process dies before start_worker
+    P->>P: Process.waitpid(pid) returns w2
+    rect rgb(255, 225, 225)
+      P->>P: record_worker_errors: @worker_errors is empty
+      Note over P,W2: ✗ Accounted: no result, no error,<br/>the run passes
+    end
+  else since #35;60323
+    P->>P: reap_worker(pid, Process::WNOHANG) returns w1:<br/>@worker_exit_statuses[pid] = result.last
+    W2->>W2: the process dies before start_worker
+    P->>P: reap_worker(pid) returns w2:<br/>@worker_exit_statuses[pid] = result.last
+    P->>P: report_failed_exit for each: report_worker_error,<br/>worker exited unexpectedly
+    P->>P: record_worker_errors: the run fails
+  end
+```
 
 The model checked that as a design before. There a kept status fails the run as it is kept, which comes to the same at the end of the shutdown, where `Accounted` is checked.
 
@@ -262,6 +548,59 @@ In the trace `w1` dies before `start_worker`, `w2` starts and runs its own test,
 
 **Fix.** [#60331](https://github.com/rails/rails/pull/60331) has `Parallelization#start` register each worker with the pid `fork` returns, so the server knows the worker from its fork, and it drops `@active_workers`. With it `w2` is active from its fork, so the server waits for it and fails its test as not reported.
 
+`before_60331`, and the same deaths since the fix:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant P as parent process<br/>Parallelization#35;start, #35;shutdown
+  participant W as workers w1 and w2<br/>Worker#35;start
+  P->>W: Worker#35;start: fork, twice
+  W->>W: both processes die before<br/>@queue.start_worker(@id, Process.pid)
+  alt before #35;60331
+    P->>P: reap_worker(pid, Process::WNOHANG) returns both
+    P->>P: remove_dead_workers: @worker_pids.key(dead_pid)<br/>is nil, @worker_died stays false
+    rect rgb(255, 225, 225)
+      P->>P: while @distributor.pending? && !@worker_died:<br/>reap_dead_workers finds no pid, sleep 0.1
+      Note over P,W: ✗ DrainEnds: nobody takes t1, t2 and t3
+    end
+  else since #35;60331
+    P->>P: Parallelization#35;start, after each fork:<br/>@queue_server.start_worker(worker.id, pid)
+    P->>P: reap_worker(pid, Process::WNOHANG) returns both
+    P->>P: remove_dead_workers: @worker_pids.delete(worker_id),<br/>@worker_died = true
+    P->>P: Server#35;shutdown: the first loop does not wait,<br/>@distributor.close
+  end
+```
+
+`before_60331_late`, and the same late worker since the fix, when it dies in its test:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant P as parent process<br/>Parallelization#35;shutdown
+  participant S as DRb server thread<br/>Server, in the parent
+  participant W1 as worker w1
+  participant W2 as worker w2<br/>Worker#35;start
+  W1->>S: @queue.start_worker(@id, Process.pid)
+  W1->>W1: the process dies
+  P->>P: reap_worker(pid, Process::WNOHANG) returns w1,<br/>remove_dead_workers: @worker_died = true
+  P->>P: Server#35;shutdown: the first loop does not wait,<br/>@distributor.close
+  alt before #35;60331
+    P->>P: active_workers? is false: @in_flight is empty,<br/>no test is failed
+    P->>P: reap_worker(pid) waits for w2
+    W2->>S: @queue.start_worker(@id, Process.pid)
+    rect rgb(255, 225, 225)
+      W2->>S: @queue.pop(@number): t2,<br/>from its closed queue
+      Note over P,W2: ✗ NoLateResult: if w2 dies in t2,<br/>nothing fails t2
+    end
+  else since #35;60331
+    P->>P: active_workers? is true: @worker_pids has<br/>the pid of w2 from its fork
+    W2->>S: @queue.start_worker(@id, Process.pid),<br/>@queue.pop(@number): t2
+    W2->>W2: the process dies in t2
+    P->>P: reap_dead_workers removes w2, the loop ends:<br/>t2 of @in_flight is failed, result not reported
+  end
+```
+
 `unregistered_worker_test.rb` replays the three: a kill before `start_worker` without and with work stealing, and a worker that waits before `start_worker` and dies in its test. It passes on `922c7b9d65e5` and fails on `170f00632f82`, the first parent of the merge: there the first two wait forever, and the test of the late worker has no result.
 
 **Why one map.** The model had checked registering at fork as a design, in one step with the fork. In Ruby `Parallelization#start` registers a worker after `fork` has returned, while the worker runs: the worker may have called `start_worker` or `stop_worker`, or died, before the parent's write. The model now has that write as its own step, `Register`, which may come after any step of the worker.
@@ -271,9 +610,72 @@ With two maps that order hangs the shutdown, as the review of #60331 found:
 - **`two_maps`:** the parent has forked `w2` and not registered it yet when an `Interrupt` sends both workers to their `ensure`. The server runs the `stop_worker` of `w2` and has deleted it from `@active_workers`, not yet from `@worker_pids`. The parent then registers `w2` in both maps, and the server finishes `stop_worker`: `w2` is active and has no pid. `reap_dead_workers` looks at the pids of `@worker_pids`, so nothing ever removes it, and `wait_for_active_workers` waits forever.
 - **`two_maps_crash`:** the same without an early stop. `w2` sends `start_worker` and dies, and the server runs that call between the two deletes of `remove_dead_workers` for it. The call writes both maps, the second delete takes the pid away, and `w2` is again active with no pid.
 
+`two_maps`, for `w2`. `Server#stop_worker` and `Server#start_worker` are the ones of before #60331, with two writes each:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant P as parent process<br/>Parallelization#35;start, #35;shutdown
+  participant S as DRb server thread<br/>Server#35;stop_worker
+  participant W2 as worker w2<br/>Worker#35;start
+  P->>W2: Worker#35;start: fork
+  W2->>S: rescue Interrupt: @queue.interrupt.<br/>ensure: run_cleanup, @queue.stop_worker(@id)
+  S->>S: @active_workers.delete(worker_id)
+  P->>P: @queue_server.start_worker(worker.id, pid):<br/>@active_workers[worker_id] = true
+  P->>P: @worker_pids[worker_id] = worker_pid
+  S->>S: @worker_pids.delete(worker_id)
+  W2->>W2: the process ends
+  rect rgb(255, 225, 225)
+    P->>P: wait_for_active_workers: active_workers? is true,<br/>reap_dead_workers reads @worker_pids.values
+    Note over P,W2: ✗ ShutdownEnds: w2 is in @active_workers<br/>and has no pid, nothing removes it
+  end
+```
+
+`two_maps_crash`, for `w2`:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant P as parent process<br/>Parallelization#35;start, #35;shutdown
+  participant S as DRb server thread<br/>Server#35;start_worker
+  participant W2 as worker w2<br/>Worker#35;start
+  P->>W2: Worker#35;start: fork
+  P->>P: @queue_server.start_worker(worker.id, pid):<br/>@active_workers[worker_id] = true
+  W2->>S: @queue.start_worker(@id, Process.pid)
+  P->>P: @worker_pids[worker_id] = worker_pid
+  W2->>W2: the process dies
+  P->>P: reap_worker(pid, Process::WNOHANG) returns w2.<br/>remove_dead_workers: @active_workers.delete(worker_id)
+  S->>S: @active_workers[worker_id] = true,<br/>@worker_pids[worker_id] = worker_pid
+  P->>P: remove_dead_workers: @worker_pids.delete(worker_id),<br/>@worker_died = true
+  rect rgb(255, 225, 225)
+    P->>P: wait_for_active_workers: active_workers? is true,<br/>reap_dead_workers reads @worker_pids.values
+    Note over P,W2: ✗ ShutdownEnds: w2 is in @active_workers<br/>and has no pid, nothing removes it
+  end
+```
+
 Before #60331 that order did no harm, since a worker the reap could find had been through `start_worker` already.
 
 With the single map of #60331 every order of the two writes leaves the worker either without a pid, or with the pid of a process that has exited or is about to. `registers_after_stop` shows that the second case is reached: the parent registers `w1` after the server ran its `stop_worker`, and the server has an active worker that will never call `stop_worker` again. `interrupt` and `interrupt_stealing` check that it does no harm: the worker's process ends, `reap_dead_workers` finds its pid in the first loop or the second, and the shutdown ends with every dead worker accounted for. That is the case `server_test.rb` of #60331 tests on the server alone.
+
+`registers_after_stop`, and what the shutdown then does with `w1`:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant P as parent process<br/>Parallelization#35;start, #35;shutdown
+  participant S as DRb server thread<br/>Server#35;stop_worker
+  participant W1 as worker w1<br/>Worker#35;start
+  P->>W1: Worker#35;start: fork
+  W1->>S: rescue Interrupt: @queue.interrupt.<br/>ensure: run_cleanup, @queue.stop_worker(@id)
+  S->>S: @worker_pids.delete(worker_id):<br/>there is nothing to delete yet
+  rect rgb(255, 225, 225)
+    P->>P: @queue_server.start_worker(worker.id, pid):<br/>@worker_pids[worker_id] = worker_pid
+    Note over P,W1: ✗ NeverActiveAfterStop: w1 is active<br/>and will not call stop_worker again
+  end
+  W1-->>P: the process ends
+  P->>P: reap_worker(pid, Process::WNOHANG) returns w1
+  P->>P: remove_dead_workers: @worker_pids.delete(worker_id),<br/>@worker_died = true: the shutdown goes on
+```
 
 A worker that stopped but whose process never ends would be waited for forever; before #60331 it was only at the blocking `waitpid` at the end. The model leaves out a worker that hangs.
 
@@ -281,7 +683,7 @@ A worker that stopped but whose process never ends would be waited for forever; 
 
 **`before_60363`: a hook that raises.** `Worker#start` rescues a `StandardError` of the `parallelize_setup` hooks and adds it to every result of that worker. An exception that is neither a `StandardError` nor an `Interrupt` goes past it: a `LoadError`, a `NotImplementedError` or a failed assertion (`Minitest::Assertion`). Before #60363 the worker ran its `ensure`, called `stop_worker` and exited with that exception. To the server it stopped; it did not die. `@worker_died` stayed false, and the first loop of `Server#shutdown` waited forever for the tests in that worker's queue.
 
-In the trace both workers raise in their hooks, stop and exit, and every test waits in its queue; one such worker is enough, as the Ruby test shows. With work stealing it took every worker raising that way (`before_60363_stealing`). An `exit` in the hook hung the shutdown the same way.
+In the trace one worker raises in its hook, stops and exits, and the test in its queue waits. The other worker runs its tests and stays idle. The Ruby test has one such worker too. With work stealing it took every worker raising that way (`before_60363_stealing`). An `exit` in the hook hung the shutdown the same way.
 
 It was not new in #60331: before it the server forgot the worker the same way. With #60331 the shutdown ended when the parent happened to register the worker after its `stop_worker`, since the reap then found the pid; the usual order is the other one.
 
@@ -291,7 +693,56 @@ Minitest passes `NoMemoryError`, `SignalException` and `SystemExit` through, so 
 
 **`before_60363_silent`: the run passes without the tests.** When the shutdown did end after an `exit` in a hook, because the parent registered the worker after its `stop_worker` and reaped it as a dead one, the run passed without the tests of that worker: the status was zero, and nothing was in flight. It is the `exit(0)` that #60323 accepted for a teardown hook, but here tests were skipped. A fix for the hang makes this the usual outcome unless it also reports the early stop, which is why `stop_any` is not enough.
 
+`before_60363_silent`, for `w2`. Since #60363 the worker rescues the `SystemExit` and reports it, as in the diagram above:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant P as parent process<br/>Parallelization#35;start, #35;shutdown
+  participant S as DRb server thread<br/>Server, in the parent
+  participant W2 as worker w2<br/>Worker#35;start
+  P->>W2: Worker#35;start: fork
+  W2->>S: @queue.start_worker(@id, Process.pid)
+  W2->>W2: after_fork: a hook calls exit
+  W2->>S: ensure: run_cleanup, @queue.stop_worker(@id):<br/>@worker_pids.delete(worker_id)
+  P->>P: @queue_server.start_worker(worker.id, pid):<br/>@worker_pids[worker_id] = worker_pid
+  W2-->>P: the process ends with a status of zero
+  P->>P: reap_worker(pid, Process::WNOHANG) returns w2,<br/>remove_dead_workers: @worker_died = true
+  P->>P: Server#35;shutdown: the first loop does not wait,<br/>@distributor.close, @in_flight is empty
+  rect rgb(255, 225, 225)
+    P->>P: report_failed_exit: status.success?,<br/>record_worker_errors: @worker_errors is empty
+    Note over P,W2: ✗ NoSilentSkip: t2 has no result,<br/>and the run passes
+  end
+```
+
 **Fix.** [#60363](https://github.com/rails/rails/pull/60363) rescues every exception but an `Interrupt` around the loop of `Worker#start`. In the `ensure`, after the teardown, a worker that stopped early reports the exception with `report_cleanup_error` and does not call `stop_worker`. The server still has its pid, reaps it as a worker that died, which ends the first loop (#60320, #60331), and `record_worker_errors` records the report as a failed result (#59730).
+
+`before_60363`, for `w2`, whose queue has `t2`, and the same hook since the fix:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant P as parent process<br/>Parallelization#35;shutdown
+  participant S as DRb server thread<br/>Server, in the parent
+  participant W2 as worker w2<br/>Worker#35;start
+  W2->>S: @queue.start_worker(@id, Process.pid)
+  W2->>W2: after_fork raises a LoadError,<br/>which rescue => @setup_exception lets through
+  alt before #35;60363
+    W2->>S: ensure: run_cleanup, @queue.stop_worker(@id):<br/>@worker_pids.delete(worker_id)
+    W2-->>P: the process ends with the LoadError
+    P->>P: reap_worker(pid, Process::WNOHANG) returns w2,<br/>remove_dead_workers: @worker_pids.key(dead_pid) is nil
+    rect rgb(255, 225, 225)
+      P->>P: while @distributor.pending? && !@worker_died:<br/>reap_dead_workers, sleep 0.1, again and again
+      Note over P,W2: ✗ DrainEnds: nobody takes t2
+    end
+  else since #35;60363
+    W2->>W2: rescue Exception => stopped_early.<br/>ensure: run_cleanup
+    W2->>S: report_cleanup_error(stopped_early):<br/>@worker_errors << [worker_number, error]
+    W2-->>P: no stop_worker: the process ends<br/>with a status of zero
+    P->>P: reap_worker(pid, Process::WNOHANG) returns w2,<br/>remove_dead_workers: @worker_died = true
+    P->>P: the first loop does not wait. At the end,<br/>record_worker_errors: a failed result
+  end
+```
 
 It is `reports_no_stop`, the smallest of the designs below, with one change: the exception is rescued, not raised again. The process ends with a status of zero and the exception fails the run once (`early_stop_once`), where the design had it a second time as "worker exited unexpectedly" (`stop_reports_no_stop_twice`).
 

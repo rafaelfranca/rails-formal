@@ -10,8 +10,8 @@
 #
 #   PGDATABASE=activerecord_unittest bin/test test/cases/stalled_server_test.rb
 #
-# The first fails on 599c887858bc (main) and before rails/rails#60105: it is
-# open.
+# The first fails on 49f86d702664 (main) and before rails/rails#60105: it is
+# open. It passes with rails/rails#59172 on main (5b8127060d0c).
 # The second passes on both. It fails once disconnect! sends a cancel
 # request before it closes the socket, also with the one bounded at one
 # second that rails/rails#60105 had at 6ad658931228: the test allows less.
