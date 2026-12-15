@@ -40,6 +40,91 @@ One step is one half of a round trip (a statement sent, its result read), a canc
 
 The pool model keeps its pin: nothing it models changed up to `96a9114192cb`. `Adapter.tla` keeps `0ee00c2d630e`, where a failed `reconnect!` replaces the `TransactionManager`, as before #60562; it has no interrupts, and its own replay of #60562 is still to do.
 
+### The code
+
+The diagrams of this page are of the Ruby, with its names. A participant is a thread or what it talks to, a note says which locks the thread holds from there on, and the step that breaks a property is in red, with the name of the property.
+
+**The threads and the locks.** `@lock` is the adapter's, a `NullLock` unless the pool pinned the connection: what keeps two threads off one connection is its owner, which `lease` and `steal!` set inside the pool's monitor. The reaper thread works on a connection inside `@reaper_lock` and outside the monitor.
+
+```mermaid
+flowchart LR
+  C["client thread<br/>with_connection, transaction do,<br/>a query"]
+  R["reaper thread<br/>reap, flush, keep_alive, preconnect"]
+  rlock[["@reaper_lock<br/>one pass of the reaper at a time"]]
+  mon[["the pool's monitor, synchronize<br/>guards @connections, @available,<br/>@maintaining, and the owner<br/>of each connection"]]
+  lock[["@lock of the adapter<br/>guards @raw_connection, @verified,<br/>@needs_reconnect, @transaction_manager"]]
+  S[("server<br/>a backend for each socket")]
+  C -- "checkout, and checkin<br/>inside @lock" --> mon
+  C -- "each query, and all of<br/>a transaction block" --> lock
+  R -- "first" --> rlock
+  R -- "second: picks a connection,<br/>conn.lease or conn.steal!" --> mon
+  R -- "third, outside the monitor:<br/>active?, connect!, disconnect!" --> lock
+  lock -- "send_query, get_result,<br/>reset, close" --> S
+```
+
+**The first query of a new connection,** on current main, outside a transaction. No fault. Most findings below start with an interrupt after step 9, while the thread waits in `get_result`.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant T as client thread<br/>with_connection, execute_intent
+  participant B as backend<br/>on the server
+  Note over T: checkout: holds the monitor
+  T->>T: @available.poll is nil, try_to_checkout_new_connection:<br/>@now_connecting += 1
+  Note over T: holds no lock
+  T->>T: new_connection
+  Note over T: holds the monitor
+  T->>T: adopt_connection(conn), conn.lease
+  Note over T: holds no lock
+  T->>T: checkout_and_verify: conn.clean!
+  Note over T: execute_intent: holds @lock
+  T->>T: ensure_connection_ready: connected? is false, connect!,<br/>verify!, reconnect!(restore_transactions: true)
+  T->>B: keep_transactions_on_failure,<br/>attempt_configure_connection: reconnect
+  T->>B: reset_transaction(restore: true):<br/>configure_connection
+  B-->>T: its result
+  T->>B: perform_query: discard_results, send_query
+  B-->>T: get_result
+  T->>T: verified!, deliver_result
+  Note over T: checkin: holds @lock and the monitor
+  T->>T: connection_lease.clear(conn), conn.expire,<br/>@available.add conn
+  Note over T: holds no lock
+```
+
+**A backend of the server.** `NoOrphan`, `BackendsBounded`, `OrphanNeverBlocks` and `NoLeakedSocket` are about where each one is.
+
+```mermaid
+stateDiagram-v2
+  direction LR
+  [*] --> idle: connect, or the reset<br/>of reconnect
+  idle --> running: send_query
+  running --> idle: the statement ends,<br/>or a cancel reaches it
+  idle --> ended: close or reset of its socket,<br/>or the server terminates it
+  running --> orphaned: close or reset<br/>of its socket
+  orphaned --> ended: the statement ends
+  running --> ended: the server<br/>terminates it
+  ended --> [*]
+```
+
+An `orphaned` backend keeps its transaction and the row lock of its write until the statement ends. Outside a transaction its write is then committed, and inside one it is rolled back.
+
+**A connection, as its adapter sees it.** `NoWaitOutsideTx`, `NoWaitInTx` and `NoCheckoutBehindAbandoned` are about the state `abandoned`.
+
+```mermaid
+stateDiagram-v2
+  direction LR
+  [*] --> disconnected
+  disconnected --> verified: verify!,<br/>reconnect!
+  verified --> unverified: a checkout,<br/>clean!
+  unverified --> verified: verify!, or a query<br/>that succeeds
+  verified --> abandoned: an interrupt in get_result,<br/>@verified = false
+  abandoned --> verified: verify!, active? is false,<br/>reconnect!
+  abandoned --> unverified: discard_results waits<br/>for the statement
+  abandoned --> disconnected: disconnect!
+  unverified --> disconnected: disconnect!
+```
+
+In `abandoned` libpq has a command in progress, and `query_in_progress?` is true. Since #60105 `active?` is false there at once, and a query that may reconnect does. `discard_results` is what is left to a query inside a transaction that sent statements, and to every use before #60105. The `disconnect!` is that of `keep_alive`, `reap`, `flush` or `throw_away!`.
+
 ### Switches
 
 | Switch | Ruby |
@@ -68,7 +153,7 @@ The pool model keeps its pin: nothing it models changed up to `96a9114192cb`. `A
 | `CancelStep`, `DFlags`, `DClose` | `#disconnect!`: `cancel_query`, the flags and `reset_transaction`, `PG::Connection#close` |
 | `TaStart`, `TaRemove`, `TaMark`, `TaEnd` | `#throw_away!`: `pool.remove`, the mark of `FixF`, `disconnect!` |
 | `RbInStart`, `RbInDrain`, `RbInCheck`, `RbInPop` | `rollback_transaction` of a savepoint: `cancel_any_running_query` and `discard_results`, then `rollback_to_savepoint(name) if active?` |
-| `RbOutStart`, `RbOutPop` | `RealTransaction#rollback`: `cancel_any_running_query` and `ROLLBACK`, if `materialized?` |
+| `RbOutStart`, `RbOutPop` | `RealTransaction#rollback`: `cancel_any_running_query` and `ROLLBACK`, if `materialized?` or, since #60545, its `BEGIN` was sent |
 | `Body`, `Tx1` to `Tx5`, `In1` to `In3`, `Rc` | a request: one statement, or a transaction block with a statement, maybe a block with `requires_new: true` and a statement, maybe another statement, and `commit_transaction`; or the application's `reconnect!` and a statement |
 | `AppRaise`, `AfterRollback` | `within_new_transaction`: its `rescue Exception`, its `ensure` for a thread being killed, `throw_away!`, and an application that rescues the exception inside the block and goes on |
 | `Checkout`, `BgWait`, `Release` | `#checkout` (`clean!`, `try_to_queue_for_background_connection`) and `#checkin` |
@@ -122,6 +207,27 @@ Every configuration was checked with TLC and with manyan, with the same result a
 | `main_four_interrupts_commit` | four interrupts around a `COMMIT`, which lose nothing the block was told it wrote | `CommitReachesTransaction` violated in 77 states |
 | `main_waits_in_tx` | a rescued timeout inside a transaction | `NoWaitInTx` violated in 47 states |
 | `stalled_main` | the server may stop answering | `NoCheckoutBehindStall` violated in 13 states |
+
+`stalled_main`, which has no section below: a `preconnect` on a connection that was checked in before it ever connected, and a checkout.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant A as checkout thread<br/>ConnectionPool#35;checkout
+  participant R as reaper thread<br/>ConnectionPool#35;preconnect
+  participant S as server
+  Note over R: holds @reaper_lock and the monitor
+  R->>R: checkout_for_maintenance:<br/>@maintaining += 1, conn.lease
+  Note over R: holds @reaper_lock and @lock
+  R->>R: conn.connect!: verify!, active? is false,<br/>reconnect!(restore_transactions: true)
+  R->>S: reconnect: connect, which the server<br/>does not answer
+  Note over A: holds the monitor
+  A->>A: acquire_connection: @available.poll is nil
+  rect rgb(255, 225, 225)
+    A->>A: try_to_queue_for_background_connection:<br/>@maintaining > @available.num_waiting,<br/>@available.poll(checkout_timeout)
+    Note over A,R: ✗ NoCheckoutBehindStall: the pool has room<br/>for a second connection
+  end
+```
 
 ### Replays
 
@@ -177,21 +283,215 @@ Every configuration was checked with TLC and with manyan, with the same result a
 
 **What it fixes.** Before it the next use of the connection waited in `active?` or in `discard_results` for the abandoned statement (`before_60105`), and a checkout queued behind the `preconnect` that waited there (`before_60105_starved`). On main neither happens, in every interleaving of `main` and `pool_main`.
 
+`before_60105`, a thread killed in `get_result` with its connection leased, and the `reap` that finds it:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant T as client thread<br/>lease_connection, execute_intent
+  participant R as reaper thread<br/>ConnectionPool#35;reap
+  participant B as backend<br/>on the server
+  Note over T: holds @lock
+  T->>B: perform_query: send_query
+  T->>T: Thread#35;kill in get_result:<br/>the thread ends, and owns the connection
+  Note over R: holds @reaper_lock and the monitor
+  R->>R: conn.in_use? and !conn.owner.alive?:<br/>conn.steal!
+  Note over R: holds @reaper_lock, and @lock in active?
+  alt before #35;60105
+    rect rgb(255, 225, 225)
+      R->>B: conn.active?: @raw_connection.query "#59;"<br/>waits for the abandoned statement
+      Note over R,B: ✗ NoWaitOutsideTx
+    end
+  else since #35;60105
+    R->>R: conn.active?:<br/>return false if query_in_progress?
+    R->>R: remove conn
+    R->>B: conn.disconnect!: @raw_connection.close
+  end
+```
+
+`before_60105_starved`, a `keep_alive` on the connection that came back with the statement, and the next checkout:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant A as client thread<br/>with_connection
+  participant R as reaper thread<br/>ConnectionPool#35;keep_alive
+  participant B as backend<br/>on the server
+  Note over A: holds @lock
+  A->>B: perform_query: send_query
+  A->>A: an interrupt in get_result:<br/>rescue Exception, @verified = false
+  Note over A: checkin: holds @lock and the monitor
+  A->>A: conn.expire, @available.add conn
+  Note over A: holds no lock
+  Note over R: holds @reaper_lock and the monitor
+  R->>R: checkout_for_maintenance:<br/>@maintaining += 1, conn.lease
+  Note over R: holds @reaper_lock, and @lock in active?
+  alt before #35;60105
+    R->>B: conn.active?: @raw_connection.query "#59;"<br/>waits for the abandoned statement
+    Note over A: holds the monitor
+    rect rgb(255, 225, 225)
+      A->>A: checkout: try_to_queue_for_background_connection,<br/>@available.poll(checkout_timeout)
+      Note over A,R: ✗ NoCheckoutBehindAbandoned: the pool has room
+    end
+  else since #35;60105
+    R->>R: conn.active?:<br/>return false if query_in_progress?
+    R->>B: conn.disconnect!: @raw_connection.close
+    Note over R: holds @reaper_lock and the monitor
+    R->>A: return_from_maintenance: @available.add_back(conn),<br/>@maintaining -= 1
+    Note over A: holds the monitor
+    A->>A: checkout: @available.poll, conn.lease
+  end
+```
+
+On main both end with a `close` that leaves the statement running on its backend: that is the first open finding below.
+
 Not in the model: with a pinned connection `checkout` calls `verify` inside the pool's monitor, so before #60105 every user of the pool waited, `pool.stat` included. #60105 fixes that too (`abandoned_query_test.rb`).
 
 **Change A.** With `active?` false while the statement runs, `SavepointTransaction#rollback`, which is `rollback_to_savepoint(name) if active?`, sent no `ROLLBACK TO SAVEPOINT`, and the outer `COMMIT` committed what a block that timed out wrote (`before_60105_savepoint`). `PostgreSQLAdapter#rollback_savepoint_transaction` now calls `cancel_any_running_query` and `discard_results` first.
 
+`before_60105_savepoint`, an interrupt in a block with `requires_new: true`, which the application rescues around that block:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant T as application thread<br/>transaction do, transaction(requires_new: true)
+  participant B as backend<br/>on the server
+  Note over T: holds @lock
+  T->>B: BEGIN and a write of the outer block
+  T->>B: the inner block: SAVEPOINT,<br/>then its write: send_query
+  T->>T: an interrupt in get_result: rescue Exception,<br/>@verified = false, dirty_current_transaction
+  T->>T: within_new_transaction: rescue Exception,<br/>rollback_transaction, SavepointTransaction#35;rollback
+  alt #35;60105 without change A
+    T->>T: rollback_savepoint_transaction:<br/>rollback_to_savepoint(name) if active?, which is false
+    T->>T: the block of the application goes on:<br/>commit_transaction
+    rect rgb(255, 225, 225)
+      T->>B: commit_db_transaction: discard_results<br/>waits for the write, COMMIT
+      Note over T,B: ✗ RolledBackStaysOut: the write of<br/>the inner block is committed
+    end
+  else since #35;60105
+    T->>B: rollback_savepoint_transaction: cancel_any_running_query,<br/>@raw_connection.cancel
+    B-->>T: @raw_connection.discard_results: the error
+    T->>B: super: active? is true,<br/>rollback_to_savepoint(name)
+    T->>T: the block of the application goes on:<br/>commit_transaction
+    T->>B: commit_db_transaction: COMMIT,<br/>without the write of the inner block
+  end
+```
+
 **Change B.** The application rescues the timeout of a statement inside a transaction block, and the block returns. `commit_transaction` pops the transaction before it sends `COMMIT`, so `reconnect_can_restore_state?` saw an empty stack, `verify!` reconnected, and `COMMIT` succeeded on a connection that has no transaction (`before_60105_commit_elsewhere`, `before_60105_commit_lost`). `before_60105_lost_connection` is the same without an interrupt, and was on main: the server ends the connection, the application rescues `ConnectionFailed` from its next statement, and `COMMIT` reconnects and returns. `TransactionManager#restorable?` is now false while `commit_transaction` commits a transaction that is dirty.
 
+`before_60105_commit_elsewhere`, an interrupt that the application rescues inside the block:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant T as application thread<br/>transaction do
+  participant B1 as backend 1<br/>of the first socket
+  participant B2 as backend 2<br/>of the second
+  Note over T: holds @lock
+  T->>B1: BEGIN, then a write: send_query
+  T->>T: an interrupt in get_result: rescue Exception,<br/>@verified = false, dirty_current_transaction
+  T->>T: the application rescues it, the block returns:<br/>commit_transaction, @stack.pop
+  alt #35;60105 without change B
+    T->>T: commit_db_transaction: restorable? is true<br/>of an empty @stack, skip_verification? is false
+    T--xB1: verify!, active? is false, reconnect!:<br/>@raw_connection.reset
+    T->>B2: configure_connection
+    rect rgb(255, 225, 225)
+      T->>B2: perform_query: COMMIT
+      Note over T,B2: ✗ CommitReachesTransaction: backend 2<br/>has no transaction
+    end
+  else since #35;60105
+    T->>T: @committing_dirty = transaction.dirty?,<br/>which is true
+    T->>T: commit_db_transaction: restorable? is false,<br/>skip_verification? is true
+    T->>B1: perform_query: discard_results<br/>waits for the write, COMMIT
+    T->>T: ensure: @committing_dirty = false
+  end
+```
+
 **Change D.** `reap` removes a connection when `active?` is false, on the assumption that it is dead, and nothing closed the socket of a live one (`before_60105_leak`). `reap` now calls `disconnect!` on a connection it removes.
+
+`before_60105_leak`, a thread killed while `configure_connection` waits for its query:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant T as client thread<br/>lease_connection, reconnect!
+  participant R as reaper thread<br/>ConnectionPool#35;reap
+  participant B as backend<br/>on the server
+  Note over T: holds @lock
+  T->>B: attempt_configure_connection:<br/>configure_connection, send_query
+  T->>T: Thread#35;kill in get_result: no rescue runs,<br/>the thread ends, and owns the connection
+  Note over R: holds @reaper_lock and the monitor
+  R->>R: conn.in_use? and !conn.owner.alive?:<br/>conn.steal!
+  Note over R: holds @reaper_lock
+  R->>R: conn.active? is false:<br/>query_in_progress?
+  alt #35;60105 without change D
+    rect rgb(255, 225, 225)
+      R->>R: remove conn, and nothing else
+      Note over R,B: ✗ NoLeakedSocket: the socket is open
+    end
+  else since #35;60105
+    R->>R: remove conn
+    R->>B: conn.disconnect!: @raw_connection.close
+  end
+```
 
 The merge changes `activerecord/lib` exactly as the pull request's head `873ed8c533f6` did, and the three changes have the shapes of the model's switches.
 
 **Change C, #60545.** `RealTransaction#materialize!` sends `BEGIN` and then sets `@materialized`. An interrupt between the two left a transaction on the server that `rollback` skipped, since it was not `materialized?` (`before_60545`). The connection went back to the pool inside a transaction: the next request's statements ran in it and were never committed, and its locks stayed until something reset the connection. `materialize!` now records that its `BEGIN` was sent, clears that when `BEGIN` raises a `StandardError`, and `rollback` and `commit` send their statement when either flag is set.
 
+`before_60545`, an interrupt once the reply of `BEGIN` is read:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant T as application thread<br/>transaction do, then the next request
+  participant B as backend<br/>on the server
+  Note over T: holds @lock
+  T->>B: materialize_transactions, RealTransaction#35;materialize!:<br/>begin_db_transaction, BEGIN
+  B-->>T: its result
+  T->>T: an interrupt before super<br/>sets @materialized = true
+  T->>T: within_new_transaction: rescue Exception,<br/>rollback_transaction
+  alt before #35;60545
+    T->>T: RealTransaction#35;rollback: materialized? is false,<br/>no rollback_db_transaction
+    Note over T: holds no lock
+    T->>T: release_connection: checkin conn,<br/>and the checkout of the next request
+    Note over T: holds @lock
+    rect rgb(255, 225, 225)
+      T->>B: a query outside any transaction block:<br/>perform_query
+      Note over T,B: ✗ NoStrayTransaction: it runs in<br/>the transaction of that BEGIN
+    end
+  else since #35;60545
+    T->>T: RealTransaction#35;rollback: materialized? is false,<br/>@begin_sent is true
+    T->>B: rollback_db_transaction: ROLLBACK
+  end
+```
+
 An interrupt while the reply of `BEGIN` is on its way was the same finding before #60105, and #60105 fixed it without C: the connection goes back to the pool with a command in progress, so its next use reconnects, and the backend that got the `BEGIN` ends when the socket closes. With interrupts only at that step the model holds `NoStrayTransaction` without C on `bd1d29a32690` and not before #60105 (checked once, with a guard on `Interrupt` that is not committed).
 
 With three interrupts C is not enough (`main_three_interrupts_begin`): one after `BEGIN`, one in the rollback, and one in `throw_away!` before it closes anything. The design for a connection that was thrown away covers the third (`thrown_away_three_interrupts`).
+
+`main_three_interrupts_begin`, on current main:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant T as application thread<br/>transaction do, then the next request
+  participant B as backend<br/>on the server
+  Note over T: holds @lock
+  T->>B: RealTransaction#35;materialize!: @begin_sent = true,<br/>begin_db_transaction, BEGIN
+  B-->>T: its result
+  T->>T: interrupt 1, before @materialized = true:<br/>rescue Exception, rollback_transaction
+  T->>T: interrupt 2, in RealTransaction#35;rollback before<br/>its ROLLBACK is sent: ensure, @stack.pop
+  T->>T: the ensure of within_new_transaction:<br/>@connection.throw_away!
+  T->>T: interrupt 3, in throw_away!<br/>before pool.remove self
+  Note over T: holds no lock
+  T->>T: release_connection: checkin conn,<br/>and the checkout of the next request
+  Note over T: holds @lock
+  rect rgb(255, 225, 225)
+    T->>B: a query outside any transaction block:<br/>perform_query
+    Note over T,B: ✗ NoStrayTransaction: it runs in<br/>the transaction of that BEGIN
+  end
+```
 
 ### #60561: a second interrupt kept the transaction clean, and its `COMMIT` reconnected
 
@@ -199,6 +499,7 @@ With three interrupts C is not enough (`main_three_interrupts_begin`): one after
 
 ```mermaid
 sequenceDiagram
+    autonumber
     participant App as Application thread
     participant TM as TransactionManager
     participant Ad as PostgreSQLAdapter
@@ -215,8 +516,10 @@ sequenceDiagram
     TM->>Ad: commit_db_transaction
     Ad->>Ad: restorable? is true and query_in_progress? is true, so verify! and reconnect!
     Ad-xB1: reset closes the socket, the INSERT runs on and rolls back
-    Ad->>B2: COMMIT on a connection that has no transaction
-    Note over Ad,B2: BROKEN: COMMIT succeeds, the block returns, nothing is committed
+    rect rgb(255, 225, 225)
+        Ad->>B2: COMMIT on a connection that has no transaction
+        Note over Ad,B2: ✗ CommitReachesTransaction: COMMIT succeeds,<br/>the block returns, nothing is committed
+    end
 ```
 
 **The fix**, merged as `2a215b2ee499` with the shape the model checked (`FixB = "in_flight"`). `@committing_dirty` is also true when the transaction is materialized and the connection has a query in progress: an abandoned query is the one way a transaction that sent a statement stays clean. `query_in_progress?` is now a method of every adapter, false unless the adapter knows better, so on MySQL B is what it was. The `COMMIT` goes to the old connection: it waits for the statement and commits, as before #60105. The pull request also documents `statement_timeout` as what bounds a query that an interrupt abandoned.
@@ -225,6 +528,7 @@ sequenceDiagram
 
 ```mermaid
 sequenceDiagram
+    autonumber
     participant TM as TransactionManager
     participant Ad as PostgreSQLAdapter
     participant PG as PostgreSQL
@@ -242,6 +546,7 @@ and after:
 
 ```mermaid
 sequenceDiagram
+    autonumber
     participant TM as TransactionManager
     participant Ad as PostgreSQLAdapter
     participant PG as PostgreSQL
@@ -267,6 +572,7 @@ An interrupt inside the fix has nothing to break: it is one assignment, and the 
 
 ```mermaid
 sequenceDiagram
+    autonumber
     participant App as Application thread
     participant Ad as Adapter
     participant TM as TransactionManager of the block
@@ -279,8 +585,10 @@ sequenceDiagram
     Ad->>Ad: reset_transaction sets the block's manager aside
     Ad-xPG: configure_connection fails, the server ends the backend or an interrupt arrives
     Ad->>Ad: rescue in reset_transaction puts the block's manager back
-    Ad->>Ad: rescue Exception in attempt_configure_connection calls disconnect!
-    Note over Ad,TM: BROKEN: disconnect! does reset_transaction, @transaction_manager is a new, empty one
+    rect rgb(255, 225, 225)
+        Ad->>Ad: rescue Exception in attempt_configure_connection calls disconnect!
+        Note over Ad,TM: ✗ NoAutocommit: disconnect! does reset_transaction,<br/>@transaction_manager is a new, empty one
+    end
     App->>Ad: the block rescues the error, execute(INSERT 2)
     Ad->>PG: no open transaction, so connect and INSERT 2 with no BEGIN, committed at once
     App->>TM: raise ActiveRecord::Rollback, rollback of a transaction that sent nothing undoes nothing
@@ -294,8 +602,9 @@ The rescue is two assignments, and an interrupt before the first would lose the 
 
 ```mermaid
 sequenceDiagram
+    autonumber
     participant Cal as verify!
-    participant Ad as Adapter#reconnect!
+    participant Ad as Adapter#35;reconnect!
     participant ACC as attempt_configure_connection
     participant PG as PostgreSQL
     Note over Cal,ACC: holds the adapter's @lock, no interrupt mask
@@ -312,8 +621,9 @@ and after:
 
 ```mermaid
 sequenceDiagram
+    autonumber
     participant Cal as verify!
-    participant Ad as Adapter#reconnect!
+    participant Ad as Adapter#35;reconnect!
     participant KT as keep_transactions_on_failure
     participant ACC as attempt_configure_connection
     participant PG as PostgreSQL
@@ -340,6 +650,56 @@ sequenceDiagram
 
 `main_backends`, `main_orphan_lock`: `reconnect` is `PG::Connection#reset`, which closes the socket and leaves the statement running. That is one orphaned backend for each timeout, whose lock the next statement waits for, and whose write lands after a later one.
 
+`main_orphan_lock`, two requests of one thread, a write each:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant T as client thread<br/>with_connection, twice
+  participant B1 as backend 1<br/>of the first socket
+  participant B2 as backend 2<br/>of the second
+  Note over T: holds @lock
+  T->>B1: perform_query: send_query, the first write
+  T->>T: an interrupt in get_result: rescue Exception,<br/>@verified = false
+  Note over T: holds no lock
+  T->>T: release_connection: checkin conn,<br/>and the checkout of the next request
+  Note over T: holds @lock
+  T->>T: ensure_connection_ready: skip_verification? is false,<br/>verify!, active? is false, reconnect!
+  T--xB1: reconnect: @raw_connection.reset
+  T->>B2: configure_connection
+  B1->>B1: the first write goes on,<br/>and takes the lock of its row
+  rect rgb(255, 225, 225)
+    T->>B2: perform_query: send_query, the second write,<br/>which waits for that lock
+    Note over T,B2: ✗ OrphanNeverBlocks: backend 1 has no client
+  end
+```
+
+`main_backends`, where the reconnect is that of `preconnect`:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant T as client thread<br/>with_connection
+  participant R as reaper thread<br/>ConnectionPool#35;preconnect
+  participant B1 as backend 1<br/>of the first socket
+  participant B2 as backend 2<br/>of the second
+  Note over T: holds @lock
+  T->>B1: perform_query: send_query
+  T->>T: an interrupt in get_result: rescue Exception,<br/>@verified = false
+  Note over T: checkin: holds @lock and the monitor
+  T->>T: conn.expire, @available.add conn
+  Note over T: holds no lock
+  Note over R: holds @reaper_lock and the monitor
+  R->>R: checkout_for_maintenance:<br/>@maintaining += 1, conn.lease
+  Note over R: holds @reaper_lock and @lock
+  R->>R: conn.connect!: verify!, active? is false,<br/>reconnect!(restore_transactions: true)
+  rect rgb(255, 225, 225)
+    R--xB1: reconnect: @raw_connection.reset
+    R->>B2: @raw_connection.reset: its new socket
+    Note over R,B2: ✗ BackendsBounded: two backends<br/>for a pool of one connection
+  end
+```
+
 This is where main is worse than before #60105. Before it, the next request waited for the abandoned statement on its own connection, and an orphan needed `flush` to close an idle connection first (`before_60105_no_flush` holds). Now the next request gets a new connection at once, and the old backend goes on, with its locks, until the statement ends (`main_no_flush_orphan`). `statement_timeout` on the server bounds that, as the documentation of `PostgreSQLAdapter` says since #60561; nothing in Rails does.
 
 Change D adds no orphan: before it `reap` dropped the adapter and the garbage collector closed the socket later, which leaves the same backend running.
@@ -357,9 +717,97 @@ Change D adds no orphan: before it `reap` dropped the adapter and the garbage co
 
 `main_leak`: the rollback of an inner block raises, so `throw_away!` removes the connection from the pool and closes it. The exception goes on to the outer block, whose `ROLLBACK` connects the connection again, since the new `TransactionManager` is empty and so restorable. The pool does not have the connection any more, and nothing closes that socket.
 
+The outer rollback that connects again, on current main, with an interrupt in the rollback of the inner block and none inside `throw_away!`. This is not the trace of `main_leak` as it is committed, which is the shorter one below; it takes a guard that allows no interrupt inside `throw_away!`, run once:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant App as application thread<br/>transaction do
+  participant TM as TransactionManager
+  participant Ad as AbstractAdapter
+  participant Pool as ConnectionPool
+  participant PG as PostgreSQL
+  Note over App: holds @lock, for the whole outer block
+  App->>Ad: outer transaction, INSERT, then an inner<br/>transaction(requires_new: true) raises
+  TM->>Ad: rollback_transaction of the savepoint
+  Note over TM,Ad: an interrupt arrives in that rollback,<br/>the inner transaction is not completed
+  TM->>Ad: ensure of within_new_transaction calls throw_away!
+  Ad->>Pool: remove(self), under the pool's monitor
+  Ad->>PG: disconnect! does reset_transaction (a new, empty manager)<br/>and closes the socket
+  TM->>Ad: the exception reaches the outer block,<br/>rollback_db_transaction
+  Ad->>Ad: not connected, and the empty manager<br/>is restorable, so connect!
+  rect rgb(255, 225, 225)
+    Ad->>PG: reconnect! opens a new socket
+    Note over Ad,PG: ✗ NoLeakedSocket: the pool does not have this connection,<br/>nothing will close the socket
+  end
+  Ad->>PG: ROLLBACK on a connection that has no transaction
+  App->>Pool: with_connection finishes, its lease was cleared<br/>by remove, no checkin
+```
+
 An interrupt inside `throw_away!`, between `pool.remove` and `close`, does the same. And an application that rescues around the inner block goes on, on that connection, outside any transaction (`fixed_thrown`).
 
+`main_leak`, a `Thread#kill` and then an interrupt:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant T as application thread<br/>transaction do
+  participant P as ConnectionPool
+  participant B as backend<br/>on the server
+  Note over T: holds @lock
+  T->>B: BEGIN and a write
+  T->>T: Thread#35;kill inside commit_transaction,<br/>before COMMIT is sent: no rescue runs
+  T->>T: the ensure of within_new_transaction: the transaction<br/>is not completed, @connection.throw_away!
+  T->>P: pool.remove self
+  rect rgb(255, 225, 225)
+    T->>T: an interrupt before disconnect!
+    Note over T,B: ✗ NoLeakedSocket: the pool does not have<br/>the connection, and its socket is open
+  end
+```
+
 **The design** (`thrown_away`, `designs.diff`). `throw_away!` marks the adapter, and `reconnect!` raises `ConnectionNotEstablished` for one that is marked. `rollback_db_transaction` already takes that for a rollback, so the outer block ends as before; a statement of an application that rescued raises it. The pinned connection is not marked: the pool keeps it after `remove`, and it has to connect again.
+
+**Before the design,** `throw_away!` and the outer rollback. An interrupt can arrive between any two steps.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant TM as TransactionManager<br/>within_new_transaction
+  participant Ad as AbstractAdapter<br/>throw_away!
+  participant Pool as ConnectionPool
+  participant PG as PostgreSQL
+  Note over TM,Ad: holds @lock
+  TM->>Ad: throw_away!
+  Ad->>Pool: remove(self)
+  Ad->>PG: disconnect! closes the socket
+  TM->>Ad: outer rollback_db_transaction
+  Ad->>Ad: ensure_connection_ready, connect!, reconnect!
+  rect rgb(255, 225, 225)
+    Ad->>PG: connect, then ROLLBACK
+    Note over Ad,PG: ✗ NoLeakedSocket
+  end
+```
+
+**With the design:**
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant TM as TransactionManager<br/>within_new_transaction
+  participant Ad as AbstractAdapter<br/>throw_away!
+  participant Pool as ConnectionPool
+  participant PG as PostgreSQL
+  Note over TM,Ad: holds @lock
+  TM->>Ad: throw_away!
+  Ad->>Ad: Thread.handle_interrupt(Object => :never)<br/>for all three steps
+  Ad->>Pool: remove(self)
+  Ad->>Ad: @thrown_away = true unless pinned
+  Ad->>PG: disconnect! closes the socket
+  Ad->>Ad: the mask stops, a deferred interrupt is raised here
+  TM->>Ad: outer rollback_db_transaction
+  Ad->>Ad: ensure_connection_ready, connect!,<br/>reconnect! sees @thrown_away
+  Ad--xTM: ConnectionNotEstablished, which rollback_db_transaction<br/>rescues as a rollback, and no socket is opened
+```
 
 **An interrupt inside the fix.** No order of the three steps survives one. With `pool.remove`, the mark, `disconnect!`, an interrupt after the first leaves a connected connection that no pool has (`thrown_away_remove_first`). With `disconnect!`, `pool.remove`, the mark, one before the mark lets the outer rollback connect it again (`thrown_away_mark_last`). Invalidating the outer transactions instead of marking does not cover the interrupt inside `throw_away!` either (`thrown_away_invalidate_only`).
 
@@ -368,6 +816,24 @@ So `throw_away!` runs with interrupts deferred, all of it or none. `NoLeakedSock
 ### Inside a transaction, the next statement waits
 
 `main_waits_in_tx`, `fixed_waits_in_tx`: inside a transaction, after a rescued timeout, the next statement waits for the abandoned one, as before #60105. It cannot reconnect, and a cancel would abort the transaction.
+
+`main_waits_in_tx`:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant T as application thread<br/>transaction do
+  participant B as backend<br/>on the server
+  Note over T: holds @lock
+  T->>B: BEGIN, then a write: send_query
+  T->>T: an interrupt in get_result: rescue Exception,<br/>@verified = false, dirty_current_transaction
+  T->>T: the application rescues it inside the block,<br/>and sends its next statement
+  T->>T: ensure_connection_ready: restorable? is false,<br/>skip_verification? is true
+  rect rgb(255, 225, 225)
+    T->>B: perform_query: raw_connection.discard_results<br/>waits for the abandoned write
+    Note over T,B: ✗ NoWaitInTx
+  end
+```
 
 With change B the block then commits what it wrote, the abandoned statement included, if that statement succeeds. If it fails, PostgreSQL has aborted the transaction and answers the `COMMIT` with a rollback: the block returns and nothing is committed, as after any `StandardError` rescued inside a block. `CommitMeansCommitted` does not cover that: in the model an abandoned write fails only in a transaction that was aborted already.
 
