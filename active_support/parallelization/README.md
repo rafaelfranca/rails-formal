@@ -298,6 +298,15 @@ The last four check `Accounted`, `NoLateResult`, `StopsEarlyOrClosed`, `EarlyFai
 
 The configurations with every fault at once, without and with work stealing, hold as well. They were checked once with manyan and are not in `bin/check` for their size: 2.2 and 7.0 million states for `reports`, 2.4 and 7.7 for `reports_late`, 1.5 and 4.8 for `reports_no_stop`.
 
+
+### Checked once, not in `bin/check`
+
+These have more than a million states, so they are not in `bin/check`. Each was checked once with manyan when it was moved out; the tables above say what each checks.
+
+| Configuration | Result |
+|---|---|
+| `early_stop_stealing` | holds, 1,087,204 states |
+
 ## Open findings
 
 ### With work stealing, a worker whose `parallelize_setup` raised may record no result

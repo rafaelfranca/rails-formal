@@ -25,7 +25,7 @@ Ten findings of this model are fixed, the first eight found when it described `5
 | A `reset!` that raises leaves the reaping thread owning the dead thread's connection | `before_fb13445` | [fb134455f47](https://github.com/rails/rails/commit/fb134455f47) | |
 | A nested pin installs a new lock while a thread is inside the old one | `before_9dbbff9` | [9dbbff98885](https://github.com/rails/rails/commit/9dbbff98885) | |
 
-Four are open:
+Five are open:
 
 | Finding | Configuration | Ruby test |
 |---|---|---|
@@ -33,6 +33,7 @@ Four are open:
 | An abandoned fiber keeps its connection | `fibers_abandoned` | `fiber_isolation_test.rb` |
 | A checkout that was connecting when the pool is discarded gets a connection nobody owns | `discard_during_connect` | `discard_during_connect_test.rb` |
 | A checkout waiting for a connection under maintenance is not woken by a failed connect | `faults_maintenance` | none |
+| A checkout waiting for a full pool is not woken when `remove` makes room during maintenance that then stalls | `stalled_59172_waiter`, `stalled_deadline_waiter` | `stalled_maintenance_test.rb` |
 
 ## The model
 
@@ -238,6 +239,7 @@ sequenceDiagram
 | `MkReserve`, `MkConnect`, `MkCheckin` | `#bulk_make_new_connections`, called by `#remove` and `#with_new_connections_blocked` |
 | `RStart`, `Flush`, `Prepopulate`, `RUnlock` | the reaper thread: `pool.reaper_lock { pool.reap; pool.flush; pool.prepopulate; ... }` |
 | `WStart`, `MPick`, `MReturn` | `#sequential_maintenance` behind `#retire_old_connections`, `#keep_alive` and `#preconnect`: `#checkout_for_maintenance`, the work outside the monitor, `#return_from_maintenance`. An executor thread runs it (`Workers`), or the reaper thread itself (`SyncMaint`) |
+| `MStall`, `MStallG` | time passes: a maintenance has run for `checkout_timeout`, or for what a group operation has left of its own (`Stalls`) |
 | `Bg` | `#try_to_queue_for_background_connection` |
 | `Pin`, `NestedPin`, `UnpinA`, `Unpinned` | `#pin_connection!` (which puts the connection back into `@connections` when it is not there) and `#unpin_connection!` with `@pinned_connections_depth`, and the `checkin` of the last unpin |
 | `PinLock`, `PinEnter` | the loop of `#checkout` while a connection is pinned: `lock.synchronize` on the lock it read, then `synchronize`, the check that the connection and that lock are still the pinned ones, and `connection.verify`, which may take the pinned connection's lock. Before #58490, `@pinned_connection.verify` without that check |
@@ -257,6 +259,7 @@ sequenceDiagram
 | `owner`, `lease`, `stale` | `AbstractAdapter#owner`, `Lease#connection`, `Lease#terminated?` |
 | `nowConnecting`, `blocking`, `reaperLock` | `@now_connecting`, `@threads_blocking_new_connections`, `@reaper_lock` |
 | `maintaining`, `pinned`, `collected` | `@maintaining`, `@pinned_connection`, `collected_conns.size` |
+| `stl`, `gstl`, `snap`, `bgp` | with `SkipStalled`: the maintenance that has run for `checkout_timeout`, and for the limit a group operation passes; `upcoming` of a thread that waits behind maintenance; and where its checkout goes on when that wait runs out |
 | `plock`, `depth`, `discarded`, `pdisc` | who is inside `@pinned_connection.lock`, `@pinned_connections_depth`, `discarded?`, and the local `pinned_connection` a group operation still has to disconnect |
 | `rlock` | with `Repin`, whether the lock a checkout read is that of the current pin, or of one that ended since |
 | `bgw` | the threads that wait in `#try_to_queue_for_background_connection` |
@@ -270,6 +273,8 @@ sequenceDiagram
 | `LeaseRecorded`, `NoLeak`, `IdleIsAvailable`, `AvailIsIdle`, `Capacity` | no lost connections: the pool knows what each thread holds, a thread that is done owns nothing, an unused connection can be checked out, and the pool never exceeds its maximum. The first two exempt the pinned connection |
 | `CheckoutEnds` | a temporal property: every checkout ends, with a connection or with `ConnectionTimeoutError`. It assumes fairness (`FairSpec`): a thread that can take a step of its checkout takes it, and a thread that keeps going back to wait reaches its timeout |
 | `NoStrandedWaiter` | a thread waits for its timeout only when the pool could not serve it: in every state where all other threads are at rest, a waiting thread sees a full pool with nothing available |
+| `NoWaiterBehindStalled` | the same when the only maintenance left has run for `checkout_timeout` (#58990): the waiting thread sees a full pool with nothing available. With `SkipStalled` a thread that waits behind maintenance is not counted: that wait runs out by itself, into `try_to_checkout_new_connection` |
+| `NoTimeoutWithRoom` | a property of steps: no checkout raises `ConnectionTimeoutError` while the pool has room for a connection it could establish |
 | `NoPoolError` | `lease`, `expire` and `steal!` never raise |
 | `MaintainingCounts` | `@maintaining` is the number of connections under maintenance |
 | `PinnedHeld` | the pinned connection is in use and never in the queue |
@@ -329,6 +334,103 @@ Two things the model shows about group operations on a pinned pool, which no Rub
 | `discard_during_connect` | `discard`, `CheckoutReturnsLeased` only | violated in 6 states |
 | `faults_maintenance` | connects that raise with an executor thread doing maintenance, `NoStrandedWaiter` only | violated in 26 states |
 
+### rails/rails#59172, which is open
+
+[#59172](https://github.com/rails/rails/pull/59172), as `5b8127060d0c` on `49f86d702664`, for [#58990](https://github.com/rails/rails/issues/58990): `@maintaining` maps each connection under maintenance to the time it started, and one that has run for `checkout_timeout` counts as stalled. `try_to_queue_for_background_connection`, `remove` and `flush` leave it out, the wait behind maintenance lasts until the newest maintenance it counted is stalled, and then the checkout goes on to `try_to_checkout_new_connection` instead of raising. `SkipStalled` is that design, and `Stalls` lets maintenance run that long.
+
+The model has no clock. `stl` holds the maintenance that has run for `checkout_timeout`, which `MStall` adds to at any moment while the work is outside the monitor, and `return_from_maintenance` takes out. A thread that starts to wait behind maintenance keeps the set it counted (`snap`), and its wait runs out only once all of it is stalled or returned. A group operation passes what is left of its own timeout as the limit, so it has a set of its own (`gstl`).
+
+`try_to_queue_for_background_connection` before, on `49f86d702664`, with a maintenance that does not return:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant A as checkout thread<br/>acquire_connection
+  participant X as executor thread<br/>sequential_maintenance
+  participant S as server
+  Note over X: holds the monitor
+  X->>X: checkout_for_maintenance: @maintaining += 1
+  Note over X: holds no lock
+  X->>S: conn.connect!, which the server<br/>does not answer
+  Note over A: holds the monitor
+  A->>A: @available.poll is nil
+  A->>A: try_to_queue_for_background_connection:<br/>@maintaining > @available.num_waiting
+  A->>A: @available.poll(checkout_timeout): @cond.wait
+  rect rgb(255, 225, 225)
+    A->>A: checkout_timeout later: wait_poll raises<br/>ConnectionTimeoutError, out of acquire_connection
+    Note over A,X: the pool has room: try_to_checkout_new_connection<br/>is never reached
+  end
+```
+
+And with #59172:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant A as checkout thread<br/>acquire_connection
+  participant X as executor thread<br/>sequential_maintenance
+  participant S as server
+  Note over X: holds the monitor
+  X->>X: checkout_for_maintenance:<br/>@maintaining[conn] = clock_gettime
+  Note over X: holds no lock
+  X->>S: conn.connect!, which the server<br/>does not answer
+  A->>A: return if @maintaining.empty?,<br/>read without the monitor
+  Note over A: holds the monitor
+  A->>A: now = clock_gettime
+  A->>A: upcoming = upcoming_maintenance(checkout_timeout, now):<br/>the start times with now - started_at < checkout_timeout
+  A->>A: return unless upcoming.size > @available.num_waiting
+  A->>A: @available.poll(upcoming.max + checkout_timeout - now):<br/>@cond.wait, at most checkout_timeout
+  A->>A: the newest of upcoming is stalled now: wait_poll raises,<br/>rescue ConnectionTimeoutError, nil
+  Note over A: holds no lock
+  A->>A: try_to_checkout_new_connection:<br/>the pool has room, @now_connecting += 1, new_connection
+  Note over X: holds the monitor, whenever connect! returns
+  X->>X: return_from_maintenance: @available.add_back(conn),<br/>ensure @maintaining.delete(conn)
+```
+
+| Configuration | Meaning | Result |
+|---|---|---|
+| `stalled_59172`, `stalled_59172_flush_zero` | `maintenance` with the design and maintenance that stalls, and the same with `flush(0)` at any time: every invariant of `maintenance`, and `NoTimeoutWithRoom` | hold, 4,607,030 and 4,984,373 states |
+| `stalled_59172_checkout_ends` | two clients and an executor thread under `FairSpec`, where a maintenance may never return: `CheckoutEnds` | holds, 576,408 states |
+| `stalled`, `stalled_raises` | main: `NoWaiterBehindStalled`, and `NoTimeoutWithRoom` | violated in 15 and 15 states |
+| `stalled_59172_waiter`, `stalled_deadline_waiter` | `NoWaiterBehindStalled` with the design, and with one deadline | violated in 35 and 35 states |
+| `stalled_deadline`, `stalled_deadline_flush_zero`, `stalled_deadline_checkout_ends` | the three of the design with `OneDeadline` | hold, 4,859,128, 5,233,997 and 611,496 states |
+| `stalled_wake`, `stalled_wake_flush_zero` | the design with `OneDeadline` and `WakeOnRemove`: every invariant, `NoWaiterBehindStalled` and `NoTimeoutWithRoom` | hold, 4,857,036 and 5,232,385 states |
+| `stalled_wake_faults` | the same with connects that raise: `NoWaiterBehindStalled`, `Capacity` and `NoTimeoutWithRoom` | holds, 6,207,460 states |
+| `stalled_wake_checkout_ends` | `stalled_deadline_checkout_ends` with `WakeOnRemove` | holds, 611,240 states |
+
+What the design changes and what it leaves:
+
+- **The checkout of #58990 ends with a connection.** On main the traces of `stalled` and `stalled_raises` are the issue itself: a thread waits behind a maintenance that does not return, in a pool with room, and raises. With the design that wait runs out into `try_to_checkout_new_connection`, and no checkout raises while the pool has room for a connection it could establish (`NoTimeoutWithRoom`). The wait still lasts up to `checkout_timeout`: with the design `NoWaiterBehindStalled` does not count a thread that waits behind maintenance, since that wait runs out by itself.
+- **The pool keeps its size** (`Capacity`), also when the stalled maintenance returns: its connection never left `@connections`, so the checkout that went past it counted it.
+- **A maintenance that counts as stalled and then returns** puts its connection in the queue and signals, as before. Whoever stopped counting it loses nothing: `remove` and `flush` made a connection for the waiting thread instead, within `max_connections`.
+- **What is left** is the trace of `stalled_59172_waiter`, which is on main too and is not the wait of #58990: see the open finding below.
+- **`faults_maintenance` is unchanged by it.** With the design and connects that raise, `NoStrandedWaiter` is still violated.
+
+Read from the code, not a result of the model, which has no clock: on a full pool a checkout can wait up to three times `checkout_timeout` before it raises, behind maintenance at both calls of `try_to_queue_for_background_connection` when a second maintenance starts during the first wait, and then in `try_to_checkout_new_connection`. On main it raised after one. A `disconnect` passes what is left of its own two as the limit of each of the three.
+
+**One deadline for the checkout** (`OneDeadline`, `712e09c2b351` on the review branch of the rails project, in no pull request) brings that back to one: `acquire_connection` reads the clock once, the wait behind maintenance ends at that deadline when it comes before the maintenance is stalled, and the last wait gets what is left. In the model the deadline may pass at any moment of the wait. A checkout whose deadline is spent behind a first stall still goes on to `try_to_checkout_new_connection`, which takes no time when the pool has room, so `NoTimeoutWithRoom` holds. The last wait, with nothing left, evaluates its block before it looks at the time, and establishes a connection when there is room.
+
+**A signal lost to the bias of a group operation,** found by a review of this model and not in it: `Pool.tla` has no counter for `BiasedConditionVariable`. Its `wait` counts the group operation's thread in `@num_waiting_on_real_cond`, and only a signal counts it out. On main a wait that times out raises out of `with_a_bias_for`, which drops the condition. With #59172 the wait behind maintenance times out, is rescued, and the thread stays inside the bias and counted: the next `signal` goes to a condition nobody waits on. `group_bias_test.rb` shows it: a `disconnect` whose wait ran out reaps a dead thread's connection, and that connection stays in the queue, with the `disconnect` and a checkout both waiting, until the `disconnect` gives up. It fails with #59172 and with one deadline, and passes when a wait that timed out counts itself out, as in `designs.diff`, which is against `4aeb4a4d850d` and also has the guard of `WakeOnRemove`.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant G as disconnect thread<br/>ConnectionPool#35;disconnect
+  participant A as checkout thread<br/>ConnectionPool#35;checkout
+  participant Q as @available<br/>BiasedConditionVariable
+  Note over G: holds @reaper_lock, and the monitor<br/>except in @cond.wait
+  G->>Q: try_to_queue_for_background_connection: wait,<br/>@num_waiting_on_real_cond is 1
+  Note over A: holds the monitor, except in @cond.wait
+  A->>Q: try_to_checkout_new_connection(checkout_timeout):<br/>the pool is full, wait on the other condition
+  G->>G: the maintenance counts as stalled: wait_poll raises,<br/>rescue ConnectionTimeoutError, nil.<br/>@num_waiting_on_real_cond is still 1
+  G->>G: acquire_connection goes on: reap,<br/>checkin of a dead thread's connection
+  rect rgb(255, 225, 225)
+    G->>Q: @available.add: signal, to the biased condition,<br/>where nobody waits
+    G->>Q: @available.poll: one connection, one thread waiting,<br/>nil. It waits again
+    Note over G,A: a connection is in the queue,<br/>and both threads wait for one
+  end
+```
+
 ### Replays
 
 | Configuration | The code before | Result |
@@ -351,6 +453,24 @@ Two things the model shows about group operations on a pinned pool, which no Rub
 The replays but `before_58490` have one lock for every pin (`Repin` off), as the model had when they were written, and keep the traces they had.
 
 `before_60257` and `before_60257_spins` have the assumptions of `pinned_group` and the fix of #60258, so that #60257 alone decides them: with its fix both hold, 500,514 states. Without them both violate with the fix as well, through the orphan of #60258, a group operation by another thread keeping the pinned connection, or a pin and an unpin during the `disconnect`.
+
+
+### Checked once, not in `bin/check`
+
+These have more than a million states, so they are not in `bin/check`. Each was checked once with manyan when it was moved out; the tables above say what each checks.
+
+| Configuration | Result |
+|---|---|
+| `faults_checkout_ends` | holds, 1,258,585 states |
+| `flush_zero_checkout_ends` | holds, 1,238,600 states |
+| `forced_maintenance` | holds, 13,035,455 states |
+| `maintenance` | holds, 1,638,363 states |
+| `maintenance_flush_zero` | holds, 1,741,793 states |
+| `pinned_tx_any` | holds, 6,008,743 states |
+| `stalled_59172`, `stalled_59172_flush_zero` | hold, 4,607,030 and 4,984,373 states |
+| `stalled_deadline`, `stalled_deadline_flush_zero` | hold, 4,859,128 and 5,233,997 states |
+| `stalled_wake`, `stalled_wake_flush_zero`, `stalled_wake_faults` | hold, 4,857,036, 5,232,385 and 6,207,460 states |
+| `wide` | holds, 1,134,148 states |
 
 ## Open findings
 
@@ -464,6 +584,75 @@ sequenceDiagram
 ```
 
 #60268 leaves this case and says so. No Ruby test here confirms it.
+
+### A checkout waits for its timeout when `remove` makes room during maintenance that stalls
+
+`stalled`, `stalled_59172_waiter` and `stalled_deadline_waiter`, on main and with [#59172](https://github.com/rails/rails/pull/59172). A thread finds the pool full and is about to wait, in `try_to_checkout_new_connection`. A connection is checked in and goes to maintenance before that thread waits, and the other one is removed, as `throw_away!` and `reap` do. `remove` counts the maintenance as about to serve the waiting thread, so it makes no connection, and nothing wakes that thread though the pool has room now. When the maintenance never returns, a `preconnect` to a server that does not answer, the thread waits for its whole `checkout_timeout`, and establishes a connection only then.
+
+`stalled_maintenance_test.rb` replays it: the checkout takes 1.0 s of its timeout of 1 s on `49f86d702664` and with #59172 on it, and passes on `4aeb4a4d850d`.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant A as checkout thread<br/>ConnectionPool#35;checkout
+  participant B as another thread<br/>checkin, then remove
+  participant X as executor thread<br/>sequential_maintenance
+  participant S as server
+  Note over A: holds the monitor
+  A->>A: try_to_queue_for_background_connection:<br/>@maintaining is empty, nil
+  A->>A: try_to_checkout_new_connection: the pool is full, nil
+  Note over A: holds no lock
+  Note over B: holds the monitor
+  B->>B: checkin(c1): @available.add, @cond.signal<br/>to nobody
+  Note over X: holds the monitor
+  X->>X: checkout_for_maintenance(c1):<br/>@maintaining[c1] = now, conn.lease
+  Note over X: holds no lock
+  X->>S: conn.connect!, which the server<br/>does not answer
+  Note over A: holds the monitor
+  A->>A: try_to_checkout_new_connection(checkout_timeout):<br/>the pool is full, @available.poll(checkout_timeout)<br/>with a block: @cond.wait
+  Note over B: holds the monitor
+  B->>B: remove(c2): @connections.delete,<br/>upcoming_maintenance(@checkout_timeout, now).size is 1
+  rect rgb(255, 225, 225)
+    B->>B: needs_new_connection =<br/>@available.num_waiting > 1, false:<br/>no connection is made, nobody is woken
+    Note over A,X: ✗ NoWaiterBehindStalled: the pool has room,<br/>and its only maintenance does not return
+  end
+  A->>A: checkout_timeout later: the block finds room,<br/>and the thread establishes a connection
+```
+
+On main `stalled` finds the wait of #58990 first, the thread that waits behind the maintenance itself. This trace is the one of `stalled_59172_waiter`, where that wait is gone; in it the thread that holds c2 dies and the reaper removes its connection.
+
+**A design the model holds with** (`WakeOnRemove`, `4aeb4a4d850d` on the review branch of the rails project with a guard added, in no pull request): `remove` wakes the waiting threads when it leaves them to maintenance. One that waits in `try_to_checkout_new_connection` finds room and establishes its own connection, as it does since #60268 after a connect that failed; one that waits behind maintenance goes back to wait, for what is left of its time. `flush` needs no such change: it takes idle connections, which no thread waits with.
+
+```ruby
+# ConnectionPool#remove, on #59172
+upcoming = upcoming_maintenance(@checkout_timeout, Process.clock_gettime(Process::CLOCK_MONOTONIC))
+needs_new_connection = @available.num_waiting > upcoming.size
+@available.wake_all if upcoming.any? && can_establish_new_connection?
+```
+
+The guard is the one #60268 has: while a group operation blocks new connections nobody can use the room, and a broadcast clears the bias that hands the next connection to the group operation first. It is read from the code: the model has no order among the threads a broadcast wakes, and `GroupSignalledFirst` is about signals.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant A as checkout thread<br/>ConnectionPool#35;checkout
+  participant B as another thread<br/>checkin, then remove
+  participant X as executor thread<br/>sequential_maintenance
+  Note over B: holds the monitor
+  B->>B: checkin(c1)
+  Note over X: holds the monitor
+  X->>X: checkout_for_maintenance(c1):<br/>@maintaining[c1] = now
+  Note over A: holds the monitor
+  A->>A: try_to_checkout_new_connection(checkout_timeout):<br/>the pool is full, @cond.wait
+  Note over B: holds the monitor
+  B->>B: remove(c2): upcoming.size is 1,<br/>needs_new_connection is false
+  B->>A: @available.wake_all if upcoming.any?<br/>&& can_establish_new_connection?
+  Note over A: holds the monitor
+  A->>A: wait_poll: any? is false, the block:<br/>can_establish_new_connection? is true
+  A->>A: @now_connecting += 1, then new_connection<br/>outside the monitor
+```
+
+With it `stalled_wake`, `stalled_wake_flush_zero`, `stalled_wake_faults` and `stalled_wake_checkout_ends` hold, and the test passes. The check has teeth: with the wake and with `remove` counting every maintenance again, as before #59172, `stalled_wake` violates `NoWaiterBehindStalled`.
 
 ## Replays
 
@@ -983,7 +1172,12 @@ It passes on main, and fails with `LeaseRecorded` when the fix of 4992df6324f is
 
 - what the forced variants do to the threads they take connections from (only `MaintainingCounts` is checked with them);
 - what tells the three kinds of maintenance apart: which idle connection each picks, and what it does to it;
-- more than one executor thread;
+- more than one executor thread, so more than one maintenance at a time: several that stall can fill the pool, which #59172 leaves to a connect timeout on `preconnect`;
+- time: how long a wait lasts, the order in which two maintenances come to count as stalled, and a clock read that differs between two threads. A maintenance counts as stalled from some moment on, for every thread, until it returns;
+- the read of `@maintaining.empty?` that `try_to_queue_for_background_connection` makes without the monitor: it is one step with the critical section that follows;
+- `SkipStalled` under fiber isolation, with a pinned connection, and with `discard!`;
+- the counter of `BiasedConditionVariable`: a signal always reaches a group operation that waits, and never one that stopped waiting (see `group_bias_test.rb`);
+- that a thread which was woken and goes back to wait keeps its first deadline: in the model the wait behind maintenance lasts until what it counted is stalled or returned, or with `OneDeadline` any time;
 - `checkout_and_verify` failing;
 - statements that take the pinned connection's lock: only `checkout`, `unpin_connection!`, a transaction block and the group operations take it here;
 - a lock for each pin in the replays but `before_58490`;
