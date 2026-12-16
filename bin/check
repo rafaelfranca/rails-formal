@@ -44,10 +44,9 @@ check active_record/pinned_lease PinnedLease before_60182    violation
 check active_record/pinned_lease PinnedLease after_60182     pass
 check active_record/pinned_lease PinnedLease unpin_in_flight violation
 
-# checked once for their size, not here (see active_record/pool/README.md): faults_checkout_ends, wide, flush_zero_checkout_ends, maintenance, maintenance_flush_zero, forced_maintenance, pinned_tx_any, unpin_locked_any, unpin_locked_tx, unpin_locked_tx_any, unpin_atomic_any, unpin_atomic_tx, unpin_atomic_tx_any, stalled_59172, stalled_59172_flush_zero, stalled_deadline, stalled_deadline_flush_zero, stalled_wake, stalled_wake_flush_zero, stalled_wake_faults
+# checked once for their size, not here (see active_record/pool/README.md): checkout_ends, faults_checkout_ends, wide, flush_zero_checkout_ends, maintenance, maintenance_flush_zero, forced_maintenance, pinned_tx_any, unpin_locked_any, unpin_locked_tx, unpin_locked_tx_any, unpin_atomic_any, unpin_atomic_tx, unpin_atomic_tx_any, stalled, stalled_flush_zero, stalled_faults
 # the code as it is
 check active_record/pool Pool main                      pass
-check active_record/pool Pool checkout_ends             pass
 check active_record/pool Pool faults                    pass
 check active_record/pool Pool flush_zero                pass
 check active_record/pool Pool maintenance_sync          pass
@@ -59,6 +58,8 @@ check active_record/pool Pool fibers                    pass
 check active_record/pool Pool group_signalled_first     pass
 check active_record/pool Pool dead_reclaimed            pass
 check active_record/pool Pool discard                   pass
+check active_record/pool Pool stalled_checkout_ends     pass
+check active_record/pool Pool spurious                  pass
 # what is still open in it
 check active_record/pool Pool pinned_unpin_in_flight    violation HolderOwns
 check active_record/pool Pool fibers_abandoned          violation temporal
@@ -68,14 +69,6 @@ check active_record/pool Pool late_unpin                violation GroupWaits
 check active_record/pool Pool late_unpin_deadlock       violation NoLockCycle
 check active_record/pool Pool late_unpin_raises         violation NoPoolError
 check active_record/pool Pool late_unpin_disconnect     violation PinnedDisconnectIsPinned
-check active_record/pool Pool stalled                   violation NoWaiterBehindStalled
-check active_record/pool Pool stalled_raises            violation NoTimeoutWithRoom
-# rails/rails#59172, which is open; one deadline for the checkout on top of it; and remove waking the threads it leaves to maintenance
-check active_record/pool Pool stalled_59172_checkout_ends    pass
-check active_record/pool Pool stalled_59172_waiter           violation NoWaiterBehindStalled
-check active_record/pool Pool stalled_deadline_checkout_ends pass
-check active_record/pool Pool stalled_deadline_waiter        violation NoWaiterBehindStalled
-check active_record/pool Pool stalled_wake_checkout_ends     pass
 # two designs for the late unpin: unpin_connection! takes the reaper lock; or it runs in one critical section, and a group operation keeps the monitor from its last look to the end of its block
 check active_record/pool Pool unpin_locked              pass
 check active_record/pool Pool unpin_atomic              pass
@@ -94,6 +87,12 @@ check active_record/pool Pool before_60262              violation NoLockCycle
 check active_record/pool Pool before_60263              violation NoReaperLockCycle
 check active_record/pool Pool before_60268              violation NoStrandedWaiter
 check active_record/pool Pool before_58490              violation NoLockCycle
+check active_record/pool Pool before_59172              violation NoWaiterBehindStalled
+check active_record/pool Pool before_59172_raises       violation NoTimeoutWithRoom
+check active_record/pool Pool before_59172_lost_signal  violation NoLostSignal
+check active_record/pool Pool before_59172_spurious     violation NoLostSignal
+check active_record/pool Pool before_59172_signal_to_nobody violation NoSignalToNobody
+check active_record/pool Pool before_60610              violation NoWaiterBehindStalled
 
 # the code as it is
 check active_record/adapter Adapter main                        pass
@@ -146,7 +145,7 @@ check active_record/adapter Adapter before_60562                violation NoAuto
 check active_record/adapter Adapter before_60564                violation NoAutocommit
 check active_record/adapter Adapter before_60593                violation NoInternalError
 
-# checked once for their size, not here (see active_record/interrupt/README.md): main_four_interrupts, pool_main, pool_stalled_main, pool_stalled_fixed, stalled_cancel_on_reconnect, stalled_59172, main_three_interrupts, main_four_interrupts_clean
+# checked once for their size, not here (see active_record/interrupt/README.md): main_four_interrupts, pool_main, pool_stalled_fixed, stalled_cancel_on_reconnect, stalled_main, main_three_interrupts, main_four_interrupts_clean
 # rails/rails 8b2071180a6a, where an interrupt can abandon a query: the code as it is
 check active_record/interrupt Interrupt main                                    pass
 check active_record/interrupt Interrupt main_two_interrupts                     pass
@@ -165,12 +164,9 @@ check active_record/interrupt Interrupt pool_main_backends                      
 check active_record/interrupt Interrupt main_no_flush_orphan                    violation NoOrphan
 check active_record/interrupt Interrupt main_no_flush_backends                  violation BackendsBounded
 check active_record/interrupt Interrupt main_no_flush_orphan_lock               violation OrphanNeverBlocks
-# open on main: a server that stops answering, and four interrupts around a COMMIT, which lose nothing more
-check active_record/interrupt Interrupt stalled_main                            violation NoCheckoutBehindStall
-check active_record/interrupt Interrupt stalled_main_raises                     violation NoTimeoutBehindStall
+# open on main: a server that stops answering, where the wait is bounded since rails/rails#59172, and four interrupts around a COMMIT, which lose nothing more
+check active_record/interrupt Interrupt stalled_main_waits                      violation NoCheckoutBehindStall
 check active_record/interrupt Interrupt main_four_interrupts_commit             violation CommitReachesTransaction
-# rails/rails#59172, which is open: the wait stays, and no longer raises
-check active_record/interrupt Interrupt stalled_59172_waits                     violation NoCheckoutBehindStall
 # replays: before rails/rails#60105, and it without one of the changes it merged with
 check active_record/interrupt Interrupt before_60105                            violation NoWaitOutsideTx
 check active_record/interrupt Interrupt before_60105_starved                    violation NoCheckoutBehindAbandoned
@@ -196,6 +192,9 @@ check active_record/interrupt Interrupt before_60564_rescues_thrown             
 check active_record/interrupt Interrupt before_60594                            violation NoStrayTransaction
 check active_record/interrupt Interrupt before_60594_three_interrupts           violation NoStrayTransaction
 check active_record/interrupt Interrupt exception_mask                          violation CheckedInClean
+# replays: before rails/rails#59172, a checkout behind a preconnect that the server does not answer, and its ConnectionTimeoutError
+check active_record/interrupt Interrupt before_59172                            violation NoCheckoutBehindStall
+check active_record/interrupt Interrupt before_59172_raises                     violation NoTimeoutBehindStall
 # replay: before rails/rails#60598, a savepoint that an interrupt left on the stack, which the outer block commits in place of its own transaction
 check active_record/interrupt Interrupt before_60598                            violation CommitMeansCommitted
 # #60562 on the cancel that is left out, and the shapes of it that do not hold

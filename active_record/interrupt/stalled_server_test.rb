@@ -10,8 +10,8 @@
 #
 #   PGDATABASE=activerecord_unittest bin/test test/cases/stalled_server_test.rb
 #
-# The first fails on 49f86d702664 (main) and before rails/rails#60105: it is
-# open. It passes with rails/rails#59172 on main (5b8127060d0c).
+# The first is the replay of rails/rails#59172: it fails on the first parent
+# of its merge (aad9b0aff4c7) and passes on the merge (bf7957a6acc4).
 # The second passes on both. It fails once disconnect! sends a cancel
 # request before it closes the socket, also with the one bounded at one
 # second that rails/rails#60105 had at 6ad658931228: the test allows less.

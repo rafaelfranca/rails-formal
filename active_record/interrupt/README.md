@@ -1,8 +1,8 @@
 # `active_record/interrupt`
 
-A query abandoned by an exception that is not a `StandardError`: `Timeout.timeout`, `Thread#raise`, a fiber scheduler's cancel, `Thread#kill`. The model covers `AbstractAdapter`, `PostgreSQLAdapter` and `ConnectionPool` as of rails/rails `8b2071180a6a`, together with the server's side of each connection.
+A query abandoned by an exception that is not a `StandardError`: `Timeout.timeout`, `Thread#raise`, a fiber scheduler's cancel, `Thread#kill`. The model covers `AbstractAdapter` and `PostgreSQLAdapter` as of rails/rails `8b2071180a6a` and `ConnectionPool` as of `bf7957a6acc4`, together with the server's side of each connection. Between the two, [#60597](https://github.com/rails/rails/pull/60597) changed `within_new_transaction`; it is in the adapter model and not in this one.
 
-[rails/rails#60066](https://github.com/rails/rails/issues/60066) is the bug. [#60105](https://github.com/rails/rails/pull/60105) fixes it, and merged as `bd1d29a32690` with three changes this model was used to design (A, B and D below). [#60545](https://github.com/rails/rails/pull/60545) is the fourth, C, and merged as `599c887858bc`. Five more findings of the model are fixed: [#60561](https://github.com/rails/rails/pull/60561) keeps a `COMMIT` from reconnecting while a query is in flight, which widens B, and merged as `2a215b2ee499`; [#60562](https://github.com/rails/rails/pull/60562) keeps a transaction block in its transaction when a reconnect fails, E below, and merged as `96a9114192cb`; [#60564](https://github.com/rails/rails/pull/60564) keeps a connection that a transaction block threw away from being connected again, F below, and merged as `d02ce181e085`; [#60594](https://github.com/rails/rails/pull/60594) defers interrupts for all of the `ensure` that throws a connection away, G below, and merged as `c1c937c7c141`; and [#60598](https://github.com/rails/rails/pull/60598) takes a transaction that an interrupt left on the stack off it there, and merged as `8b2071180a6a`.
+[rails/rails#60066](https://github.com/rails/rails/issues/60066) is the bug. [#60105](https://github.com/rails/rails/pull/60105) fixes it, and merged as `bd1d29a32690` with three changes this model was used to design (A, B and D below). [#60545](https://github.com/rails/rails/pull/60545) is the fourth, C, and merged as `599c887858bc`. Five more findings of the model are fixed: [#60561](https://github.com/rails/rails/pull/60561) keeps a `COMMIT` from reconnecting while a query is in flight, which widens B, and merged as `2a215b2ee499`; [#60562](https://github.com/rails/rails/pull/60562) keeps a transaction block in its transaction when a reconnect fails, E below, and merged as `96a9114192cb`; [#60564](https://github.com/rails/rails/pull/60564) keeps a connection that a transaction block threw away from being connected again, F below, and merged as `d02ce181e085`; [#60594](https://github.com/rails/rails/pull/60594) defers interrupts for all of the `ensure` that throws a connection away, G below, and merged as `c1c937c7c141`; and [#60598](https://github.com/rails/rails/pull/60598) takes a transaction that an interrupt left on the stack off it there, and merged as `8b2071180a6a`. [#59172](https://github.com/rails/rails/pull/59172), for a checkout behind maintenance that stalls, merged as `bf7957a6acc4` and is replayed here too.
 
 The model covers main only. The backports to 8-1-stable of #60105, #60545, #60561 and #60562 merged ([#60555](https://github.com/rails/rails/pull/60555), [#60560](https://github.com/rails/rails/pull/60560), [#60567](https://github.com/rails/rails/pull/60567), [#60568](https://github.com/rails/rails/pull/60568)), and that of #60564, [#60575](https://github.com/rails/rails/pull/60575), is open, and those of #60594 and #60598 are to come; none was checked here.
 
@@ -24,7 +24,7 @@ The model covers main only. The backports to 8-1-stable of #60105, #60545, #6056
 | An interrupt in the `ensure` of `within_new_transaction`, before `throw_away!` defers interrupts, leaves the transaction open | `before_60594`, `before_60594_three_interrupts` | fixed | G, which is #60594 | `interrupted_transaction_test.rb` |
 | An interrupt once a block with `requires_new: true` returned leaves its savepoint on the stack, and the outer block returns with nothing committed | `before_60598` | fixed | #60598 | `interrupted_transaction_test.rb` |
 | Inside a transaction block, after a rescued timeout, the next statement waits for the abandoned one | `main_waits_in_tx`, `fixed_waits_in_tx` | main, and with every change | none | |
-| A checkout waits behind a `preconnect` that the server does not answer, and raises ([#58990](https://github.com/rails/rails/issues/58990)) | `stalled_main`, `stalled_main_raises` | main | [#59172](https://github.com/rails/rails/pull/59172), which is open: the wait stays, bounded, and no longer raises (`stalled_59172`) | `stalled_server_test.rb` |
+| A checkout waits behind a `preconnect` that the server does not answer, and raises ([#58990](https://github.com/rails/rails/issues/58990)) | `before_59172`, `before_59172_raises` | fixed: the wait stays, bounded, and no longer raises (`stalled_main`, `stalled_main_waits`) | [#59172](https://github.com/rails/rails/pull/59172) | `stalled_server_test.rb` |
 
 
 ## The model
@@ -39,7 +39,7 @@ One step is one half of a round trip (a statement sent, its result read), a canc
 
 `Unwind` does for each frame what its `rescue` and `ensure` clauses do; a kill runs the `ensure` clauses only. A `rescue` clause that has more than one step is steps here too, so an interrupt can arrive inside it: the one of `perform_sync_attempt` before it dirties the transaction, and the `disconnect!` that `attempt_configure_connection` calls from its own. Timeouts have no clock.
 
-The pool model keeps its pin: nothing it models changed up to `8b2071180a6a`. `Adapter.tla` replays #60105, #60562 and #60564 without interrupts, and is at `bc6dccadaa84`, where #60593 fixed one of the two findings it had of its own in a block that rescued a failed reconnect. This model has #60593 as a step (`Fix60593`), and no property of it sees that finding.
+The pool model is at `bf7957a6acc4` and has the rest of #59172: `remove`, `flush`, the one deadline of a checkout and the bias of a `disconnect`. `Adapter.tla` replays #60105, #60562 and #60564 without interrupts, and is at `bc6dccadaa84`, where #60593 fixed one of the two findings it had of its own in a block that rescued a failed reconnect. This model has #60593 as a step (`Fix60593`), and no property of it sees that finding.
 
 ### The code
 
@@ -141,7 +141,7 @@ In `abandoned` libpq has a command in progress, and `query_in_progress?` is true
 | `Fix60593` | [#60593](https://github.com/rails/rails/pull/60593), merged as `bc6dccadaa84`: `materialize_transactions` calls `verify!` first when a transaction on the stack is restoring. Its finding, a `BEGIN` sent twice, is `Adapter.tla`'s, and no property here sees it |
 | `Outside` | not a fix: whether an interrupt may arrive in `within_new_transaction` outside its rescue. Off in the configurations of the cancel, which are as they were checked |
 | `Cancel`, `CancelBounded`, `CancelLate` | the cancel #60105 had at `6ad658931228`: in `reconnect` and `disconnect!`, in `reconnect` only, nowhere, or skipped in the rollbacks too; with a deadline or blocking; and one that may give up on a server that answers late |
-| `FixStall` | [#59172](https://github.com/rails/rails/pull/59172), which is open, as `5b8127060d0c`: `@maintaining` maps each connection under maintenance to its start time, `try_to_queue_for_background_connection` counts those that have run for less than `checkout_timeout`, and a wait behind them that runs out goes on to `try_to_checkout_new_connection` instead of raising. The wait may run out at any moment, which covers one deadline for the whole checkout (`712e09c2b351`) too. [`Pool.tla`](../pool/README.md) has the design with `remove`, `flush` and the group operations |
+| `FixStall` | [#59172](https://github.com/rails/rails/pull/59172), merged as `bf7957a6acc4`: `@maintaining` maps each connection under maintenance to its start time, `try_to_queue_for_background_connection` counts those that have run for less than `checkout_timeout`, and its wait, when it runs out, returns nil instead of raising, so that the checkout goes on to `try_to_checkout_new_connection` | `TRUE` | `FALSE` |
 | `Mysql` | `Mysql2Adapter` and `TrilogyAdapter`, as the request describes them |
 
 ### Actions
@@ -191,20 +191,21 @@ Unless the row says otherwise, a configuration has one client, one connection, o
 
 The `pool_` and `stalled_` configurations have two clients and two connections, one client that only checks out and in, a request that is one read, an interrupt and no kill, and `preconnect`, `keep_alive` and `flush` without `reap`.
 
-Every configuration of `bin/check` was checked with TLC and with manyan, with the same result and, where it holds, the same number of states.
+Every configuration of `bin/check` was checked with TLC and with manyan up to `8b2071180a6a`, with the same result and, where it holds, the same number of states. The replay of #59172 was checked with manyan only: it turns a switch on in the configurations of current main, which have more states for it, and adds no property.
 
-### Current main (`8b2071180a6a`)
+### Current main (`8b2071180a6a`, and the pool of `bf7957a6acc4`)
 
 | Configuration | Meaning | Result |
 |---|---|---|
-| `main` | `NoWaitOutsideTx`, `CommitReachesTransaction`, `CommitMeansCommitted`, `RolledBackStaysOut`, `NoLeakedSocket`, `ThrownAwayIsRemoved`, `NoAutocommit`, `NoStrayTransaction`, `CheckedInClean`, `HolderOwns` and the three of checkouts and `disconnect!` | holds, 49,215 states |
-| `main_two_interrupts`, `main_lost_connection` | two interrupts; and a backend the server ends, where the application may rescue a `StandardError`: the same | hold, 661,533 and 208,494 states |
-| `main_lost_transactions`, `main_failed_connect` | the application may rescue the interrupt of a reconnect that failed; and no interrupt: the server ends the connection being configured, and the application rescues the error. `NoAutocommit` | hold, 49,215 and 10,303 states |
-| `main_reconnect`, `main_reconnect_two_interrupts` | the application also calls `reconnect!` itself (`restore_transactions: false`), and may rescue the interrupt of a reconnect that failed: every property of `main`, also with two interrupts | hold, 53,110 and 714,902 states |
-| `main_rescues_thrown` | two interrupts, where the application may also rescue the interrupt of a reconnect that failed, and around a block that threw the connection away: every property of `main` | holds, 665,587 states |
-| `main_three_interrupts` | three interrupts: those of `main` but `CommitReachesTransaction`, which three interrupts break, and `RolledBackStaysOut`, which the model cannot say of three | holds, 6,283,228 states |
-| `main_four_interrupts`, `main_four_interrupts_clean` | four interrupts or kills in transaction blocks, where the application may rescue the interrupt of a reconnect that failed: `NoAutocommit` and `CommitMeansCommitted`; and four where it may not: `NoStrayTransaction` and `CheckedInClean` | hold, 7,054,847 and 41,384,781 states |
-| `pool_main`, `pool_stalled_main` | two clients, and a server that may stop answering: `NoWaitOutsideTx`, `NoCheckoutBehindAbandoned`, `HolderOwns`, `DisconnectNeverWaits` | hold, 3,273,919 and 6,547,838 states |
+| `main` | `NoWaitOutsideTx`, `CommitReachesTransaction`, `CommitMeansCommitted`, `RolledBackStaysOut`, `NoLeakedSocket`, `ThrownAwayIsRemoved`, `NoAutocommit`, `NoStrayTransaction`, `CheckedInClean`, `HolderOwns` and the three of checkouts and `disconnect!` | holds, 62,264 states |
+| `main_two_interrupts`, `main_lost_connection` | two interrupts; and a backend the server ends, where the application may rescue a `StandardError`: the same | hold, 813,861 and 293,968 states |
+| `main_lost_transactions`, `main_failed_connect` | the application may rescue the interrupt of a reconnect that failed; and no interrupt: the server ends the connection being configured, and the application rescues the error. `NoAutocommit` | hold, 62,264 and 15,507 states |
+| `main_reconnect`, `main_reconnect_two_interrupts` | the application also calls `reconnect!` itself (`restore_transactions: false`), and may rescue the interrupt of a reconnect that failed: every property of `main`, also with two interrupts | hold, 66,413 and 872,067 states |
+| `main_rescues_thrown` | two interrupts, where the application may also rescue the interrupt of a reconnect that failed, and around a block that threw the connection away: every property of `main` | holds, 817,915 states |
+| `main_three_interrupts` | three interrupts: those of `main` but `CommitReachesTransaction`, which three interrupts break, and `RolledBackStaysOut`, which the model cannot say of three | holds, 7,593,314 states |
+| `main_four_interrupts`, `main_four_interrupts_clean` | four interrupts or kills in transaction blocks, where the application may rescue the interrupt of a reconnect that failed: `NoAutocommit` and `CommitMeansCommitted`; and four where it may not: `NoStrayTransaction` and `CheckedInClean` | hold, 7,991,249 and 48,875,302 states |
+| `pool_main` | two clients: `NoWaitOutsideTx`, `NoCheckoutBehindAbandoned`, `NoCheckoutBehindStall`, `HolderOwns`, `DisconnectNeverWaits` | holds, 7,760,341 states |
+| `stalled_main` | two clients, and a server that may stop answering: `NoTimeoutBehindStall`, and `HolderOwns`, `NoWaitOutsideTx`, `NoCheckoutBehindAbandoned` and `DisconnectNeverWaits` | holds, 15,520,682 states |
 
 ### Open on main
 
@@ -214,58 +215,7 @@ Every configuration of `bin/check` was checked with TLC and with manyan, with th
 | `main_no_flush_orphan`, `main_no_flush_backends`, `main_no_flush_orphan_lock` | the same without `flush` | violated in 35, 39 and 58 states |
 | `main_four_interrupts_commit` | four interrupts around a `COMMIT`, which lose nothing the block was told it wrote | `CommitReachesTransaction` violated in 77 states |
 | `main_waits_in_tx` | a rescued timeout inside a transaction | `NoWaitInTx` violated in 47 states |
-| `stalled_main`, `stalled_main_raises` | the server may stop answering | `NoCheckoutBehindStall` and `NoTimeoutBehindStall` violated in 13 and 14 states |
-
-`stalled_main`, which has no section below: a `preconnect` on a connection that was checked in before it ever connected, and a checkout.
-
-```mermaid
-sequenceDiagram
-  autonumber
-  participant A as checkout thread<br/>ConnectionPool#35;checkout
-  participant R as reaper thread<br/>ConnectionPool#35;preconnect
-  participant S as server
-  Note over R: holds @reaper_lock and the monitor
-  R->>R: checkout_for_maintenance:<br/>@maintaining += 1, conn.lease
-  Note over R: holds @reaper_lock and @lock
-  R->>R: conn.connect!: verify!, active? is false,<br/>reconnect!(restore_transactions: true)
-  R->>S: reconnect: connect, which the server<br/>does not answer
-  Note over A: holds the monitor
-  A->>A: acquire_connection: @available.poll is nil
-  rect rgb(255, 225, 225)
-    A->>A: try_to_queue_for_background_connection:<br/>@maintaining > @available.num_waiting,<br/>@available.poll(checkout_timeout)
-    Note over A,R: ✗ NoCheckoutBehindStall: the pool has room<br/>for a second connection
-  end
-```
-
-### #59172, which is open
-
-[#59172](https://github.com/rails/rails/pull/59172) is checked as `5b8127060d0c`, on `49f86d702664`. Here it is `FixStall`, with the reaper stuck in a connect or a cancel the server does not answer; the pool model has the rest of it.
-
-| Configuration | Meaning | Result |
-|---|---|---|
-| `stalled_59172` | `stalled_main` with `FixStall`: `NoTimeoutBehindStall`, and `HolderOwns`, `NoWaitOutsideTx`, `NoCheckoutBehindAbandoned` and `DisconnectNeverWaits` | holds, 15,520,682 states |
-| `stalled_59172_waits` | the same, `NoCheckoutBehindStall` | violated in 13 states |
-
-The design keeps the wait and bounds it, so `NoCheckoutBehindStall`, which is about the wait, is violated as on main, in the same trace. What it ends is the error: the wait runs out into `try_to_checkout_new_connection`, which the pool model follows to its end (`NoTimeoutWithRoom` and `CheckoutEnds` there). Without the `rescue ConnectionTimeoutError` of the design, `stalled_59172` violates `NoTimeoutBehindStall` again.
-
-```mermaid
-sequenceDiagram
-  autonumber
-  participant A as checkout thread<br/>ConnectionPool#35;checkout
-  participant R as reaper thread<br/>ConnectionPool#35;preconnect
-  participant S as server
-  Note over R: holds @reaper_lock and the monitor
-  R->>R: checkout_for_maintenance:<br/>@maintaining[conn] = clock_gettime, conn.lease
-  Note over R: holds @reaper_lock and @lock
-  R->>S: conn.connect!: reconnect, which the server<br/>does not answer
-  Note over A: holds the monitor
-  A->>A: acquire_connection: @available.poll is nil
-  A->>A: try_to_queue_for_background_connection: now = clock_gettime,<br/>upcoming.size > @available.num_waiting
-  A->>A: @available.poll(upcoming.max + checkout_timeout - now):<br/>the wait NoCheckoutBehindStall counts, at most checkout_timeout
-  A->>A: rescue ConnectionTimeoutError: nil
-  Note over A: holds no lock
-  A->>A: try_to_checkout_new_connection: the pool has room,<br/>@now_connecting += 1, new_connection, adopt_connection
-```
+| `stalled_main_waits` | the server may stop answering | `NoCheckoutBehindStall` violated in 13 states: the wait behind the `preconnect` is still there, bounded, and no longer raises |
 
 ### Replays
 
@@ -283,6 +233,7 @@ sequenceDiagram
 | `before_60564`, `before_60564_rescues_thrown` | `b838d9f53831`, without F: two interrupts; and an application that rescues around a block that threw the connection away, as `main_rescues_thrown` | `NoLeakedSocket` and `NoAutocommit` violated in 39 and 75 states |
 | `before_60594`, `before_60594_three_interrupts` | `bc6dccadaa84`, without G: an interrupt in the `ensure` of `within_new_transaction`, before `throw_away!` defers interrupts, after one once the block returned, before `commit_transaction` is called; and after two, one after `BEGIN` and one in the rollback, with no kill and an application that rescues nothing | `NoStrayTransaction` violated in 55 and 51 states |
 | `exception_mask` | G with `Exception => :never`, which does not defer a kill | `CheckedInClean` violated in 49 states |
+| `before_59172`, `before_59172_raises` | `aad9b0aff4c7`, without `FixStall`: the server may stop answering | `NoCheckoutBehindStall` and `NoTimeoutBehindStall` violated in 13 and 14 states |
 | `before_60598` | `3d88a5c20e4f`, G as #60594 has it: two interrupts, where the application rescues around the inner block, one of them once a block with `requires_new: true` returned, before its `commit_transaction` is called | `CommitMeansCommitted` violated in 66 states |
 
 ### #60562 and #60564 on the cancel
@@ -316,26 +267,25 @@ sequenceDiagram
 
 | Configuration | Meaning | Result |
 |---|---|---|
-| `mysql` | the two adapters as the request describes them, with B, C, D and E, which are in code every adapter shares (B as #60561 has it, where `query_in_progress?` is false): `NoWaitOutsideTx`, `NoWaitInTx`, `RolledBackStaysOut`, `CommitReachesTransaction`, `CommitMeansCommitted`, `NoStrayTransaction`, `NoLeakedSocket` and the checkouts | holds, 80,936 states |
+| `mysql` | the two adapters as the request describes them, with B, C, D and E, which are in code every adapter shares (B as #60561 has it, where `query_in_progress?` is false): `NoWaitOutsideTx`, `NoWaitInTx`, `RolledBackStaysOut`, `CommitReachesTransaction`, `CommitMeansCommitted`, `NoStrayTransaction`, `NoLeakedSocket` and the checkouts | holds, 108,127 states |
 | `mysql_orphan`, `mysql_backends`, `mysql_orphan_lock` | the same | `NoOrphan`, `BackendsBounded` and `OrphanNeverBlocks` violated in 34, 39 and 58 states |
 
 
 ### Checked once, not in `bin/check`
 
-These have more than a million states, so they are not in `bin/check`. Each was checked with manyan when it was moved out, and again on `8b2071180a6a`; the tables above say what each checks.
+These have more than a million states, so they are not in `bin/check`. Each was checked with manyan when it was moved out, and those with a pool again with #59172; the tables above say what each checks.
 
 | Configuration | Result |
 |---|---|
-| `main_four_interrupts` | holds, 7,054,847 states |
-| `pool_main` | holds, 3,273,919 states |
+| `main_four_interrupts` | holds, 7,991,249 states |
+| `pool_main` | holds, 7,760,341 states |
 | `pool_stalled_fixed` | holds, 2,057,470 states |
-| `pool_stalled_main` | holds, 6,547,838 states |
 | `stalled_cancel_on_reconnect` | holds, 5,232,554 states |
-| `stalled_59172` | holds, 15,520,682 states |
-| `main_three_interrupts` | holds, 6,283,228 states, with TLC too |
-| `main_four_interrupts_clean` | holds, 41,384,781 states |
+| `stalled_main` | holds, 15,520,682 states |
+| `main_three_interrupts` | holds, 7,593,314 states |
+| `main_four_interrupts_clean` | holds, 48,875,302 states |
 
-## Replayed: #60105, #60545, #60561, #60562, #60564, #60594 and #60598
+## Replayed: #60105, #60545, #60561, #60562, #60564, #60594, #60598 and #59172
 
 ### #60105 and #60545
 
@@ -1000,6 +950,41 @@ sequenceDiagram
   T->>T: transaction do raises
 ```
 
+### #59172: a checkout waited behind a `preconnect` the server did not answer, and raised
+
+`before_59172`, `before_59172_raises`, on `aad9b0aff4c7`: a `preconnect` on a connection that was checked in before it ever connected, and a checkout. The reaper is stuck in a connect, or in a cancel the server does not answer. The checkout waits behind that maintenance in a pool with room, and raises `ConnectionTimeoutError` when its timeout is up ([#58990](https://github.com/rails/rails/issues/58990)).
+
+**The fix,** [#59172](https://github.com/rails/rails/pull/59172), merged as `bf7957a6acc4`. Here it is `FixStall`: `@maintaining` maps each connection under maintenance to the time it started, and a wait behind maintenance that runs out returns nil. The pool model has the rest of it. The wait stays and is bounded, so `NoCheckoutBehindStall`, which is about the wait, is violated on main as before, in the same trace (`stalled_main_waits`). What ended is the error: the wait runs out into `try_to_checkout_new_connection` (`NoTimeoutBehindStall` in `stalled_main`), which the pool model follows to its end (`NoTimeoutWithRoom` and `CheckoutEnds` there). Without the `rescue ConnectionTimeoutError`, `stalled_main` violates `NoTimeoutBehindStall` again.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant A as checkout thread<br/>ConnectionPool#35;checkout
+  participant R as reaper thread<br/>ConnectionPool#35;preconnect
+  participant S as server
+  Note over R: holds @reaper_lock and the monitor
+  R->>R: checkout_for_maintenance: conn.lease,<br/>@maintaining += 1, since #35;59172 @maintaining[conn] = clock_gettime
+  Note over R: holds @reaper_lock and @lock
+  R->>S: conn.connect!: verify!, active? is false, reconnect!:<br/>connect, which the server does not answer
+  Note over A: holds the monitor
+  A->>A: acquire_connection: @available.poll is nil
+  alt before #35;59172
+    A->>A: try_to_queue_for_background_connection:<br/>@maintaining > @available.num_waiting,<br/>@available.poll(checkout_timeout)
+    rect rgb(255, 225, 225)
+      A->>A: checkout_timeout later: wait_poll raises<br/>ConnectionTimeoutError, out of acquire_connection
+      Note over A,R: ✗ NoTimeoutBehindStall: the pool has room<br/>for a second connection
+    end
+  else since #35;59172
+    A->>A: try_to_queue_for_background_connection: now = clock_gettime,<br/>upcoming.size > @available.num_waiting
+    A->>A: @available.poll([upcoming.max + checkout_timeout, deadline].min - now):<br/>the wait NoCheckoutBehindStall counts, at most checkout_timeout
+    A->>A: rescue ConnectionTimeoutError: nil
+    Note over A: holds no lock
+    A->>A: try_to_checkout_new_connection: the pool has room,<br/>@now_connecting += 1, new_connection, adopt_connection
+  end
+```
+
+`stalled_server_test.rb` replays it: its first test fails on `aad9b0aff4c7` and passes on `bf7957a6acc4`.
+
 ## Open findings
 
 ### Each reconnect leaves the abandoned statement running
@@ -1107,25 +1092,25 @@ Give them a server nothing else uses: they drop and create a table, terminate th
 
 They assert what should hold, so they fail where the finding exists:
 
-| Test | before #60105 | before #60545 | before #60561 | before #60562 | before #60564 | before #60594 | before #60598 | `8b2071180a6a` | `6ad658931228` |
-|---|---|---|---|---|---|---|---|---|---|
-| the next query, the preconnect, the pinned checkout | fail | pass | pass | pass | pass | pass | pass | pass | pass |
-| `reap` and the open socket | fails (it waits) | passes | passes | passes | passes | passes | passes | passes | passes |
-| the connection lost inside a transaction | fails | passes | passes | passes | passes | passes | passes | passes | passes |
-| the interrupt during `BEGIN` | fails | passes | passes | passes | passes | passes | passes | passes | passes |
-| the interrupt after `BEGIN` | fails | fails | passes | passes | passes | passes | passes | passes | passes |
-| the savepoint block committed, the block that returns uncommitted | pass | pass | pass | pass | pass | pass | pass | pass | pass |
-| `flush` leaves the query running | fails | fails | fails | fails | fails | fails | fails | fails | passes |
-| backends after three timeouts, the abandoned `UPDATE` that lands last | pass | fail | fail | fail | fail | fail | fail | fail | pass |
-| the block that returns uncommitted after two interrupts | passes | fails | fails | passes | passes | passes | passes | passes | fails |
-| the rescued interrupt of a connect, the rescued failure of one | fail | fail | fail | fail | pass | pass | pass | pass | fail |
-| the connection thrown away and connected again | fails | fails | fails | fails | fails | passes | passes | passes | fails |
-| the interrupt before `throw_away!` defers interrupts, after one and after two | fail | fail | fail | fail | fail | fail | pass | pass | fail |
-| the savepoint an interrupt leaves on the stack | fails | fails | fails | fails | fails | fails | fails | passes | fails |
-| a checkout behind a preconnect the server does not answer | fails | fails | fails | fails | fails | fails | fails | fails | fails |
-| `disconnect!` and the cancel the server does not answer | passes | passes | passes | passes | passes | passes | passes | passes | fails (it waits 1 s) |
+| Test | before #60105 | before #60545 | before #60561 | before #60562 | before #60564 | before #60594 | before #60598 | `8b2071180a6a` | `bf7957a6acc4` | `6ad658931228` |
+|---|---|---|---|---|---|---|---|---|---|---|
+| the next query, the preconnect, the pinned checkout | fail | pass | pass | pass | pass | pass | pass | pass | pass | pass |
+| `reap` and the open socket | fails (it waits) | passes | passes | passes | passes | passes | passes | passes | passes | passes |
+| the connection lost inside a transaction | fails | passes | passes | passes | passes | passes | passes | passes | passes | passes |
+| the interrupt during `BEGIN` | fails | passes | passes | passes | passes | passes | passes | passes | passes | passes |
+| the interrupt after `BEGIN` | fails | fails | passes | passes | passes | passes | passes | passes | passes | passes |
+| the savepoint block committed, the block that returns uncommitted | pass | pass | pass | pass | pass | pass | pass | pass | pass | pass |
+| `flush` leaves the query running | fails | fails | fails | fails | fails | fails | fails | fails | fails | passes |
+| backends after three timeouts, the abandoned `UPDATE` that lands last | pass | fail | fail | fail | fail | fail | fail | fail | fail | pass |
+| the block that returns uncommitted after two interrupts | passes | fails | fails | passes | passes | passes | passes | passes | passes | fails |
+| the rescued interrupt of a connect, the rescued failure of one | fail | fail | fail | fail | pass | pass | pass | pass | pass | fail |
+| the connection thrown away and connected again | fails | fails | fails | fails | fails | passes | passes | passes | passes | fails |
+| the interrupt before `throw_away!` defers interrupts, after one and after two | fail | fail | fail | fail | fail | fail | pass | pass | pass | fail |
+| the savepoint an interrupt leaves on the stack | fails | fails | fails | fails | fails | fails | fails | passes | passes | fails |
+| a checkout behind a preconnect the server does not answer | fails | fails | fails | fails | fails | fails | fails | fails | passes | fails |
+| `disconnect!` and the cancel the server does not answer | passes | passes | passes | passes | passes | passes | passes | passes | passes | fails (it waits 1 s) |
 
-The checkout behind a preconnect fails on `49f86d702664` too, and passes with #59172 on it (`5b8127060d0c`).
+The checkout behind a preconnect is the replay of #59172: it fails on `aad9b0aff4c7`, the first parent of its merge, and passes on `bf7957a6acc4`. The other rows of that column are those of `8b2071180a6a` again, run on the merge.
 
 "Before #60105" is `5431776e9964`, the first parent of its merge, "before #60545" is `bda154313d6a`, "before #60561" is `599c887858bc`, "before #60562" is `2a215b2ee499`, "before #60564" is `b838d9f53831`, "before #60594" is `bc6dccadaa84` and "before #60598" is `3d88a5c20e4f`, each the first parent of its merge; `b838d9f53831` differs from `96a9114192cb` in `activerecord/lib` only in the text of deprecation warnings. The first four rows are the replay of #60105: they fail before it and pass after. The fifth is the replay of #60545, the ninth that of #60561, the tenth that of #60562, the eleventh that of #60564, the twelfth that of #60594 and the thirteenth that of #60598. The sixth passes everywhere here, since A and B fix what only the first commit of #60105 had: its two tests fail on `9df8cafbd96e`. Each column was run three times, with the same result.
 

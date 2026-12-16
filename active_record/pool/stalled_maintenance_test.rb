@@ -1,15 +1,14 @@
 # frozen_string_literal: true
 
-# Replays on the real pool the trace of stalled_59172_waiter.cfg, for
+# Replays on the real pool the trace of before_60610.cfg, for
 # NoWaiterBehindStalled. Copy into activerecord/test/cases/ of a rails/rails
 # checkout and run:
 #
 #   cd activerecord && bin/test test/cases/stalled_maintenance_test.rb
 #
-# Open: the test asserts what should hold, so it fails on main (49f86d702664)
-# and with rails/rails#59172 (5b8127060d0c on main). It passes once #remove
-# wakes the waiting threads it leaves to maintenance (WakeOnRemove), as in
-# 4aeb4a4d850d.
+# The test asserts the fixed behaviour. It passes on the merge of
+# rails/rails#60610 (02cb5d9de786), where #remove wakes the waiting threads
+# it leaves to maintenance, and fails on its first parent (c7847f9b50dc).
 require "cases/helper"
 
 class StalledMaintenanceTest < ActiveRecord::TestCase
