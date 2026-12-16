@@ -154,14 +154,29 @@ check active_record/adapter Adapter before_60562                violation NoAuto
 check active_record/adapter Adapter before_60564                violation NoAutocommit
 check active_record/adapter Adapter before_60593                violation NoInternalError
 check active_record/adapter Adapter before_60597                violation ReleaseReachesSavepoint
-# a deadlock, after which MySQL has rolled the whole transaction back: the code as it is, where the block goes on outside any transaction (rails/rails#60607)
-check active_record/adapter Adapter deadlock_autocommits        violation NoAutocommit
-# rails/rails#60608, which is open, at 32b447ee7a7: TransactionAborted, and restorable? is false for an aborted transaction
-check active_record/adapter Adapter deadlock_60608              pass
-check active_record/adapter Adapter deadlock_60608_three_levels pass
-check active_record/adapter Adapter deadlock_60608_retries_two  pass
-check active_record/adapter Adapter deadlock_60608_user_savepoint pass
-# the same at 464fefac0d6, where a reconnect restores an aborted transaction
+check active_record/adapter Adapter before_60608                violation NoAutocommit
+check active_record/adapter Adapter before_60625_restart        violation NoAutocommit
+check active_record/adapter Adapter before_60625_start          violation NoAutocommit
+# a deadlock, after which MySQL has rolled the whole transaction back (rails/rails#60608, #60625): the code as it is
+check active_record/adapter Adapter deadlock                    pass
+check active_record/adapter Adapter deadlock_three_levels       pass
+check active_record/adapter Adapter deadlock_retries_two        pass
+check active_record/adapter Adapter deadlock_user_savepoint     pass
+# the same with subscribers of start_transaction.active_record and of the :restart outcome that run a statement
+check active_record/adapter Adapter subscribers                 pass
+check active_record/adapter Adapter subscribers_three_levels    pass
+check active_record/adapter Adapter subscribers_no_restart      pass
+# open: a subscriber of the start event of a restore, a restart that a subscriber or a lost connection breaks
+check active_record/adapter Adapter subscriber_restore_autocommits violation NoAutocommit
+check active_record/adapter Adapter subscriber_restore_drops       violation TxKept
+check active_record/adapter Adapter subscriber_eager_autocommits   violation NoAutocommit
+check active_record/adapter Adapter subscriber_restart_unstarted   violation InstrumenterStarted
+check active_record/adapter Adapter restart_unstarted              violation InstrumenterStarted
+# as rails/rails#60625 leaves it: without ROLLBACK AND CHAIN the :restart event is before the ROLLBACK
+check active_record/adapter Adapter subscriber_restart_no_restart  violation NoAutocommit
+# a fix for the two subscriber_restore_* findings, checked as a design
+check active_record/adapter Adapter subscriber_restore_design   pass
+# rails/rails#60608 at 464fefac0d6, before restorable? looked at aborted?: a reconnect restores an aborted transaction
 check active_record/adapter Adapter deadlock_60608_restores         violation NoTransactionLeft
 check active_record/adapter Adapter deadlock_60608_restores_aborted violation AbortedIsRolledBack
 
