@@ -10,7 +10,10 @@
    599c887858bc, 2a215b2ee499, 96a9114192cb, d02ce181e085, c1c937c7c141 and
    8b2071180a6a.
    rails/rails#60593, merged as bc6dccadaa84, is a finding of Adapter.tla,
-   and a step here (Fix60593). It also checks the cancel
+   and a step here (Fix60593). rails/rails#59172, merged as bf7957a6acc4,
+   is the pool's part of it (FixStall), and Pool.tla has the rest. The
+   adapter and the transactions are as of 8b2071180a6a: rails/rails#60597,
+   merged between the two as a42d5fc731f7, is not in this model. It also checks the cancel
    #60105 had at 6ad658931228 and left out. README.md maps actions to
    methods.
 
@@ -116,7 +119,7 @@
               which are as they were checked
    MaxInt     how many interrupts and kills, MaxKill how many backends the
               server may terminate (pg_terminate_backend, a restart)
-   FixStall   rails/rails#59172, which is open: @maintaining maps each
+   FixStall   rails/rails#59172, merged as bf7957a6acc4: @maintaining maps each
               connection under maintenance to the time it started, one that
               has run for checkout_timeout no longer counts, and a wait
               behind maintenance that runs out goes on to
@@ -873,7 +876,7 @@ Checkout(t) ==
 \* ConnectionTimeoutError. With FixStall it returns nil instead, when the
 \* maintenance it counted is stalled, and also earlier here: that maintenance
 \* may have returned and another begun, and with one deadline for the whole
-\* checkout (712e09c2b351) the deadline may come first.
+\* checkout the deadline may come first.
 BgWait(t) ==
   /\ App(t, "bgwait")
   /\ LET idle == {c \in pool : owner[c] = None}

@@ -1,17 +1,18 @@
 # frozen_string_literal: true
 
-# A signal lost to the bias of a group operation whose wait behind maintenance
-# ran out. Found by reading rails/rails#59172, which is open; Pool.tla does
-# not have the counter of BiasedConditionVariable, so no configuration shows
-# it. Copy into activerecord/test/cases/ of a rails/rails checkout and run:
+# Replays on the real pool the trace of before_59172_lost_signal.cfg, for
+# NoLostSignal: a signal lost to the bias of a group operation whose wait
+# behind maintenance ran out. Copy into activerecord/test/cases/ of a
+# rails/rails checkout and run:
 #
 #   cd activerecord && bin/test test/cases/group_bias_test.rb
 #
-# The test asserts what should hold. It fails with #59172 on main
-# (5b8127060d0c), and with one deadline for the checkout on top of it
-# (712e09c2b351, 4aeb4a4d850d). On main (49f86d702664) the wait of the
-# disconnect raises instead of running out, and the test fails earlier: the
-# disconnect never reaps.
+# The test asserts the fixed behaviour. It passes on the merge of
+# rails/rails#59172 (bf7957a6acc4), and fails with the first commit of that
+# pull request alone (959824be56), which has no change to
+# BiasedConditionVariable. On the first parent of the merge (aad9b0aff4c7)
+# the wait of the disconnect raises instead of running out, and the test
+# fails earlier: the disconnect never reaps.
 require "cases/helper"
 
 class GroupBiasTest < ActiveRecord::TestCase

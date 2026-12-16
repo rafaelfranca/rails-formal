@@ -67,7 +67,9 @@ class MaintenanceLeakTest < ActiveRecord::TestCase
     resume << true
     assert_equal "Cannot expire connection, it is not currently leased.", expired.pop(timeout: 5)&.message
 
-    assert_equal 0, @pool.instance_variable_get(:@maintaining), "no connection is under maintenance"
+    # a count, or with rails/rails#59172 a hash of the connections
+    maintaining = @pool.instance_variable_get(:@maintaining)
+    assert_equal 0, maintaining.is_a?(Integer) ? maintaining : maintaining.size, "no connection is under maintenance"
     assert_equal 0, @pool.stat[:connections], "the pool is empty"
 
     2.times do
