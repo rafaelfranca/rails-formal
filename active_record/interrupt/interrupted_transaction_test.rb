@@ -197,7 +197,7 @@ class InterruptedTransactionTest < ActiveRecord::TestCase
     assert_empty ids, "a row written inside a block that rolled back was committed"
   end
 
-  # The same without an interrupt (before_60562_failed_connect): the server
+  # The same without an interrupt (before_60562 by another route): the server
   # ends the new connection while it is configured, and the application
   # rescues the error of its statement.
   def test_a_block_that_rescues_a_failed_connect_stays_in_its_transaction
@@ -254,7 +254,7 @@ class InterruptedTransactionTest < ActiveRecord::TestCase
     assert_not_predicate connection, :connected?, "the pool does not have the connection, and it is connected"
   end
 
-  # NoStrayTransaction with three interrupts (before_60594_three_interrupts),
+  # NoStrayTransaction with three interrupts (before_60594 by another route),
   # before rails/rails#60594: the first arrives once the server has the BEGIN,
   # the second in the rollback, and the third in the ensure of
   # within_new_transaction, as throw_away! is called and before it defers
