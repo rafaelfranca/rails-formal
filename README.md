@@ -76,6 +76,8 @@ TLC stays the reference: confirm a finding with it before it counts.
 
 Each configuration prints the seconds it took, and the run ends with the ten slowest.
 
+Every run goes through `bin/tlc <dir> <module> <config>`, which `bin/check` and `bin/trace` use too: 4 workers and at most 6G of memory, enforced with `systemd-run` where it exists, and a run over the cap stops with `out of memory`. Set `RF_WORKERS` and `RF_MEM` for a larger run, e.g. `RF_MEM=12G RF_WORKERS=8 bin/tlc active_record/pool Pool wide`.
+
 `bin/trace <dir> <module> <config>` prints the trace of one configuration, each state as its difference from the one before:
 
 ```sh
