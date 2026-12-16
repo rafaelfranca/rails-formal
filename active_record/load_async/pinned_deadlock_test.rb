@@ -41,7 +41,7 @@ class PinnedDeadlockTest < ActiveRecord::TestCase
     mutex = intent.instance_variable_get(:@mutex)
     assert has_mutex.wait(5), "the executor did not get to the query"
 
-    lock_held = mutex_held = nil
+    lock_held = mutex_held = sent = nil
     assert_raises(Timeout::Error) do
       ActiveRecord::Base.transaction(requires_new: true) do
         in_transaction.set
@@ -49,12 +49,13 @@ class PinnedDeadlockTest < ActiveRecord::TestCase
       ensure
         lock_held = @connection.lock.instance_variable_get(:@owner) == Thread.current
         mutex_held = mutex.locked? && !mutex.owned?
+        sent = intent.raw_result_available?
       end
     end
 
     assert lock_held, "the reader held the connection's lock"
     assert mutex_held, "the executor held the intent's mutex"
-    assert_not intent.raw_result_available?, "and sent nothing in a second"
+    assert_not sent, "and sent nothing in a second"
 
     # once the block has released the lock, the executor finishes
     assert_equal [[1]], future.result.rows

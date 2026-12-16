@@ -58,6 +58,11 @@ class FailedBeforeSendTest < ActiveRecord::TestCase
     end
 
     future, intent = schedule_held_back("SELECT 2 AS failed_before_send")
+    # the reader has no lease, as in the configuration: its fallback checks a
+    # connection out, and checks it in before the rescue of execute_or_wait
+    pool = @connection.pool
+    pool.release_connection
+    assert_not pool.active_connection?
     # The executor gets to the intent after the reader left the intent's mutex
     # and before its pump_retries, which would have settled the failure.
     intent.define_singleton_method(:pump_retries) do
