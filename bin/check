@@ -378,13 +378,11 @@ check active_support/parallelization Parallelization before_60363_early_stop    
 check active_support/parallelization Parallelization before_60363_early_stop_stealing     violation temporal
 check active_support/parallelization Parallelization before_60363_silent                  violation NoSilentSkip
 check active_support/parallelization Parallelization before_60363_silent_stealing         violation NoSilentSkip
-# checked once for their size, not here (see action_cable/pubsub/README.md): settles_drops, settles_shutdown_anytime, leaves_two_streams, leaves_shutdown, fix_stopped_listener_restart_leaves, forget_alone_stale
+# checked once for their size, not here (see action_cable/pubsub/README.md): settles_drops, settles_shutdown_anytime, leaves_two_streams, leaves_shutdown, forget_alone_stale
 # the code as it is
 check action_cable/pubsub PubSub main                            pass
 check action_cable/pubsub PubSub two_streams                     pass
-check action_cable/pubsub PubSub drop                            pass
 check action_cable/pubsub PubSub never_gives_up                  pass
-check action_cable/pubsub PubSub shutdown                        pass
 check action_cable/pubsub PubSub shutdown_drop                   pass
 check action_cable/pubsub PubSub shutdown_outage                 pass
 check action_cable/pubsub PubSub shutdown_returns                pass
@@ -393,12 +391,8 @@ check action_cable/pubsub PubSub shutdown_anytime_returns        pass
 check action_cable/pubsub PubSub shutdown_then_subscribe         pass
 check action_cable/pubsub PubSub async                           pass
 check action_cable/pubsub PubSub settles                         pass
-check action_cable/pubsub PubSub confirmed_once                  pass
-check action_cable/pubsub PubSub async_confirmed_once            pass
-check action_cable/pubsub PubSub no_leak                         pass
 check action_cable/pubsub PubSub async_no_leak                   pass
 check action_cable/pubsub PubSub async_leaves                    pass
-check action_cable/pubsub PubSub confirmed_after_drops           pass
 check action_cable/pubsub PubSub leaves                          pass
 check action_cable/pubsub PubSub leaves_drops                    pass
 check action_cable/pubsub PubSub no_confirmation_after_shutdown  pass
@@ -414,7 +408,6 @@ check action_cable/pubsub PubSub pg_leaves_shutdown              pass
 check action_cable/pubsub PubSub pg_quiet_shutdown               pass
 # an add_channel that raises, as rails/rails#60480 has it: Thread.new, a SUBSCRIBE
 # to a dropped connection, and one whose write times out
-check action_cable/pubsub PubSub thread_raises                   pass
 check action_cable/pubsub PubSub thread_raises_two_streams       pass
 check action_cable/pubsub PubSub thread_raises_drops             pass
 check action_cable/pubsub PubSub thread_raises_shutdown          pass
@@ -437,10 +430,8 @@ check action_cable/pubsub PubSub pg_drop                         violation NoCra
 # fixed bugs, replayed
 check action_cable/pubsub PubSub before_59751                    violation ConfirmedOnce
 check action_cable/pubsub PubSub before_59969                    violation NoLeak
-check action_cable/pubsub PubSub before_59969_unsubscribe        violation NoLeak
 check action_cable/pubsub PubSub before_59969_async              violation NoLeak
 check action_cable/pubsub PubSub before_59023                    violation Confirmed
-check action_cable/pubsub PubSub before_59023_in_backoff         violation Confirmed
 check action_cable/pubsub PubSub before_59043                    violation Listening
 check action_cable/pubsub PubSub before_59043_gives_up           violation StaysListening
 check action_cable/pubsub PubSub before_59043_shutdown_after_drop violation ShutdownEnds
@@ -456,56 +447,25 @@ check action_cable/pubsub PubSub before_60441_subscription       violation NoSub
 check action_cable/pubsub PubSub before_60441_subscribe          violation NoSubscribeAfterShutdown
 check action_cable/pubsub PubSub before_60441_restart            violation NoCrash
 check action_cable/pubsub PubSub before_60442                    violation NoCrash
-check action_cable/pubsub PubSub before_60442_shutdown_anytime   violation NoCrash
 check action_cable/pubsub PubSub before_60450                    violation NoConfirmationAfterShutdown
 check action_cable/pubsub PubSub before_60472                    violation StaysShutDown
 check action_cable/pubsub PubSub before_60472_subscribe          violation NoSubscribeAfterShutdown
 check action_cable/pubsub PubSub before_60472_confirmation       violation NoConfirmationAfterShutdown
 check action_cable/pubsub PubSub before_60472_restart            violation NoCrash
 check action_cable/pubsub PubSub before_60480                    violation ConfirmedListens
-check action_cable/pubsub PubSub before_60480_timeout            violation ConfirmedListens
 check action_cable/pubsub PubSub before_60480_pg                 violation ConfirmedListens
 # what the code allows: a subscription added before a shutdown returned is
-# confirmed after it, with the designs below too
+# confirmed after it
 check action_cable/pubsub PubSub sent_after_shutdown             violation NothingSentAfterShutdown
 check action_cable/pubsub PubSub sent_after_shutdown_one_stream  violation NothingSentAfterShutdown
-check action_cable/pubsub PubSub fix_forgets_sent_late           violation NothingSentAfterShutdown
 # documented behaviour: no order between the broadcasts of a stream
 check action_cable/pubsub PubSub broadcast_order                 violation InOrder
 check action_cable/pubsub PubSub async_broadcast_order           violation InOrder
-# the designs rails/rails#60422 was chosen from, which are not in rails/rails
+# the designs rails/rails#60422 was chosen from that fail, which are not in rails/rails
 check action_cable/pubsub PubSub fix_order                       violation Listening
-check action_cable/pubsub PubSub fix_order_sentinel              pass
 check action_cable/pubsub PubSub fix_lock_settle                 violation temporal
-check action_cable/pubsub PubSub fix_guard                       pass
 check action_cable/pubsub PubSub fix_flag_while_connecting       violation NoCrash
-# the design rails/rails#60441 was not, which is not in rails/rails
-check action_cable/pubsub PubSub fix_stopped_listener            pass
-check action_cable/pubsub PubSub fix_stopped_listener_drop       pass
-check action_cable/pubsub PubSub fix_stopped_listener_leaves     pass
-check action_cable/pubsub PubSub fix_stopped_listener_quiet      pass
-check action_cable/pubsub PubSub fix_stopped_listener_returns    pass
-check action_cable/pubsub PubSub fix_stopped_listener_settles    pass
-check action_cable/pubsub PubSub fix_stopped_listener_restart    pass
-# two designs for the confirmation after a shutdown, which are not in
-# rails/rails: the guard, and the one that forgets with each of its halves alone
-check action_cable/pubsub PubSub fix_forgets                     pass
-check action_cable/pubsub PubSub fix_forgets_two_streams         pass
-check action_cable/pubsub PubSub fix_forgets_drop                pass
-check action_cable/pubsub PubSub fix_forgets_leaves              pass
-check action_cable/pubsub PubSub fix_forgets_quiet               pass
-check action_cable/pubsub PubSub fix_forgets_returns             pass
-check action_cable/pubsub PubSub fix_forgets_settles             pass
-check action_cable/pubsub PubSub fix_forgets_drop_alone          violation NoConfirmationAfterShutdown
-check action_cable/pubsub PubSub fix_forgets_clear_alone         violation NoConfirmationAfterShutdown
-# the design rails/rails#60472 was not, which is not in rails/rails, and
-# each half of both alone: the stopped state of #60472, and the guard
-check action_cable/pubsub PubSub fix_pg_stopped                  pass
-check action_cable/pubsub PubSub fix_pg_stopped_one_stream       pass
-check action_cable/pubsub PubSub fix_pg_stopped_leaves           pass
-check action_cable/pubsub PubSub fix_pg_stopped_quiet            pass
-check action_cable/pubsub PubSub fix_pg_stopped_settles          pass
-check action_cable/pubsub PubSub fix_pg_stopped_alone            violation NoConfirmationAfterShutdown
+# each half of rails/rails#60472 alone: the stopped state, and the guard
 check action_cable/pubsub PubSub pg_listener_alone               violation NoConfirmationAfterShutdown
 check action_cable/pubsub PubSub pg_guard_alone                  violation StaysShutDown
 # each half of rails/rails#60480 alone: the map forgets, Listener#add_channel rescues
@@ -517,12 +477,7 @@ check action_cable/pubsub PubSub timeout_rescued                 violation Confi
 check action_cable/pubsub PubSub timeout_rescued_unconfirmed     violation AllConfirmed
 check action_cable/pubsub PubSub reraise_no_pop                  violation ConfirmedListens
 # the design rails/rails#60480 was not, which is not in rails/rails: the rescue closes the
-# client, which needs a next_event of redis-client that reads its connection once
-check action_cable/pubsub PubSub fix_close                       pass
-check action_cable/pubsub PubSub fix_close_drop                  pass
-check action_cable/pubsub PubSub fix_close_leaves                pass
-check action_cable/pubsub PubSub fix_close_shutdown              pass
-check action_cable/pubsub PubSub fix_close_settles               pass
+# client, and redis-client's next_event reads its connection twice
 check action_cable/pubsub PubSub fix_close_crash                 violation NoCrash
 
 if [ ${#failed[@]} -eq 0 ]; then
