@@ -72,6 +72,10 @@ TLC_BIN=manyan bin/check
 
 TLC stays the reference: confirm a finding with it before it counts.
 
+`bin/check` with paths runs only the configurations of the models in them, e.g. `bin/check active_record/pool` or `bin/check action_cable`.
+
+Each configuration prints the seconds it took, and the run ends with the ten slowest.
+
 `bin/trace <dir> <module> <config>` prints the trace of one configuration, each state as its difference from the one before:
 
 ```sh
