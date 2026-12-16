@@ -278,13 +278,13 @@ Three more constants, and three more values of `UserSavepoint`, are other fixes 
 | `returns` | the same under `FairSpec` with three nested transactions and `_lazy: false`, `Returns` only | holds |
 | `retries_two` | `connection_retries: 2`, up to nine dropped round trips | holds, 70,640 states |
 | `deadline` | `retry_deadline` of one tick, where a failed round trip and a backoff may each take one, and up to twelve dropped round trips: the properties of `main`, and `DeadlineRespected` with the deadline itself as the limit | holds, 268,575 states |
-| `three_levels` | three nested transactions, the properties of `main` | holds, 98,909 states |
-| `eager` | `three_levels` where the application also begins transactions with `_lazy: false`, and the server rejects a `SAVEPOINT` outside any transaction | holds, 119,331 states |
+| `eager` | three nested transactions, which the application also begins with `_lazy: false`, and the server rejects a `SAVEPOINT` outside any transaction: the properties of `main` | holds, 119,331 states |
 | `user_savepoint` | `eager` where the application also makes a savepoint of its own: the properties of `main`, and `SavepointKept` | holds, 189,260 states |
-| `commit`, `commit_user_savepoint` | `main` and `user_savepoint` with `CommitQueries`: their properties, `CommitReachesTransaction` and `ReleaseReachesSavepoint` | hold, 26,660 and 132,576 states |
-| `rescues` | `commit` with `Rescues`: its properties | holds, 38,223 states |
+| `rescues` | `main` with `CommitQueries` and `Rescues`: its properties, `CommitReachesTransaction` and `ReleaseReachesSavepoint` | holds, 38,223 states |
 | `rescues_retries_two`, `rescues_deadline`, `rescues_user_savepoint` | the same on `retries_two`, `deadline` and `user_savepoint` | hold, 84,078, 275,759 and 208,871 states |
 | `rescues_returns` | the same on `returns`, `Returns` only | holds |
+
+Three are not kept, as a larger one has their constants and properties and only adds behaviour: `three_levels` (98,909 states) is `eager` without the `_lazy: false` begin, and `commit` (26,660) and `commit_user_savepoint` (132,576) are `rescues` and `rescues_user_savepoint` without the rescue inside a block.
 
 Every configuration of current main has `verify!` in a dirty transaction. Those without `Rescues` and `CommitQueries` are what they were at `0ee00c2d630e`, with a few more states: a reconnect that failed now leaves `@needs_reconnect` set. #60593 and #60597 change only those with `Rescues`.
 
@@ -332,8 +332,8 @@ With three nested transactions, run with manyan on `bdc5ca54357d`:
 | `before_60301` | #60301, `TxKept` only | violated in 18 states |
 | `before_60312` | #60312, `NoInternalError` only | violated in 43 states |
 | `before_60315` | #60315, `deadline` with `DeadlineRespected` only | violated in 30 states |
-| `before_60319` | #60319, `three_levels` with `TxKept` only | violated in 61 states |
-| `before_60330` | #60330, `three_levels` with `NoInternalError` only | violated in 73 states |
+| `before_60319` | #60319, three nested transactions, `TxKept` only | violated in 61 states |
+| `before_60330` | #60330, three nested transactions, `NoInternalError` only | violated in 73 states |
 | `before_60349` | #60349, `user_savepoint` with `SavepointKept` only | violated in 28 states |
 | `before_60349_raises` | the same, `NoInternalError` only | violated in 35 states |
 | `before_60351` | #60351, `eager` with `NoAutocommit` only | violated in 39 states |
@@ -352,15 +352,15 @@ With three nested transactions, run with manyan on `bdc5ca54357d`:
 
 | Configuration | Meaning | Result |
 |---|---|---|
-| `restore_guard_cleared` | a variant of #60330: the guard set to false afterwards, on `three_levels` | `NoInternalError` violated in 38 states |
+| `restore_guard_cleared` | a variant of #60330: the guard set to false afterwards, with three nested transactions | `NoInternalError` violated in 38 states |
 | `clears_unmat` | another fix for `before_60330`: the flag worked out again when a transaction is popped | `NoInternalError` violated in 79 states |
 | `skips_restoring` | another: `materialize_transactions` skips a transaction being restored | `TxAgreement` violated in 83 states |
 | `bare_savepoint` | another: `begin_savepoint_transaction` does not materialize, with `_lazy: false` | `NoInternalError` violated in 17 states |
 | `rescues_skips_restoring` | another fix for `before_60593`: `materialize_transactions` skips a transaction being restored, on `rescues` | `NoInternalError` violated in 70 states |
 | `savepoint_resent` | another fix for `before_60349`: a restore sends the application's `SAVEPOINT` again | `SavepointKept` violated in 28 states |
-| `savepoint_resent_no_restart` | the same, and a transaction with a savepoint is not restarted | holds, 346,968 states |
-| `savepoint_no_restore` | another: a transaction with a savepoint is neither restored nor restarted, and stays clean | holds, 212,542 states |
 | `subscriber_restore_design` | a fix for `subscriber_restore_autocommits` and `subscriber_restore_drops`: `raise_if_aborted` after `ensure_connection_ready` and after the `verify` of a commit, and no retry of `reconnect!` once the transactions are not `restorable?`. `subscribers` with a subscriber of `"restore"` too, without `NoInternalError` | holds, 110,700 states |
+
+Two more designs for `before_60349` held and are not kept as configurations, as #60349 is neither: `savepoint_resent_no_restart`, `savepoint_resent` where a transaction with a savepoint is not restarted either, held in 346,968 states, and `savepoint_no_restore`, where such a transaction is neither restored nor restarted and stays clean, in 212,542. Their values of `UserSavepoint` stay in the model.
 
 ## Open findings
 
@@ -985,8 +985,8 @@ Run on SQLite, with `create_savepoint("first")` in a transaction:
 | Design | Configuration | Change | Result | What the application sees after a reconnect |
 |---|---|---|---|---|
 | `"resent"` | `savepoint_resent` | `restore!` sends the application's `SAVEPOINT` again after the `BEGIN` or `SAVEPOINT` it followed | `SavepointKept` fails | the transaction and the savepoint are restored |
-| `"resent_no_restart"` | `savepoint_resent_no_restart` | the same, and a transaction with a savepoint is not `restartable?` | holds | the same |
-| `"no_restore"` | `savepoint_no_restore` | a transaction with a savepoint is neither `restorable?` nor `restartable?`, and stays clean | holds | as with #60349 |
+| `"resent_no_restart"` | not kept | the same, and a transaction with a savepoint is not `restartable?` | holds, 346,968 states | the same |
+| `"no_restore"` | not kept | a transaction with a savepoint is neither `restorable?` nor `restartable?`, and stays clean | holds, 212,542 states | as with #60349 |
 
 - `"resent"` fails with the trace above, which has no reconnect in it: it keeps a restore from losing the savepoint, and not a restart.
 - `"resent_no_restart"` holds, and is the only design where the call that lost the connection returns. It buys little: a transaction is restored only while it is clean, so the restore it adds covers a connection lost between the `SAVEPOINT` and the next query. For that the adapter has to remember the application's savepoints by name, in order with those of the transaction blocks, and forget them on a release, where the model has one.
