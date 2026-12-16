@@ -112,13 +112,6 @@ check active_record/adapter Adapter rescues_returns             pass
 check active_record/adapter Adapter rescues_retries_two         pass
 check active_record/adapter Adapter rescues_deadline            pass
 check active_record/adapter Adapter rescues_user_savepoint      pass
-# open on rails/rails bc6dccadaa84, and the design
-check active_record/adapter Adapter release_elsewhere           violation ReleaseReachesSavepoint
-check active_record/adapter Adapter designs                     pass
-check active_record/adapter Adapter designs_returns             pass
-check active_record/adapter Adapter designs_retries_two         pass
-check active_record/adapter Adapter designs_deadline            pass
-check active_record/adapter Adapter designs_user_savepoint      pass
 # another fix for before_60593, checked as a design
 check active_record/adapter Adapter rescues_skips_restoring     violation NoInternalError
 # other fixes for before_60349, variants not in rails/rails
@@ -145,6 +138,7 @@ check active_record/adapter Adapter before_60105                violation Commit
 check active_record/adapter Adapter before_60562                violation NoAutocommit
 check active_record/adapter Adapter before_60564                violation NoAutocommit
 check active_record/adapter Adapter before_60593                violation NoInternalError
+check active_record/adapter Adapter before_60597                violation ReleaseReachesSavepoint
 
 # checked once for their size, not here (see active_record/interrupt/README.md): main_four_interrupts, pool_main, pool_stalled_main, pool_stalled_fixed, stalled_cancel_on_reconnect, stalled_59172, main_three_interrupts, main_four_interrupts_clean
 # rails/rails 8b2071180a6a, where an interrupt can abandon a query: the code as it is

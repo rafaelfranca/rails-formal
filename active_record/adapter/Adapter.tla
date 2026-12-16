@@ -1,7 +1,7 @@
 ------------------------------ MODULE Adapter ------------------------------
 (* Queries, verify! and reconnect! of
    ActiveRecord::ConnectionAdapters::AbstractAdapter with its
-   TransactionManager, as of rails/rails bc6dccadaa84. One thread, so there
+   TransactionManager, as of rails/rails a42d5fc731f7. One thread, so there
    are no interleavings: what is explored is which round trip to the server
    fails. One step of the model is one round trip (a query, a ping, a
    connect) with the Ruby around it. README.md maps actions to methods.
@@ -81,10 +81,10 @@
                        checkout of a pinned connection called verify! there
                        too
 
-   These four are TRUE for the code as it is, and FALSE replays the code
+   These five are TRUE for the code as it is, and FALSE replays the code
    before the fix. Each needs an application that rescues an error inside a
-   transaction block (Rescues), and the first and the third a COMMIT that is
-   a query (CommitQueries).
+   transaction block (Rescues), and the first, the third and the fifth a
+   COMMIT that is a query (CommitQueries).
    CommitGuard         #60105: restorable? is false while commit_transaction
                        commits a transaction that is dirty?
                        (@committing_dirty), so its COMMIT does not reconnect
@@ -97,12 +97,9 @@
    RestoresFirst       #60593: materialize_transactions calls verify! first
                        when a transaction is @restoring, which a failed
                        reconnect left it (#60562)
-
-   This one is a fix for what the model finds on the code as it is, checked
-   as a design. It is not in rails/rails: FALSE is the code as it is.
-   VerifiesBeforeCommit commit_transaction calls verify before it pops a
-                       transaction that is materialized?, so a reconnect
-                       restores that one too
+   VerifiesBeforeCommit #60597: commit_transaction calls verify before it
+                       pops a transaction that is materialized?, so a
+                       reconnect restores that one too
 
    The others choose the environment. With Rescues the application may
    rescue the connection error of a call inside the transaction blocks it is in,
@@ -680,7 +677,7 @@ AppCommit ==
   /\ CommitQueries /\ Idle /\ Txs(cur) # <<>> /\ appTx = Len(Txs(cur))
   /\ StartCall([Blank EXCEPT !.m = "commit", !.tm = cur])
 
-\* a design: commit_transaction calls verify before it pops a transaction
+\* #60597: commit_transaction calls verify before it pops a transaction
 \* that is materialized and clean, so a reconnect restores that one too. Not
 \* for a transaction that restarts its parent, which sends nothing. The
 \* verify is inside the begin whose ensure pops, so the transaction is
@@ -738,7 +735,7 @@ CDone ==
 \* thrown away. Left out: the reconnect that rollback may try.
 CRescue ==
   /\ Raised({"commit"})
-  \* when the verify of the design raised, the ensure around it pops
+  \* when the verify of #60597 raised, the ensure around it pops
   /\ LET popped == IF Top.pc = "pop"
                      THEN [tms EXCEPT ![Top.tm].txs = SubSeq(@, 1, Len(@) - 1)] ELSE tms
      IN
