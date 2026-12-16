@@ -155,6 +155,16 @@ check active_record/adapter Adapter before_60562                violation NoAuto
 check active_record/adapter Adapter before_60564                violation NoAutocommit
 check active_record/adapter Adapter before_60593                violation NoInternalError
 check active_record/adapter Adapter before_60597                violation ReleaseReachesSavepoint
+# a deadlock, after which MySQL has rolled the whole transaction back: the code as it is, where the block goes on outside any transaction (rails/rails#60607)
+check active_record/adapter Adapter deadlock_autocommits        violation NoAutocommit
+# rails/rails#60608, which is open, at 32b447ee7a7: TransactionAborted, and restorable? is false for an aborted transaction
+check active_record/adapter Adapter deadlock_60608              pass
+check active_record/adapter Adapter deadlock_60608_three_levels pass
+check active_record/adapter Adapter deadlock_60608_retries_two  pass
+check active_record/adapter Adapter deadlock_60608_user_savepoint pass
+# the same at 464fefac0d6, where a reconnect restores an aborted transaction
+check active_record/adapter Adapter deadlock_60608_restores         violation NoTransactionLeft
+check active_record/adapter Adapter deadlock_60608_restores_aborted violation AbortedIsRolledBack
 
 # checked once for their size, not here (see active_record/interrupt/README.md): main_four_interrupts, pool_main, pool_stalled_main, pool_stalled_fixed, stalled_cancel_on_reconnect, stalled_59172, main_three_interrupts, main_four_interrupts_clean
 # rails/rails 8b2071180a6a, where an interrupt can abandon a query: the code as it is
