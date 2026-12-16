@@ -57,37 +57,36 @@ check() { # <dir> <module> <config> <pass|violation> [violated invariant or acti
 }
 
 check active_record/pinned_lease PinnedLease before_60182    violation
-check active_record/pinned_lease PinnedLease after_60182     pass
+check active_record/pinned_lease PinnedLease main            pass
 check active_record/pinned_lease PinnedLease unpin_in_flight violation
 
-# checked once for their size, not here (see active_record/pool/README.md): checkout_ends, faults_checkout_ends, wide, flush_zero_checkout_ends, maintenance, maintenance_flush_zero, forced_maintenance, pinned_tx_any, unpin_locked_any, unpin_locked_tx, unpin_locked_tx_any, unpin_atomic_any, unpin_atomic_tx, unpin_atomic_tx_any, stalled, stalled_flush_zero, stalled_faults
+# checked once for their size, not here (see active_record/pool/README.md): faults_checkout_ends, wide, flush_zero_checkout_ends, forced_maintenance, unpin_anytime_any, unpin_anytime_tx, unpin_anytime_tx_any, unpin_anytime_any_lockless, stalled, stalled_flush_zero, stalled_faults
 # the code as it is
 check active_record/pool Pool main                      pass
 check active_record/pool Pool faults                    pass
-check active_record/pool Pool flush_zero                pass
 check active_record/pool Pool maintenance_sync          pass
 check active_record/pool Pool maintenance_checkout_ends pass
 check active_record/pool Pool pinned                    pass
 check active_record/pool Pool pinned_group              pass
+check active_record/pool Pool pinned_lockless           pass
+check active_record/pool Pool pinned_group_lockless     pass
+check active_record/pool Pool unpin_anytime             pass
+check active_record/pool Pool unpin_anytime_lockless    pass
 check active_record/pool Pool pinned_tx                 pass
 check active_record/pool Pool fibers                    pass
-check active_record/pool Pool group_signalled_first     pass
 check active_record/pool Pool dead_reclaimed            pass
 check active_record/pool Pool discard                   pass
 check active_record/pool Pool stalled_checkout_ends     pass
+check active_record/pool Pool stalled_unpin_anytime     pass
 check active_record/pool Pool spurious                  pass
 # what is still open in it
 check active_record/pool Pool pinned_unpin_in_flight    violation HolderOwns
 check active_record/pool Pool fibers_abandoned          violation temporal
 check active_record/pool Pool discard_during_connect    violation CheckoutReturnsLeased
 check active_record/pool Pool faults_maintenance        violation NoStrandedWaiter
-check active_record/pool Pool late_unpin                violation GroupWaits
-check active_record/pool Pool late_unpin_deadlock       violation NoLockCycle
-check active_record/pool Pool late_unpin_raises         violation NoPoolError
-check active_record/pool Pool late_unpin_disconnect     violation PinnedDisconnectIsPinned
-# two designs for the late unpin: unpin_connection! takes the reaper lock; or it runs in one critical section, and a group operation keeps the monitor from its last look to the end of its block
-check active_record/pool Pool unpin_locked              pass
-check active_record/pool Pool unpin_atomic              pass
+# what the check for concurrent use (rails/rails#60621) raises for, as it should: a borrower after the unpin, and a thread whose connection a forced group operation took
+check active_record/pool Pool owner_check_unpin_in_flight violation CheckNeverRaises
+check active_record/pool Pool owner_check_forced        violation CheckNeverRaises
 # fixed bugs, replayed
 check active_record/pool Pool before_4992df6            violation LeaseRecorded
 check active_record/pool Pool before_fb13445            violation NoLeak
@@ -95,7 +94,6 @@ check active_record/pool Pool before_9dbbff9            violation LockExcludes
 check active_record/pool Pool before_60249              violation NoStrandedWaiter
 check active_record/pool Pool before_60249_flush        violation NoStrandedWaiter
 check active_record/pool Pool before_60256              violation MaintainingCounts
-check active_record/pool Pool before_60257              violation GroupWaits
 check active_record/pool Pool before_60257_spins        violation CollectedBounded
 check active_record/pool Pool before_60258              violation AvailIsIdle
 check active_record/pool Pool before_60259              violation GroupSignalledFirst
@@ -109,19 +107,22 @@ check active_record/pool Pool before_59172_lost_signal  violation NoLostSignal
 check active_record/pool Pool before_59172_spurious     violation NoLostSignal
 check active_record/pool Pool before_59172_signal_to_nobody violation NoSignalToNobody
 check active_record/pool Pool before_60610              violation NoWaiterBehindStalled
+check active_record/pool Pool before_60612              violation GroupWaits
+check active_record/pool Pool before_60612_deadlock     violation NoLockCycle
+check active_record/pool Pool before_60612_raises       violation NoPoolError
+check active_record/pool Pool before_60612_disconnect   violation PinnedDisconnectIsPinned
+check active_record/pool Pool before_60621              violation CheckNeverRaises
+check active_record/pool Pool before_60621_disconnect   violation CheckNeverRaises
 
 # the code as it is
 check active_record/adapter Adapter main                        pass
 check active_record/adapter Adapter returns                     pass
 check active_record/adapter Adapter retries_two                 pass
 check active_record/adapter Adapter deadline                    pass
-check active_record/adapter Adapter three_levels                pass
 check active_record/adapter Adapter eager                       pass
 check active_record/adapter Adapter user_savepoint              pass
 # the same where COMMIT and RELEASE SAVEPOINT are queries, and where the
 # application rescues a connection error inside a transaction block
-check active_record/adapter Adapter commit                      pass
-check active_record/adapter Adapter commit_user_savepoint       pass
 check active_record/adapter Adapter rescues                     pass
 check active_record/adapter Adapter rescues_returns             pass
 check active_record/adapter Adapter rescues_retries_two         pass
@@ -129,10 +130,8 @@ check active_record/adapter Adapter rescues_deadline            pass
 check active_record/adapter Adapter rescues_user_savepoint      pass
 # another fix for before_60593, checked as a design
 check active_record/adapter Adapter rescues_skips_restoring     violation NoInternalError
-# other fixes for before_60349, variants not in rails/rails
+# another fix for before_60349, a design not in rails/rails
 check active_record/adapter Adapter savepoint_resent            violation SavepointKept
-check active_record/adapter Adapter savepoint_resent_no_restart pass
-check active_record/adapter Adapter savepoint_no_restore        pass
 # other fixes for before_60330, checked as designs
 check active_record/adapter Adapter restore_guard_cleared       violation NoInternalError
 check active_record/adapter Adapter clears_unmat                violation NoInternalError
@@ -154,25 +153,37 @@ check active_record/adapter Adapter before_60562                violation NoAuto
 check active_record/adapter Adapter before_60564                violation NoAutocommit
 check active_record/adapter Adapter before_60593                violation NoInternalError
 check active_record/adapter Adapter before_60597                violation ReleaseReachesSavepoint
-# a deadlock, after which MySQL has rolled the whole transaction back: the code as it is, where the block goes on outside any transaction (rails/rails#60607)
-check active_record/adapter Adapter deadlock_autocommits        violation NoAutocommit
-# rails/rails#60608, which is open, at 32b447ee7a7: TransactionAborted, and restorable? is false for an aborted transaction
-check active_record/adapter Adapter deadlock_60608              pass
-check active_record/adapter Adapter deadlock_60608_three_levels pass
-check active_record/adapter Adapter deadlock_60608_retries_two  pass
-check active_record/adapter Adapter deadlock_60608_user_savepoint pass
-# the same at 464fefac0d6, where a reconnect restores an aborted transaction
+check active_record/adapter Adapter before_60608                violation NoAutocommit
+check active_record/adapter Adapter before_60625_restart        violation NoAutocommit
+check active_record/adapter Adapter before_60625_start          violation NoAutocommit
+# a deadlock, after which MySQL has rolled the whole transaction back (rails/rails#60608, #60625): the code as it is
+check active_record/adapter Adapter deadlock                    pass
+check active_record/adapter Adapter deadlock_three_levels       pass
+check active_record/adapter Adapter deadlock_retries_two        pass
+check active_record/adapter Adapter deadlock_user_savepoint     pass
+# the same with subscribers of start_transaction.active_record and of the :restart outcome that run a statement
+check active_record/adapter Adapter subscribers                 pass
+check active_record/adapter Adapter subscribers_three_levels    pass
+check active_record/adapter Adapter subscribers_no_restart      pass
+# open: a subscriber of the start event of a restore, a restart that a subscriber or a lost connection breaks
+check active_record/adapter Adapter subscriber_restore_autocommits violation NoAutocommit
+check active_record/adapter Adapter subscriber_restore_drops       violation TxKept
+check active_record/adapter Adapter subscriber_eager_autocommits   violation NoAutocommit
+check active_record/adapter Adapter subscriber_restart_unstarted   violation InstrumenterStarted
+check active_record/adapter Adapter restart_unstarted              violation InstrumenterStarted
+# as rails/rails#60625 leaves it: without ROLLBACK AND CHAIN the :restart event is before the ROLLBACK
+check active_record/adapter Adapter subscriber_restart_no_restart  violation NoAutocommit
+# a fix for the two subscriber_restore_* findings, checked as a design
+check active_record/adapter Adapter subscriber_restore_design   pass
+# rails/rails#60608 at 464fefac0d6, before restorable? looked at aborted?: a reconnect restores an aborted transaction
 check active_record/adapter Adapter deadlock_60608_restores         violation NoTransactionLeft
 check active_record/adapter Adapter deadlock_60608_restores_aborted violation AbortedIsRolledBack
 
-# checked once for their size, not here (see active_record/interrupt/README.md): main_four_interrupts, pool_main, pool_stalled_fixed, stalled_cancel_on_reconnect, stalled_main, main_three_interrupts, main_four_interrupts_clean
-# rails/rails 8b2071180a6a, where an interrupt can abandon a query: the code as it is
+# checked once for their size, not here (see active_record/interrupt/README.md): main_four_interrupts, pool_main, pool_stalled_fixed, stalled_main, main_three_interrupts, main_four_interrupts_clean
+# rails/rails a42d5fc731f7, and the pool of bf7957a6acc4, where an interrupt can abandon a query: the code as it is
 check active_record/interrupt Interrupt main                                    pass
-check active_record/interrupt Interrupt main_two_interrupts                     pass
 check active_record/interrupt Interrupt main_lost_connection                    pass
-check active_record/interrupt Interrupt main_lost_transactions                  pass
 check active_record/interrupt Interrupt main_failed_connect                     pass
-check active_record/interrupt Interrupt main_reconnect                          pass
 check active_record/interrupt Interrupt main_reconnect_two_interrupts           pass
 check active_record/interrupt Interrupt main_rescues_thrown                     pass
 # open on main: the wait inside a transaction, the statement each reconnect leaves running, with flush and without
@@ -184,7 +195,8 @@ check active_record/interrupt Interrupt pool_main_backends                      
 check active_record/interrupt Interrupt main_no_flush_orphan                    violation NoOrphan
 check active_record/interrupt Interrupt main_no_flush_backends                  violation BackendsBounded
 check active_record/interrupt Interrupt main_no_flush_orphan_lock               violation OrphanNeverBlocks
-# open on main: a server that stops answering, where the wait is bounded since rails/rails#59172, and three and four interrupts before a COMMIT, which lose nothing more
+# open on main: a server that stops answering, where the wait is bounded since rails/rails#59172, and three and four interrupts before a COMMIT, which lose nothing more;
+# three end inside a restore or at the end of its :immediate block, which the verify of rails/rails#60597 does not see, and four leave a query in progress, which it skips
 check active_record/interrupt Interrupt stalled_main_waits                      violation NoCheckoutBehindStall
 check active_record/interrupt Interrupt main_three_interrupts_commit            violation CommitReachesTransaction
 check active_record/interrupt Interrupt main_four_interrupts_commit             violation CommitReachesTransaction
@@ -196,52 +208,35 @@ check active_record/interrupt Interrupt before_60105_savepoint                  
 check active_record/interrupt Interrupt before_60105_commit_elsewhere           violation CommitReachesTransaction
 check active_record/interrupt Interrupt before_60105_commit_lost                violation CommitMeansCommitted
 check active_record/interrupt Interrupt before_60105_leak                       violation NoLeakedSocket
-# what it was like before #60105 where main is now worse: no orphan without flush, and a COMMIT that waits
-check active_record/interrupt Interrupt before_60105_no_flush                   pass
-check active_record/interrupt Interrupt before_60105_two_interrupts_commit      pass
+# what held before rails/rails#60105 where main is now worse: no orphan without flush, and a COMMIT that waits
+check active_record/interrupt Interrupt held_before_60105_no_flush                pass
+check active_record/interrupt Interrupt held_before_60105_two_interrupts_commit    pass
 # replay: before rails/rails#60545
 check active_record/interrupt Interrupt before_60545                            violation NoStrayTransaction
 # replays: before rails/rails#60561, a second interrupt before the transaction is dirty, and before #60562, a failed connect
 check active_record/interrupt Interrupt before_60561                            violation CommitReachesTransaction
 check active_record/interrupt Interrupt before_60562                            violation NoAutocommit
-check active_record/interrupt Interrupt before_60562_failed_connect             violation NoAutocommit
 # replays: before rails/rails#60564, a connection thrown away and connected again, and an application that rescues around the block that threw it away
 check active_record/interrupt Interrupt before_60564                            violation NoLeakedSocket
 check active_record/interrupt Interrupt before_60564_rescues_thrown             violation NoAutocommit
 # replays: before rails/rails#60594, an interrupt in the ensure that throws the connection away, after one once the block
-# returned and after two from BEGIN; and the mask of it that does not hold back a kill
+# returned; and the mask of it that does not hold back a kill
 check active_record/interrupt Interrupt before_60594                            violation NoStrayTransaction
-check active_record/interrupt Interrupt before_60594_three_interrupts           violation NoStrayTransaction
 check active_record/interrupt Interrupt exception_mask                          violation CheckedInClean
 # replays: before rails/rails#59172, a checkout behind a preconnect that the server does not answer, and its ConnectionTimeoutError
 check active_record/interrupt Interrupt before_59172                            violation NoCheckoutBehindStall
 check active_record/interrupt Interrupt before_59172_raises                     violation NoTimeoutBehindStall
 # replay: before rails/rails#60598, a savepoint that an interrupt left on the stack, which the outer block commits in place of its own transaction
 check active_record/interrupt Interrupt before_60598                            violation CommitMeansCommitted
-# #60562 on the cancel that is left out, and the shapes of it that do not hold
-check active_record/interrupt Interrupt keep_transactions                       pass
-check active_record/interrupt Interrupt keep_transactions_two_interrupts        pass
-check active_record/interrupt Interrupt keep_transactions_lost_connection       pass
-check active_record/interrupt Interrupt keep_transactions_four_interrupts       pass
+# replay: before rails/rails#60597, three interrupts, the last before the reconnect of a statement resets the socket: the COMMIT reconnects once its transaction is popped
+check active_record/interrupt Interrupt before_60597                            violation CommitReachesTransaction
+# the shapes of #60562 and #60564 that do not hold, checked on the cancel that is left out
 check active_record/interrupt Interrupt keep_transactions_unmasked              violation NoAutocommit
 check active_record/interrupt Interrupt keep_transactions_thrown                violation NoAutocommit
-check active_record/interrupt Interrupt fixed_lost_transactions                 violation NoAutocommit
-check active_record/interrupt Interrupt fixed_thrown                            violation NoAutocommit
-# #60564 on the cancel that is left out, and the shapes of it that do not hold
-check active_record/interrupt Interrupt thrown_away                             pass
-check active_record/interrupt Interrupt thrown_away_two_interrupts              pass
-check active_record/interrupt Interrupt thrown_away_lost_connection             pass
-check active_record/interrupt Interrupt thrown_away_three_faults                pass
-check active_record/interrupt Interrupt thrown_away_three_interrupts            pass
 check active_record/interrupt Interrupt thrown_away_remove_first                violation NoLeakedSocket
 check active_record/interrupt Interrupt thrown_away_mark_last                   violation NoLeakedSocket
 check active_record/interrupt Interrupt thrown_away_invalidate_only             violation NoLeakedSocket
-check active_record/interrupt Interrupt fixed_two_interrupts_leak               violation NoLeakedSocket
-check active_record/interrupt Interrupt fixed_lost_connection_leak              violation NoLeakedSocket
-# #60562 and #60564 together on the cancel
-check active_record/interrupt Interrupt fixed_all                               pass
-check active_record/interrupt Interrupt fixed_all_two_interrupts                pass
-# the cancel before reset and close, which is left out of Rails (6ad658931228): bounded, blocking, late or skipped
+# the cancel before reset and close, which is left out of Rails (6ad658931228): bounded or blocking
 check active_record/interrupt Interrupt fixed                                   pass
 check active_record/interrupt Interrupt fixed_two_interrupts                    pass
 check active_record/interrupt Interrupt fixed_lost_connection                   pass
@@ -252,15 +247,6 @@ check active_record/interrupt Interrupt fixed_waits_in_tx                       
 check active_record/interrupt Interrupt stalled_fixed_orphan                    violation NoOrphan
 check active_record/interrupt Interrupt pool_stalled_fixed_checkout             violation NoCheckoutBehindStall
 check active_record/interrupt Interrupt stalled_fixed_blocking_cancel           violation DisconnectNeverWaits
-check active_record/interrupt Interrupt fixed_late_cancel                       pass
-check active_record/interrupt Interrupt fixed_late_cancel_orphan                violation NoOrphan
-check active_record/interrupt Interrupt fixed_late_cancel_backends              violation BackendsBounded
-check active_record/interrupt Interrupt fixed_late_cancel_orphan_lock           violation OrphanNeverBlocks
-check active_record/interrupt Interrupt fixed_skipped_cancel                    pass
-check active_record/interrupt Interrupt fixed_skipped_cancel_orphan             violation NoOrphan
-check active_record/interrupt Interrupt fixed_skipped_cancel_backends           violation BackendsBounded
-check active_record/interrupt Interrupt fixed_skipped_cancel_orphan_lock        violation OrphanNeverBlocks
-check active_record/interrupt Interrupt cancel_on_reconnect_orphan              violation NoOrphan
 # Mysql2Adapter and TrilogyAdapter, which do not wait
 check active_record/interrupt Interrupt mysql                                   pass
 check active_record/interrupt Interrupt mysql_orphan                            violation NoOrphan
@@ -354,16 +340,13 @@ check active_support/parallelization Parallelization crash                      
 check active_support/parallelization Parallelization crash_stealing                       pass
 check active_support/parallelization Parallelization interrupt                            pass
 check active_support/parallelization Parallelization interrupt_stealing                   pass
-check active_support/parallelization Parallelization early_stop                           pass
 check active_support/parallelization Parallelization early_stop_interrupt                 pass
 check active_support/parallelization Parallelization early_stop_interrupt_stealing        pass
 check active_support/parallelization Parallelization early_stop_once                      pass
 check active_support/parallelization Parallelization early_stop_once_stealing             pass
 check active_support/parallelization Parallelization early_stop_report_fails              pass
 check active_support/parallelization Parallelization early_stop_report_fails_stealing     pass
-check active_support/parallelization Parallelization report_fails                         pass
 check active_support/parallelization Parallelization report_fails_stealing                pass
-check active_support/parallelization Parallelization crash_skips                          pass
 check active_support/parallelization Parallelization setup_unreported                     pass
 # what is still open in it
 check active_support/parallelization Parallelization setup_unreported_stealing            violation SetupReported
@@ -371,68 +354,30 @@ check active_support/parallelization Parallelization crash_unreported           
 # what the code allows by design, and variants of it
 check active_support/parallelization Parallelization registers_after_stop                 violation NeverActiveAfterStop
 check active_support/parallelization Parallelization two_maps                             violation temporal
-check active_support/parallelization Parallelization two_maps_stealing                    violation temporal
 check active_support/parallelization Parallelization two_maps_crash                       violation temporal
-check active_support/parallelization Parallelization two_maps_crash_stealing              violation temporal
 check active_support/parallelization Parallelization early_stop_no_exit_status            violation EarlyFails
 check active_support/parallelization Parallelization exit_status_at_join                  violation Accounted
 check active_support/parallelization Parallelization records_early                        violation Accounted
 # the designs rails/rails#60363 was chosen from, which are not in rails/rails
-check active_support/parallelization Parallelization rescues_setup                        pass
-check active_support/parallelization Parallelization rescues_setup_stealing               pass
-check active_support/parallelization Parallelization rescues_setup_silent                 pass
 check active_support/parallelization Parallelization rescues_setup_silent_stealing        violation SetupReported
 check active_support/parallelization Parallelization rescues_setup_early                  violation temporal
-check active_support/parallelization Parallelization rescues_setup_early_stealing         violation temporal
 check active_support/parallelization Parallelization stop_inactive                        violation temporal
-check active_support/parallelization Parallelization stop_inactive_stealing               pass
-check active_support/parallelization Parallelization stop_any                             pass
-check active_support/parallelization Parallelization stop_any_stealing                    pass
-check active_support/parallelization Parallelization stop_any_interrupt                   pass
-check active_support/parallelization Parallelization stop_any_interrupt_stealing          pass
 check active_support/parallelization Parallelization stop_any_silent                      violation NoSilentSkip
-check active_support/parallelization Parallelization stop_any_silent_stealing             violation NoSilentSkip
-check active_support/parallelization Parallelization stop_reports_main                    pass
-check active_support/parallelization Parallelization stop_reports_main_stealing           pass
-check active_support/parallelization Parallelization stop_reports                         pass
-check active_support/parallelization Parallelization stop_reports_stealing                pass
-check active_support/parallelization Parallelization stop_reports_interrupt               pass
-check active_support/parallelization Parallelization stop_reports_interrupt_stealing      pass
-check active_support/parallelization Parallelization stop_reports_late_main               pass
-check active_support/parallelization Parallelization stop_reports_late_main_stealing      pass
-check active_support/parallelization Parallelization stop_reports_late                    pass
-check active_support/parallelization Parallelization stop_reports_late_stealing           pass
-check active_support/parallelization Parallelization stop_reports_late_interrupt          pass
-check active_support/parallelization Parallelization stop_reports_late_interrupt_stealing pass
-check active_support/parallelization Parallelization stop_reports_no_stop_main            pass
-check active_support/parallelization Parallelization stop_reports_no_stop_main_stealing   pass
-check active_support/parallelization Parallelization stop_reports_no_stop                 pass
-check active_support/parallelization Parallelization stop_reports_no_stop_stealing        pass
-check active_support/parallelization Parallelization stop_reports_no_stop_interrupt       pass
-check active_support/parallelization Parallelization stop_reports_no_stop_interrupt_stealing pass
 check active_support/parallelization Parallelization stop_reports_no_stop_twice           violation ReportedOnce
 # fixed bugs, replayed
 check active_support/parallelization Parallelization before_57052                         violation temporal
 check active_support/parallelization Parallelization before_59730                         violation Accounted
 check active_support/parallelization Parallelization before_60320                         violation temporal
-check active_support/parallelization Parallelization before_60320_stealing                violation temporal
 check active_support/parallelization Parallelization before_60323                         violation Accounted
 check active_support/parallelization Parallelization before_60331                         violation temporal
-check active_support/parallelization Parallelization before_60331_stealing                violation temporal
 check active_support/parallelization Parallelization before_60331_late                    violation NoLateResult
 check active_support/parallelization Parallelization before_60363                         violation temporal
-check active_support/parallelization Parallelization before_60363_stealing                violation temporal
-check active_support/parallelization Parallelization before_60363_early_stop              violation temporal
-check active_support/parallelization Parallelization before_60363_early_stop_stealing     violation temporal
 check active_support/parallelization Parallelization before_60363_silent                  violation NoSilentSkip
-check active_support/parallelization Parallelization before_60363_silent_stealing         violation NoSilentSkip
-# checked once for their size, not here (see action_cable/pubsub/README.md): settles_drops, settles_shutdown_anytime, leaves_two_streams, leaves_shutdown, fix_stopped_listener_restart_leaves, forget_alone_stale
+# checked once for their size, not here (see action_cable/pubsub/README.md): settles_drops, settles_shutdown_anytime, leaves_two_streams, leaves_shutdown, forget_alone_stale
 # the code as it is
 check action_cable/pubsub PubSub main                            pass
 check action_cable/pubsub PubSub two_streams                     pass
-check action_cable/pubsub PubSub drop                            pass
 check action_cable/pubsub PubSub never_gives_up                  pass
-check action_cable/pubsub PubSub shutdown                        pass
 check action_cable/pubsub PubSub shutdown_drop                   pass
 check action_cable/pubsub PubSub shutdown_outage                 pass
 check action_cable/pubsub PubSub shutdown_returns                pass
@@ -441,12 +386,8 @@ check action_cable/pubsub PubSub shutdown_anytime_returns        pass
 check action_cable/pubsub PubSub shutdown_then_subscribe         pass
 check action_cable/pubsub PubSub async                           pass
 check action_cable/pubsub PubSub settles                         pass
-check action_cable/pubsub PubSub confirmed_once                  pass
-check action_cable/pubsub PubSub async_confirmed_once            pass
-check action_cable/pubsub PubSub no_leak                         pass
 check action_cable/pubsub PubSub async_no_leak                   pass
 check action_cable/pubsub PubSub async_leaves                    pass
-check action_cable/pubsub PubSub confirmed_after_drops           pass
 check action_cable/pubsub PubSub leaves                          pass
 check action_cable/pubsub PubSub leaves_drops                    pass
 check action_cable/pubsub PubSub no_confirmation_after_shutdown  pass
@@ -462,7 +403,6 @@ check action_cable/pubsub PubSub pg_leaves_shutdown              pass
 check action_cable/pubsub PubSub pg_quiet_shutdown               pass
 # an add_channel that raises, as rails/rails#60480 has it: Thread.new, a SUBSCRIBE
 # to a dropped connection, and one whose write times out
-check action_cable/pubsub PubSub thread_raises                   pass
 check action_cable/pubsub PubSub thread_raises_two_streams       pass
 check action_cable/pubsub PubSub thread_raises_drops             pass
 check action_cable/pubsub PubSub thread_raises_shutdown          pass
@@ -485,10 +425,8 @@ check action_cable/pubsub PubSub pg_drop                         violation NoCra
 # fixed bugs, replayed
 check action_cable/pubsub PubSub before_59751                    violation ConfirmedOnce
 check action_cable/pubsub PubSub before_59969                    violation NoLeak
-check action_cable/pubsub PubSub before_59969_unsubscribe        violation NoLeak
 check action_cable/pubsub PubSub before_59969_async              violation NoLeak
 check action_cable/pubsub PubSub before_59023                    violation Confirmed
-check action_cable/pubsub PubSub before_59023_in_backoff         violation Confirmed
 check action_cable/pubsub PubSub before_59043                    violation Listening
 check action_cable/pubsub PubSub before_59043_gives_up           violation StaysListening
 check action_cable/pubsub PubSub before_59043_shutdown_after_drop violation ShutdownEnds
@@ -504,56 +442,25 @@ check action_cable/pubsub PubSub before_60441_subscription       violation NoSub
 check action_cable/pubsub PubSub before_60441_subscribe          violation NoSubscribeAfterShutdown
 check action_cable/pubsub PubSub before_60441_restart            violation NoCrash
 check action_cable/pubsub PubSub before_60442                    violation NoCrash
-check action_cable/pubsub PubSub before_60442_shutdown_anytime   violation NoCrash
 check action_cable/pubsub PubSub before_60450                    violation NoConfirmationAfterShutdown
 check action_cable/pubsub PubSub before_60472                    violation StaysShutDown
 check action_cable/pubsub PubSub before_60472_subscribe          violation NoSubscribeAfterShutdown
 check action_cable/pubsub PubSub before_60472_confirmation       violation NoConfirmationAfterShutdown
 check action_cable/pubsub PubSub before_60472_restart            violation NoCrash
 check action_cable/pubsub PubSub before_60480                    violation ConfirmedListens
-check action_cable/pubsub PubSub before_60480_timeout            violation ConfirmedListens
 check action_cable/pubsub PubSub before_60480_pg                 violation ConfirmedListens
 # what the code allows: a subscription added before a shutdown returned is
-# confirmed after it, with the designs below too
+# confirmed after it
 check action_cable/pubsub PubSub sent_after_shutdown             violation NothingSentAfterShutdown
 check action_cable/pubsub PubSub sent_after_shutdown_one_stream  violation NothingSentAfterShutdown
-check action_cable/pubsub PubSub fix_forgets_sent_late           violation NothingSentAfterShutdown
 # documented behaviour: no order between the broadcasts of a stream
 check action_cable/pubsub PubSub broadcast_order                 violation InOrder
 check action_cable/pubsub PubSub async_broadcast_order           violation InOrder
-# the designs rails/rails#60422 was chosen from, which are not in rails/rails
+# the designs rails/rails#60422 was chosen from that fail, which are not in rails/rails
 check action_cable/pubsub PubSub fix_order                       violation Listening
-check action_cable/pubsub PubSub fix_order_sentinel              pass
 check action_cable/pubsub PubSub fix_lock_settle                 violation temporal
-check action_cable/pubsub PubSub fix_guard                       pass
 check action_cable/pubsub PubSub fix_flag_while_connecting       violation NoCrash
-# the design rails/rails#60441 was not, which is not in rails/rails
-check action_cable/pubsub PubSub fix_stopped_listener            pass
-check action_cable/pubsub PubSub fix_stopped_listener_drop       pass
-check action_cable/pubsub PubSub fix_stopped_listener_leaves     pass
-check action_cable/pubsub PubSub fix_stopped_listener_quiet      pass
-check action_cable/pubsub PubSub fix_stopped_listener_returns    pass
-check action_cable/pubsub PubSub fix_stopped_listener_settles    pass
-check action_cable/pubsub PubSub fix_stopped_listener_restart    pass
-# two designs for the confirmation after a shutdown, which are not in
-# rails/rails: the guard, and the one that forgets with each of its halves alone
-check action_cable/pubsub PubSub fix_forgets                     pass
-check action_cable/pubsub PubSub fix_forgets_two_streams         pass
-check action_cable/pubsub PubSub fix_forgets_drop                pass
-check action_cable/pubsub PubSub fix_forgets_leaves              pass
-check action_cable/pubsub PubSub fix_forgets_quiet               pass
-check action_cable/pubsub PubSub fix_forgets_returns             pass
-check action_cable/pubsub PubSub fix_forgets_settles             pass
-check action_cable/pubsub PubSub fix_forgets_drop_alone          violation NoConfirmationAfterShutdown
-check action_cable/pubsub PubSub fix_forgets_clear_alone         violation NoConfirmationAfterShutdown
-# the design rails/rails#60472 was not, which is not in rails/rails, and
-# each half of both alone: the stopped state of #60472, and the guard
-check action_cable/pubsub PubSub fix_pg_stopped                  pass
-check action_cable/pubsub PubSub fix_pg_stopped_one_stream       pass
-check action_cable/pubsub PubSub fix_pg_stopped_leaves           pass
-check action_cable/pubsub PubSub fix_pg_stopped_quiet            pass
-check action_cable/pubsub PubSub fix_pg_stopped_settles          pass
-check action_cable/pubsub PubSub fix_pg_stopped_alone            violation NoConfirmationAfterShutdown
+# each half of rails/rails#60472 alone: the stopped state, and the guard
 check action_cable/pubsub PubSub pg_listener_alone               violation NoConfirmationAfterShutdown
 check action_cable/pubsub PubSub pg_guard_alone                  violation StaysShutDown
 # each half of rails/rails#60480 alone: the map forgets, Listener#add_channel rescues
@@ -565,13 +472,37 @@ check action_cable/pubsub PubSub timeout_rescued                 violation Confi
 check action_cable/pubsub PubSub timeout_rescued_unconfirmed     violation AllConfirmed
 check action_cable/pubsub PubSub reraise_no_pop                  violation ConfirmedListens
 # the design rails/rails#60480 was not, which is not in rails/rails: the rescue closes the
-# client, which needs a next_event of redis-client that reads its connection once
-check action_cable/pubsub PubSub fix_close                       pass
-check action_cable/pubsub PubSub fix_close_drop                  pass
-check action_cable/pubsub PubSub fix_close_leaves                pass
-check action_cable/pubsub PubSub fix_close_shutdown              pass
-check action_cable/pubsub PubSub fix_close_settles               pass
+# client, and redis-client's next_event reads its connection twice
 check action_cable/pubsub PubSub fix_close_crash                 violation NoCrash
+
+
+# the JavaScript client and the commands of one connection, as they are
+check action_cable/client Client main                                 pass
+check action_cable/client Client cooldown                             pass
+# open, with subscribeCooldownInterval set, on a server that runs commands out of order: a
+# confirmation that finds a subscription that waits
+check action_cable/client Client before_59371_cooldown_long           violation NoEndlessRetry
+# open: the commands that arrive while Socket#handle_open runs
+check action_cable/client Client open_buffer                          violation NoGhost
+check action_cable/client Client open_buffer_stuck                    violation NoStuckCommand
+# designs: a confirmation that finds only subscriptions that wait sends an unsubscribe; the
+# server answers every unsubscribe; MessageBuffer takes a lock
+check action_cable/client Client fix_idle_confirm                     pass
+check action_cable/client Client fix_ack                              pass
+check action_cable/client Client fix_ack_three                        pass
+check action_cable/client Client fix_ack_alone                        violation NoEndlessRetry
+check action_cable/client Client fix_ack_in_order                     pass
+check action_cable/client Client fix_buffer_locked                    pass
+# fixed bugs, replayed: the client before rails/rails#60631 and before rails/rails#58698, and
+# the server before rails/rails#59371, which every release up to 8.1 is
+check action_cable/client Client before_60631                         violation NoEndlessRetry
+check action_cable/client Client before_58698                         violation ConnectedOnce
+check action_cable/client Client before_58698_overlap                 violation NoEndlessRetry
+check action_cable/client Client before_59371                         violation NoGhost
+check action_cable/client Client before_59371_and_58698               violation NoEndlessRetry
+check action_cable/client Client before_59371_duplicate               violation NoLostChannel
+check action_cable/client Client before_59371_cooldown                violation NoGhost
+check action_cable/client Client before_59371_cooldown_long_no_ghost  pass
 
 if [ ${#failed[@]} -eq 0 ]; then
   echo "$total of $total configurations as expected"

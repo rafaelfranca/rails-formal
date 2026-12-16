@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 # An add_channel that raises, which rails/rails#60480 fixed (6b44454ea38): the
-# configurations before_60480, before_60480_timeout and raises_after. Stand-ins
+# configurations before_60480, by two routes, and raises_after. Stand-ins
 # for Redis. Copy this file and listener_fakes.rb into
 # actioncable/test/subscription_adapter/ and run:
 #
@@ -54,9 +54,9 @@ class AddChannelRaisesTest < ActionCable::TestCase
     assert confirmed
   end
 
-  # before_60480_timeout: a SUBSCRIBE whose write times out leaves the
-  # connection open, so the listener's read does not raise and it never
-  # subscribes again. Redis was never sent the channel: its first subscriber
+  # before_60480 by its second route: a SUBSCRIBE whose write times out
+  # leaves the connection open, so the listener's read does not raise and it
+  # never subscribes again. Redis was never sent the channel: its first subscriber
   # was never confirmed, and the next one was, at once. Since #60480 the
   # rescue takes the first one's callback back and lets the timeout out, so
   # the map forgets it and the next one adds the channel. Whether the first

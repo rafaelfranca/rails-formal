@@ -1,8 +1,8 @@
 # frozen_string_literal: true
 
 # Replays on the real pool the traces TLC finds for GroupWaits,
-# CollectedBounded and NoLockCycle (before_60257.cfg,
-# before_60257_spins.cfg and before_60262.cfg). Copy
+# CollectedBounded and NoLockCycle (before_60257.cfg, retired since
+# rails-formal 527229f, before_60257_spins.cfg and before_60262.cfg). Copy
 # into activerecord/test/cases/ of a rails/rails checkout and run:
 #
 #   cd activerecord && bin/test test/cases/pinned_disconnect_test.rb
