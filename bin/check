@@ -258,6 +258,32 @@ check active_record/interrupt Interrupt mysql_orphan                            
 check active_record/interrupt Interrupt mysql_backends                          violation BackendsBounded
 check active_record/interrupt Interrupt mysql_orphan_lock                       violation OrphanNeverBlocks
 
+# rails/rails fee38901ff7, a query scheduled with load_async: the code as it is
+check active_record/load_async LoadAsync main                      pass
+check active_record/load_async LoadAsync main_fallback             pass
+check active_record/load_async LoadAsync main_caller_runs          pass
+check active_record/load_async LoadAsync main_caller_runs_fallback pass
+check active_record/load_async LoadAsync main_retries              pass
+check active_record/load_async LoadAsync main_retries_fallback     pass
+check active_record/load_async LoadAsync main_cancel               pass
+check active_record/load_async LoadAsync main_session_waits        pass
+check active_record/load_async LoadAsync main_in_transaction       pass
+check active_record/load_async LoadAsync pinned                    pass
+check active_record/load_async LoadAsync pinned_in_transaction     pass
+# open on main: a connection that is not ready, and cancel, which need no interleaving on the executor's side
+check active_record/load_async LoadAsync executor_fails_first      violation NoFinalizedError
+check active_record/load_async LoadAsync reader_fails_first        violation NoFinalizedError
+check active_record/load_async LoadAsync cancel_still_sent         violation CanceledNeverSent
+# open on main: a reader during the executor's checkin, and what the reader still does on the executor's connection
+check active_record/load_async LoadAsync lost_event                violation EventReachesSubscribers
+check active_record/load_async LoadAsync double_event              violation OneEvent
+check active_record/load_async LoadAsync reader_touches            violation TouchedByOwner
+# open on main: a transactional test that reads inside a transaction block
+check active_record/load_async LoadAsync pinned_deadlock           violation NoLockCycle
+check active_record/load_async LoadAsync pinned_reader_hangs       violation temporal
+# replay: before rails/rails#60600
+check active_record/load_async LoadAsync before_60600              violation UsedByOwner
+
 # checked once for their size, not here (see active_support/parallelization/README.md): early_stop_stealing
 # the code as it is
 check active_support/parallelization Parallelization main                                 pass
