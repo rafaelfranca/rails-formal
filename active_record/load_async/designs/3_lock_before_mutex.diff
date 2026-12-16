@@ -1,0 +1,54 @@
+diff --git a/activerecord/lib/active_record/connection_adapters/query_intent.rb b/activerecord/lib/active_record/connection_adapters/query_intent.rb
+index 8dd155f6f8b..3664117ad5d 100644
+--- a/activerecord/lib/active_record/connection_adapters/query_intent.rb
++++ b/activerecord/lib/active_record/connection_adapters/query_intent.rb
+@@ -157,26 +157,31 @@ def execute_or_skip
+           return unless pending?
+ 
+           @pool.with_connection do |connection|
+-            return unless @mutex.try_lock
+-            previous_instrumenter = ActiveSupport::IsolatedExecutionState[:active_record_instrumenter]
+-            begin
+-              if pending?
+-                if connection.sql_notifications?
+-                  @event_buffer = EventBuffer.new(self, ActiveSupport::Notifications.instrumenter)
+-                  ActiveSupport::IsolatedExecutionState[:active_record_instrumenter] = @event_buffer
++            # The lock of a pinned connection is a real one, and a thread that holds
++            # it may be waiting for the mutex: take it first, and never wait for the
++            # mutex while holding it.
++            connection.lock.synchronize do
++              return unless @mutex.try_lock
++              previous_instrumenter = ActiveSupport::IsolatedExecutionState[:active_record_instrumenter]
++              begin
++                if pending?
++                  if connection.sql_notifications?
++                    @event_buffer = EventBuffer.new(self, ActiveSupport::Notifications.instrumenter)
++                    ActiveSupport::IsolatedExecutionState[:active_record_instrumenter] = @event_buffer
++                  end
++
++                  @adapter = connection
++                  @ran_async = true
++                  run_query!
++                  pump_retries
++                  cast_before_release
+                 end
+-
+-                @adapter = connection
+-                @ran_async = true
+-                run_query!
+-                pump_retries
+-                cast_before_release
++              rescue => error
++                @error = error
++              ensure
++                ActiveSupport::IsolatedExecutionState[:active_record_instrumenter] = previous_instrumenter
++                @mutex.unlock
+               end
+-            rescue => error
+-              @error = error
+-            ensure
+-              ActiveSupport::IsolatedExecutionState[:active_record_instrumenter] = previous_instrumenter
+-              @mutex.unlock
+             end
+           end
+         end

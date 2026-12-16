@@ -23,7 +23,13 @@
    Pinned = TRUE is a transactional test: one connection, pinned by the reader
    with lock_thread, so that its @lock is a monitor rather than NullLock, every
    checkout returns it and checkin does nothing.
-   CastBeforeRelease = FALSE is the code before rails/rails#60600. *)
+   CastBeforeRelease = FALSE is the code before rails/rails#60600.
+
+   SettleEscaped, CancelSettles, LockBeforeMutex and FinishFailedLog are four
+   fix designs, FALSE on main; their Rails diffs are in designs/. In a
+   transactional test "o" is another thread of the test, which checks the
+   pinned connection out (co_ steps: its lock, then the pool's monitor) and
+   sends a query of its own. *)
 EXTENDS Naturals, Sequences, FiniteSets
 CONSTANTS Conns, None,
           Pinned,            \* a transactional test
@@ -37,7 +43,15 @@ CONSTANTS Conns, None,
           CheckoutFails,     \* the checkout of the reader's fallback may raise
           ReadsInTx,         \* the reader may read inside a transaction block
           SessionWaits,      \* Session#finalize(true), as test teardown calls it
-          Third              \* the thread "o" exists
+          Third,             \* the thread "o" exists
+          EndsEarly,         \* a thread other than the reader may end the session
+          RaisesEarlyOn,     \* threads on which execute_intent may raise before its begin
+          RetryRaisesEarlyOn, \* what if: threads on which a retry may, with an error that can be retried
+          \* fix designs, FALSE on main
+          SettleEscaped,     \* 1: an exception out of run_query! makes the result available
+          CancelSettles,     \* 2: cancel settles the intent, with the mutex
+          LockBeforeMutex,   \* 3: execute_or_skip takes the connection's lock before the mutex
+          FinishFailedLog    \* 4: execute_or_skip finishes the log of a failure before it unlocks
 
 VARIABLES pc, stk, L,      \* per thread: label, return labels, locals
           I,               \* the QueryIntent
@@ -59,12 +73,12 @@ Init ==
   /\ I = [avail |-> FALSE, err |-> "none", finalized |-> FALSE, adapter |-> None, mutex |-> None,
           handle |-> "none", buf |-> FALSE, cast |-> FALSE, budget |-> MaxRetries]
   /\ owner = [c \in Conns |-> IF c = Home /\ (Pinned \/ ReaderLeases) THEN "r" ELSE None]
-  /\ lease = [t \in Threads |-> IF t = "r" /\ (Pinned \/ ReaderLeases) THEN Home ELSE None]
+  /\ lease = [t \in Threads |-> IF t = "r" /\ ReaderLeases THEN Home ELSE None]
   /\ unfin = [c \in Conns |-> FALSE]
   /\ K = [h |-> None, d |-> 0, tx |-> FALSE, mon |-> None]
   /\ S = [active |-> TRUE, rd |-> {}]
   /\ W = [bad |-> {}, sent |-> 0, granted |-> 0, opened |-> 0, buffer |-> 0, published |-> 0,
-          finErr |-> FALSE, cancelled |-> FALSE, late |-> FALSE, txSend |-> FALSE, read |-> FALSE]
+          finErr |-> FALSE, cancelled |-> FALSE, nil |-> FALSE, txSend |-> FALSE, read |-> FALSE, over |-> FALSE]
 
 \* --- control ---
 Goto(t, l) == pc' = [pc EXCEPT ![t] = l] /\ UNCHANGED stk
@@ -89,13 +103,26 @@ Use(t, c, k) == IF Pinned \/ c = None \/ owner[c] = t THEN W.bad ELSE W.bad \cup
 
 \* --- AbstractAdapter#execute_intent, on I.adapter ---
 RqLog(t) ==  \* start_intent_log, before the connection's lock
-  /\ pc[t] = "rq_log" /\ Goto(t, "rq_lock")
-  /\ IF I.handle = "none"
-       THEN /\ I' = [I EXCEPT !.handle = IF I.buf THEN "buffered" ELSE "direct"]
-            /\ unfin' = [unfin EXCEPT ![I.adapter] = TRUE]
-            /\ W' = [W EXCEPT !.opened = @ + 1, !.bad = Use(t, I.adapter, "log")]
-       ELSE UNCHANGED <<I, unfin, W>>
-  /\ UNCHANGED <<L, owner, lease, K, S>>
+  /\ pc[t] = "rq_log"
+  /\ \/ /\ Goto(t, "rq_lock")
+        /\ IF I.handle = "none"
+             THEN /\ I' = [I EXCEPT !.handle = IF I.buf THEN "buffered" ELSE "direct"]
+                  /\ unfin' = [unfin EXCEPT ![I.adapter] = TRUE]
+                  /\ W' = [W EXCEPT !.opened = @ + 1, !.bad = Use(t, I.adapter, "log")]
+             ELSE UNCHANGED <<I, unfin, W>>
+        /\ UNCHANGED L
+     \/ \* type_casted_binds or materialize_transactions raises: before the
+        \* begin, so nothing finalizes the intent. A first attempt has no retry
+        \* budget, or one that is spent, so the error cannot be retried.
+        /\ t \in RaisesEarlyOn /\ Head(stk[t]) # "pr_check" /\ L[t].exc = "none"
+        /\ Raise(t, "final")
+        /\ UNCHANGED <<I, unfin, W>>
+     \/ \* what if: a retry raises there too, with an error that can be retried.
+        \* The README says why nothing found in the Ruby does.
+        /\ t \in RetryRaisesEarlyOn /\ Head(stk[t]) = "pr_check" /\ L[t].exc = "none"
+        /\ Raise(t, "retryable")
+        /\ UNCHANGED <<I, unfin, W>>
+  /\ UNCHANGED <<owner, lease, K, S>>
 
 RqLock(t) ==  \* @lock.synchronize
   /\ pc[t] = "rq_lock" /\ CanLock(t) /\ K' = Locked(t) /\ Goto(t, "rq_ready")
@@ -121,8 +148,7 @@ RqSend(t) ==  \* perform_query
        /\ o = "retry" => I.budget > 0
        /\ L' = [L EXCEPT ![t].out = o]
   /\ W' = [W EXCEPT !.sent = @ + 1, !.bad = Use(t, I.adapter, "query"),
-                    !.txSend = @ \/ (t = "e" /\ K.tx /\ I.adapter = lease["r"]),
-                    !.late = @ \/ (t = "e" /\ W.cancelled)]
+                    !.txSend = @ \/ (t = "e" /\ K.tx /\ I.adapter = lease["r"])]
   /\ Goto(t, "rq_deliver")
   /\ UNCHANGED <<I, owner, lease, unfin, K, S>>
 
@@ -162,7 +188,9 @@ FlSet(t) ==  \* settle_failure if exception; @finalized = true
   /\ LET settles == L[t].xarg /\ I.err # "none" /\ ~I.avail IN
        /\ settles => CanLock(t)
        /\ I' = [I EXCEPT !.finalized = TRUE, !.avail = @ \/ settles]
-       /\ W' = [W EXCEPT !.bad = IF settles THEN Use(t, I.adapter, "dirty") ELSE @]
+       \* adapter.finish_intent_log comes next, whatever @adapter is
+       /\ W' = [W EXCEPT !.bad = IF settles THEN Use(t, I.adapter, "dirty") ELSE @,
+                         !.nil = @ \/ I.adapter = None]
   /\ Goto(t, "fl_read")
   /\ UNCHANGED <<L, owner, lease, unfin, K, S>>
 
@@ -191,7 +219,8 @@ FlAdd(t) ==  \* handle.finish: the event, to the buffer or to the subscribers
 PrCheck(t) ==  \* !@finalized && @error && adapter.attempt_retry
   /\ pc[t] = "pr_check"
   /\ LET w == [W EXCEPT !.bad = IF ~I.finalized /\ I.err # "none"
-                                    THEN Use(t, I.adapter, "retry") ELSE @] IN
+                                    THEN Use(t, I.adapter, "retry") ELSE @,
+                        !.nil = @ \/ (~I.finalized /\ I.err # "none" /\ I.adapter = None)] IN
        IF ~I.finalized /\ I.err = "retryable" /\ I.budget > 0
          THEN /\ I' = [I EXCEPT !.budget = @ - 1]
               /\ W' = [w EXCEPT !.granted = @ + 1]
@@ -212,7 +241,7 @@ PrSettle(t) ==  \* settle_failure, in adapter.lock.synchronize
   /\ IF I.err # "none" /\ ~I.avail
        THEN /\ CanLock(t)
             /\ I' = [I EXCEPT !.avail = TRUE]
-            /\ W' = [W EXCEPT !.bad = Use(t, I.adapter, "dirty")]
+            /\ W' = [W EXCEPT !.bad = Use(t, I.adapter, "dirty"), !.nil = @ \/ I.adapter = None]
        ELSE UNCHANGED <<I, W>>
   /\ Ret(t)
   /\ UNCHANGED <<L, owner, lease, unfin, K, S>>
@@ -257,23 +286,52 @@ ExP2(t) ==
   /\ pc[t] = "e_p2" /\ Goto(t, IF Pending THEN "e_co" ELSE "e_rdrel")
   /\ UNCHANGED <<L, I, owner, lease, unfin, K, S, W>>
 
+\* --- ConnectionPool#checkout of the pinned connection, by "e" and by "o" ---
+CoLock(t) ==  \* connection.lock.synchronize
+  /\ pc[t] = "co_lock" /\ CanLock(t) /\ K' = Locked(t) /\ Goto(t, "co_mon")
+  /\ UNCHANGED <<L, I, owner, lease, unfin, S, W>>
+
+CoMon(t) ==  \* synchronize: the pool's monitor; @pinned_connection is the same, verify
+  /\ pc[t] = "co_mon" /\ K.mon = None /\ K' = [K EXCEPT !.mon = t] /\ Goto(t, "co_ret")
+  /\ UNCHANGED <<L, I, owner, lease, unfin, S, W>>
+
+CoRet(t) ==  \* return connection: out of the monitor, then of the lock; the lease
+  /\ pc[t] = "co_ret" /\ K' = [Unlocked EXCEPT !.mon = None]
+  /\ lease' = [lease EXCEPT ![t] = Home] /\ L' = [L EXCEPT ![t].own = TRUE]
+  /\ Ret(t)
+  /\ UNCHANGED <<I, owner, unfin, S, W>>
+
+Co(t) == CoLock(t) \/ CoMon(t) \/ CoRet(t)
+
+AfterCheckout == IF LockBeforeMutex THEN "e_lk" ELSE "e_try"
+
 ExCheckout(t) ==  \* @pool.with_connection
-  /\ pc[t] = "e_co" /\ Goto(t, "e_try")
+  /\ pc[t] = "e_co"
   /\ IF lease[t] # None
-       THEN L' = [L EXCEPT ![t].own = FALSE] /\ UNCHANGED <<owner, lease>>
-       ELSE /\ L' = [L EXCEPT ![t].own = TRUE]
-            /\ IF Pinned  \* under the pinned connection's lock and the pool's monitor
-                 THEN CanLock(t) /\ lease' = [lease EXCEPT ![t] = Home] /\ UNCHANGED owner
-                 ELSE \E c \in Conns : /\ owner[c] = None /\ K.mon = None
-                                       /\ owner' = [owner EXCEPT ![c] = t]
-                                       /\ lease' = [lease EXCEPT ![t] = c]
+       THEN /\ L' = [L EXCEPT ![t].own = FALSE] /\ Goto(t, AfterCheckout)
+            /\ UNCHANGED <<owner, lease>>
+       ELSE IF Pinned
+         THEN Call(t, "co_lock", AfterCheckout) /\ UNCHANGED <<L, owner, lease>>
+         ELSE /\ L' = [L EXCEPT ![t].own = TRUE] /\ Goto(t, AfterCheckout)
+              /\ \E c \in Conns : /\ owner[c] = None /\ K.mon = None
+                                  /\ owner' = [owner EXCEPT ![c] = t]
+                                  /\ lease' = [lease EXCEPT ![t] = c]
   /\ UNCHANGED <<I, unfin, K, S, W>>
+
+ExLock(t) ==  \* design 3: connection.lock.synchronize, around the try_lock and all it guards
+  /\ pc[t] = "e_lk" /\ CanLock(t) /\ K' = Locked(t) /\ Goto(t, "e_try")
+  /\ UNCHANGED <<L, I, owner, lease, unfin, S, W>>
+
+ExLockRel(t) ==  \* design 3: the end of that block, then with_connection's checkin
+  /\ pc[t] = "e_lkrel" /\ K' = Unlocked /\ Call(t, "ci_take", "e_rdrel")
+  /\ UNCHANGED <<L, I, owner, lease, unfin, S, W>>
 
 ExTry(t) ==  \* return unless @mutex.try_lock
   /\ pc[t] = "e_try"
   /\ IF I.mutex = None
        THEN I' = [I EXCEPT !.mutex = t] /\ Goto(t, "e_p3")
-       ELSE UNCHANGED I /\ Call(t, "ci_take", "e_rdrel")
+       ELSE /\ UNCHANGED I
+            /\ IF LockBeforeMutex THEN Goto(t, "e_lkrel") ELSE Call(t, "ci_take", "e_rdrel")
   /\ UNCHANGED <<L, owner, lease, unfin, K, S, W>>
 
 ExP3(t) ==  \* if pending?
@@ -300,14 +358,28 @@ CastHere(t, next) ==
   /\ Goto(t, next)
   /\ UNCHANGED <<L, owner, lease, unfin, K, S>>
 
-ExCast(t) == pc[t] = "e_cast" /\ CastHere(t, "e_unlock")
+ExCast(t) == pc[t] = "e_cast" /\ CastHere(t, IF FinishFailedLog THEN "e_flog" ELSE "e_unlock")
+
+ExFinishLog(t) ==  \* design 4: finish_log(exception: @error) if @error, after the rescue too
+  /\ pc[t] = "e_flog"
+  /\ IF I.err # "none"
+       THEN L' = [L EXCEPT ![t].xarg = TRUE] /\ Call(t, "fl_check", "e_unlock")
+       ELSE Goto(t, "e_unlock") /\ UNCHANGED L
+  /\ UNCHANGED <<I, owner, lease, unfin, K, S, W>>
 
 ExRescue(t) ==  \* rescue => error; @error = error
-  /\ pc[t] = "e_resc" /\ I' = [I EXCEPT !.err = L[t].exc] /\ Goto(t, "e_unlock")
+  /\ pc[t] = "e_resc" /\ I' = [I EXCEPT !.err = L[t].exc]
+  /\ Goto(t, IF SettleEscaped THEN "e_resc2" ELSE IF FinishFailedLog THEN "e_flog" ELSE "e_unlock")
+  /\ UNCHANGED <<L, owner, lease, unfin, K, S, W>>
+
+ExRescueSettle(t) ==  \* design 1: @raw_result_available = true
+  /\ pc[t] = "e_resc2" /\ I' = [I EXCEPT !.avail = TRUE]
+  /\ Goto(t, IF FinishFailedLog THEN "e_flog" ELSE "e_unlock")
   /\ UNCHANGED <<L, owner, lease, unfin, K, S, W>>
 
 ExUnlock(t) ==  \* ensure: @mutex.unlock, then with_connection's checkin
-  /\ pc[t] = "e_unlock" /\ I' = [I EXCEPT !.mutex = None] /\ Call(t, "ci_take", "e_rdrel")
+  /\ pc[t] = "e_unlock" /\ I' = [I EXCEPT !.mutex = None]
+  /\ IF LockBeforeMutex THEN Goto(t, "e_lkrel") ELSE Call(t, "ci_take", "e_rdrel")
   /\ UNCHANGED <<L, owner, lease, unfin, K, S, W>>
 
 ExRdRel(t) ==
@@ -319,8 +391,9 @@ Shared(t) ==
   \/ FlCheck(t) \/ FlSet(t) \/ FlRead(t) \/ FlFin(t) \/ FlAdd(t)
   \/ PrCheck(t) \/ PrReset(t) \/ PrSettle(t)
   \/ CiTake(t) \/ CiExpire(t)
-  \/ ExP1(t) \/ ExRd(t) \/ ExP2(t) \/ ExCheckout(t) \/ ExTry(t) \/ ExP3(t) \/ ExSet(t) \/ ExPump(t)
-  \/ ExCast(t) \/ ExRescue(t) \/ ExUnlock(t) \/ ExRdRel(t)
+  \/ ExP1(t) \/ ExRd(t) \/ ExP2(t) \/ ExCheckout(t) \/ Co(t) \/ ExLock(t) \/ ExTry(t) \/ ExP3(t)
+  \/ ExSet(t) \/ ExPump(t) \/ ExCast(t) \/ ExFinishLog(t) \/ ExRescue(t) \/ ExRescueSettle(t)
+  \/ ExUnlock(t) \/ ExLockRel(t) \/ ExRdRel(t)
 
 \* --- the reader ---
 RSchedule ==  \* async_schedule!: @mutex = Mutex.new, @session, @adapter = nil, post
@@ -341,20 +414,51 @@ RChoose ==
      \/ /\ ReadsInTx /\ ~K.tx /\ ~W.read /\ lease["r"] # None /\ CanLock("r")
         \* transaction do: within_new_transaction holds @lock to the end of the block
         /\ K' = [Locked("r") EXCEPT !.tx = TRUE] /\ Goto("r", "r_choose") /\ UNCHANGED L
-     \/ /\ ~W.read /\ Goto("r", "r_fast") /\ UNCHANGED <<L, K>>  \* FutureResult#result
+     \/ /\ ~W.read /\ ~W.over /\ Goto("r", IF EndsEarly THEN "r_res" ELSE "r_fast")  \* FutureResult#result
+        /\ UNCHANGED <<L, K>>
      \/ /\ K.tx /\ W.read
         /\ K' = [Unlocked EXCEPT !.tx = FALSE] /\ Goto("r", "r_choose") /\ UNCHANGED L
      \/ /\ ~K.tx /\ Goto("r", "r_fin") /\ UNCHANGED <<L, K>>  \* the request ends
   /\ UNCHANGED <<I, owner, lease, unfin, S, W>>
 
+RResult ==  \* FutureResult#result: raise Canceled if canceled?
+  \* Only another thread can end the session before the reader's own finalize.
+  /\ pc["r"] = "r_res"
+  /\ IF S.active THEN Goto("r", "r_fast") /\ UNCHANGED W
+     ELSE Goto("r", "r_choose") /\ W' = [W EXCEPT !.over = TRUE]
+  /\ UNCHANGED <<L, I, owner, lease, unfin, K, S>>
+
 CancelCheck ==  \* return unless pending?
-  /\ pc["r"] = "c_chk" /\ Goto("r", IF Pending THEN "c_set" ELSE "r_choose")
+  /\ pc["r"] = "c_chk"
+  /\ Goto("r", IF ~Pending THEN "r_choose" ELSE IF CancelSettles THEN "c_try" ELSE "c_set")
   /\ UNCHANGED <<L, I, owner, lease, unfin, K, S, W>>
 
-CancelSet ==  \* @error = FutureResult::Canceled.new, unlocked
+CancelTry ==  \* design 2: return unless @mutex.try_lock
+  /\ pc["r"] = "c_try"
+  /\ IF I.mutex = None THEN I' = [I EXCEPT !.mutex = "r"] /\ Goto("r", "c_p")
+     ELSE UNCHANGED I /\ Goto("r", "r_choose")
+  /\ UNCHANGED <<L, owner, lease, unfin, K, S, W>>
+
+CancelPending ==  \* design 2: pending? again, with the mutex
+  /\ pc["r"] = "c_p" /\ Goto("r", IF Pending THEN "c_set" ELSE "c_unlock")
+  /\ UNCHANGED <<L, I, owner, lease, unfin, K, S, W>>
+
+CancelSet ==  \* @error = FutureResult::Canceled.new; on main unlocked, and all of cancel
   /\ pc["r"] = "c_set" /\ I' = [I EXCEPT !.err = "canceled"]
-  /\ W' = [W EXCEPT !.cancelled = TRUE] /\ Goto("r", "r_choose")
+  /\ W' = [W EXCEPT !.cancelled = TRUE] /\ Goto("r", IF CancelSettles THEN "c_final" ELSE "r_choose")
   /\ UNCHANGED <<L, owner, lease, unfin, K, S>>
+
+CancelFinal ==  \* design 2: @finalized = true
+  /\ pc["r"] = "c_final" /\ I' = [I EXCEPT !.finalized = TRUE] /\ Goto("r", "c_avail")
+  /\ UNCHANGED <<L, owner, lease, unfin, K, S, W>>
+
+CancelAvail ==  \* design 2: @raw_result_available = true
+  /\ pc["r"] = "c_avail" /\ I' = [I EXCEPT !.avail = TRUE] /\ Goto("r", "c_unlock")
+  /\ UNCHANGED <<L, owner, lease, unfin, K, S, W>>
+
+CancelUnlock ==  \* design 2: ensure @mutex.unlock
+  /\ pc["r"] = "c_unlock" /\ I' = [I EXCEPT !.mutex = None] /\ Goto("r", "r_choose")
+  /\ UNCHANGED <<L, owner, lease, unfin, K, S, W>>
 
 RFast ==  \* execute_or_wait: return if @raw_result_available && !@mutex.locked?
   /\ pc["r"] = "r_fast"
@@ -375,7 +479,10 @@ RCheckout ==  \* the foreground fallback: @pool.with_connection, @adapter = conn
         /\ L' = [L EXCEPT !["r"].own = FALSE, !["r"].hnd = "r_resc"]
         /\ I' = [I EXCEPT !.adapter = lease["r"]]
         /\ Call("r", "rq_log", "r_pump") /\ UNCHANGED <<owner, lease>>
-     \/ /\ lease["r"] = None
+     \/ /\ lease["r"] = None /\ Pinned  \* the pinned connection, by checkout, with the mutex
+        /\ L' = [L EXCEPT !["r"].hnd = "r_resc"]
+        /\ Call("r", "co_lock", "r_co2") /\ UNCHANGED <<I, owner, lease>>
+     \/ /\ lease["r"] = None /\ ~Pinned
         /\ \E c \in Conns : /\ owner[c] = None /\ K.mon = None
                             /\ owner' = [owner EXCEPT ![c] = "r"]
                             /\ lease' = [lease EXCEPT !["r"] = c]
@@ -386,6 +493,11 @@ RCheckout ==  \* the foreground fallback: @pool.with_connection, @adapter = conn
         /\ L' = [L EXCEPT !["r"].exc = "checkout", !["r"].own = FALSE]
         /\ Goto("r", "r_resc2") /\ UNCHANGED <<I, owner, lease>>
   /\ UNCHANGED <<unfin, K, S, W>>
+
+RCheckedOut ==  \* @adapter = connection, run_query!, on the pinned connection
+  /\ pc["r"] = "r_co2" /\ I' = [I EXCEPT !.adapter = lease["r"]]
+  /\ Call("r", "rq_log", "r_pump")
+  /\ UNCHANGED <<L, owner, lease, unfin, K, S, W>>
 
 RPump ==
   /\ pc["r"] = "r_pump" /\ Call("r", "pr_check", "r_fcast")
@@ -398,10 +510,19 @@ RCheckin ==  \* with_connection's ensure, after the block or an exception
   /\ Call("r", "ci_take", IF pc["r"] = "r_ci" THEN "r_unlock" ELSE "r_resc2")
   /\ UNCHANGED <<L, I, owner, lease, unfin, K, S, W>>
 
-RRescue ==  \* rescue => error: @error = error; unless @adapter, settled and finalized
-  /\ pc["r"] = "r_resc2"
-  /\ I' = [I EXCEPT !.err = L["r"].exc,
-                    !.avail = @ \/ I.adapter = None, !.finalized = @ \/ I.adapter = None]
+RRescue ==  \* rescue => error: @error = error
+  /\ pc["r"] = "r_resc2" /\ I' = [I EXCEPT !.err = L["r"].exc] /\ Goto("r", "r_resc3")
+  /\ UNCHANGED <<L, owner, lease, unfin, K, S, W>>
+
+RRescueSettle ==  \* @raw_result_available = true: unless @adapter, and with design 1 always
+  /\ pc["r"] = "r_resc3"
+  /\ I' = [I EXCEPT !.avail = @ \/ I.adapter = None \/ SettleEscaped]
+  /\ Goto("r", "r_resc4")
+  /\ UNCHANGED <<L, owner, lease, unfin, K, S, W>>
+
+RRescueFinal ==  \* @finalized = true unless @adapter
+  /\ pc["r"] = "r_resc4"
+  /\ I' = [I EXCEPT !.finalized = @ \/ I.adapter = None]
   /\ Goto("r", "r_unlock")
   /\ UNCHANGED <<L, owner, lease, unfin, K, S, W>>
 
@@ -424,7 +545,9 @@ RFlush2 ==  \* the second flush
 
 RWarn ==  \* handle_warnings; finish_log(exception: @error) if @error
   /\ pc["r"] = "r_warn"
-  /\ W' = [W EXCEPT !.bad = Use("r", I.adapter, "warnings")]
+  \* a failure has "if adapter" around handle_warnings
+  /\ W' = [W EXCEPT !.bad = Use("r", I.adapter, "warnings"),
+                    !.nil = @ \/ (I.err = "none" /\ I.adapter = None)]
   /\ IF I.err # "none"
        THEN L' = [L EXCEPT !["r"].xarg = TRUE] /\ Call("r", "fl_check", "r_f3")
        ELSE Goto("r", "r_f3") /\ UNCHANGED L
@@ -440,7 +563,8 @@ RFlush3 ==  \* @outcome_handled = true; flush; raise @error if @error
 RCast ==  \* cast_result: @cast_result ||= cast_raw_result
   /\ pc["r"] = "r_cast"
   /\ I' = [I EXCEPT !.cast = TRUE]
-  /\ W' = [W EXCEPT !.read = TRUE, !.bad = IF I.cast THEN @ ELSE Use("r", I.adapter, "cast")]
+  /\ W' = [W EXCEPT !.read = TRUE, !.bad = IF I.cast THEN @ ELSE Use("r", I.adapter, "cast"),
+                    !.nil = @ \/ (~I.cast /\ I.adapter = None)]
   /\ Goto("r", "r_choose")
   /\ UNCHANGED <<L, owner, lease, unfin, K, S>>
 
@@ -457,14 +581,15 @@ RWriteLock ==  \* @lock.with_write_lock { }
   /\ pc["r"] = "r_wl" /\ S.rd = {} /\ Goto("r", "done")
   /\ UNCHANGED <<L, I, owner, lease, unfin, K, S, W>>
 
-Reader == \/ RSchedule \/ RFuture \/ RWarn \/ RChoose \/ CancelCheck \/ CancelSet \/ RFast \/ RMutex \/ RPending
-          \/ RCheckout \/ RPump \/ RFallbackCast \/ RCheckin \/ RRescue \/ RUnlock
+Reader == \/ RSchedule \/ RFuture \/ RWarn \/ RChoose \/ RResult \/ RFast \/ RMutex \/ RPending
+          \/ CancelCheck \/ CancelTry \/ CancelPending \/ CancelSet \/ CancelAvail \/ CancelFinal \/ CancelUnlock
+          \/ RCheckout \/ RCheckedOut \/ RPump \/ RFallbackCast \/ RCheckin \/ RRescue \/ RRescueSettle \/ RRescueFinal \/ RUnlock
           \/ RFlush1 \/ RFlush2 \/ RFlush3 \/ RCast \/ RRaise \/ RFinalize \/ RWriteLock
           \/ Shared("r")
 
 \* --- another thread checks out the connection the query ran on ---
 OCheckout ==
-  /\ pc["o"] = "idle" /\ I.adapter # None /\ owner[I.adapter] = None /\ K.mon = None
+  /\ pc["o"] = "idle" /\ ~Pinned /\ I.adapter # None /\ owner[I.adapter] = None /\ K.mon = None
   /\ owner' = [owner EXCEPT ![I.adapter] = "o"]
   /\ lease' = [lease EXCEPT !["o"] = I.adapter]
   /\ Goto("o", "o_in")
@@ -477,7 +602,25 @@ OCheckin ==
   /\ Goto("o", "done")
   /\ UNCHANGED <<L, I, unfin, K, S, W>>
 
-Other == OCheckout \/ OCheckin
+\* In a transactional test it is another thread of the test: it checks the pinned
+\* connection out and sends a query of its own on it.
+OPinned ==  \* with_connection: checkout
+  /\ pc["o"] = "idle" /\ Pinned /\ pc["r"] # "r_sched" /\ Call("o", "co_lock", "o_q")
+  /\ UNCHANGED <<L, I, owner, lease, unfin, K, S, W>>
+
+OQuery ==  \* a query: @lock.synchronize
+  /\ pc["o"] = "o_q" /\ CanLock("o") /\ K' = Locked("o") /\ Goto("o", "o_qrel")
+  /\ UNCHANGED <<L, I, owner, lease, unfin, S, W>>
+
+OQueryRel ==  \* the end of the query, and a checkin that does nothing
+  /\ pc["o"] = "o_qrel" /\ K' = Unlocked /\ lease' = [lease EXCEPT !["o"] = None] /\ Goto("o", "done")
+  /\ UNCHANGED <<L, I, owner, unfin, S, W>>
+
+SessionEnds ==  \* Session#finalize on a thread that is not the reader
+  /\ EndsEarly /\ S.active /\ pc["r"] # "r_sched" /\ S' = [S EXCEPT !.active = FALSE]
+  /\ UNCHANGED <<pc, stk, L, I, owner, lease, unfin, K, W>>
+
+Other == OCheckout \/ OCheckin \/ OPinned \/ Co("o") \/ OQuery \/ OQueryRel \/ SessionEnds
 
 AllDone == pc["r"] = "done" /\ pc["e"] = "done" /\ pc["o"] \in {"idle", "done"}
 Terminated == AllDone /\ UNCHANGED vars
@@ -492,23 +635,33 @@ UsedByOwner == W.bad \cap {"query", "cast"} = {}
 \* The same of everything else the intent does with its connection: the log of
 \* the query, the transaction it marks dirty and its warnings.
 TouchedByOwner == W.bad = {}
+\* Two of those kinds, which the designs take away from the reader:
+\* settle_failure, which marks the connection's transaction dirty under its
+\* lock, and attempt_retry.
+SettledByOwner == "dirty" \notin W.bad
+RetriedByOwner == "retry" \notin W.bad
 NoFinalizedError == ~W.finErr
 \* The query is sent at most once, and once more for each retry it was granted.
 DeliveredOnce == W.sent <= 1 + W.granted
+\* A failure that can be retried, with budget left, is not given up.
+RetriesSpent == ~(I.finalized /\ I.err = "retryable" /\ I.budget > 0)
 \* The query has at most one sql.active_record event.
 OneEvent == W.buffer + W.published <= 1
 \* A reader that has read the result has given the event to the subscribers.
 EventReachesSubscribers ==
   (W.read /\ pc["e"] = "done" /\ pc["r"] \in {"r_choose", "r_fin", "r_wl", "done"} /\ W.opened > 0)
     => W.published >= 1 /\ W.buffer = 0
-\* The executor does not send a query that was cancelled.
-CanceledNeverSent == ~W.late
+\* A query that cancel has cancelled was not sent, and is not sent later.
+CanceledNeverSent == ~(W.cancelled /\ W.sent > 0)
+\* Nothing calls the intent's adapter while @adapter is nil, as it is from
+\* async_schedule! until somebody runs the query.
+AdapterNotNil == ~W.nil
 \* The executor holds the intent's mutex and waits for the connection's lock,
 \* the reader holds that lock and waits for the mutex.
-WantsLock(t) == \/ pc[t] = "rq_lock"
+WantsLock(t) == \/ pc[t] \in {"rq_lock", "e_lk"}
                 \/ pc[t] = "pr_settle" /\ I.err # "none" /\ ~I.avail
                 \/ pc[t] = "fl_set" /\ L[t].xarg /\ I.err # "none" /\ ~I.avail
-NoLockCycle == ~(/\ I.mutex = "e" /\ WantsLock("e") /\ ~CanLock("e")
+NoLockCycle == ~(/\ I.mutex = "e" /\ WantsLock("e") /\ Pinned /\ K.h = "r"
                  /\ pc["r"] = "r_mx")
 \* The executor sends nothing on the reader's connection inside the reader's
 \* transaction block.
@@ -517,10 +670,13 @@ NotInTransaction == ~W.txSend
 \* its log finished.
 NothingLeased ==
   AllDone => /\ lease["e"] = None /\ I.mutex = None /\ S.rd = {} /\ K.h = None /\ K.mon = None
+             /\ lease["r"] = (IF ReaderLeases THEN Home ELSE None)
              /\ \A c \in Conns : owner[c] \in (IF c = Home /\ (Pinned \/ ReaderLeases) THEN {"r"} ELSE {None, "o"})
              /\ W.read => (I.handle = "none" /\ \A c \in Conns : ~unfin[c])
 \* Once Session#finalize(true) has returned, the executor is not running the
 \* query: it may only take the read lock, find the session over and leave.
 SessionQuiet == (SessionWaits /\ pc["r"] = "done") => pc["e"] \in {"idle", "e_p1", "e_rd", "e_p2", "e_rdrel", "done"}
 ReaderReturns == <>(pc["r"] = "done")
+\* Every thread gets to its end: no thread waits for ever for a lock.
+AllReturn == <>AllDone
 =============================================================================

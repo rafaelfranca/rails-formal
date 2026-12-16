@@ -1,0 +1,94 @@
+diff --git a/activerecord/lib/active_record/connection_adapters/query_intent.rb b/activerecord/lib/active_record/connection_adapters/query_intent.rb
+index 8dd155f6f8b..7c9eb185e39 100644
+--- a/activerecord/lib/active_record/connection_adapters/query_intent.rb
++++ b/activerecord/lib/active_record/connection_adapters/query_intent.rb
+@@ -157,26 +157,38 @@ def execute_or_skip
+           return unless pending?
+ 
+           @pool.with_connection do |connection|
+-            return unless @mutex.try_lock
+-            previous_instrumenter = ActiveSupport::IsolatedExecutionState[:active_record_instrumenter]
+-            begin
+-              if pending?
+-                if connection.sql_notifications?
+-                  @event_buffer = EventBuffer.new(self, ActiveSupport::Notifications.instrumenter)
+-                  ActiveSupport::IsolatedExecutionState[:active_record_instrumenter] = @event_buffer
++            # The lock of a pinned connection is a real one, and a thread that holds
++            # it may be waiting for the mutex: take it first, and never wait for the
++            # mutex while holding it.
++            connection.lock.synchronize do
++              return unless @mutex.try_lock
++              previous_instrumenter = ActiveSupport::IsolatedExecutionState[:active_record_instrumenter]
++              begin
++                if pending?
++                  if connection.sql_notifications?
++                    @event_buffer = EventBuffer.new(self, ActiveSupport::Notifications.instrumenter)
++                    ActiveSupport::IsolatedExecutionState[:active_record_instrumenter] = @event_buffer
++                  end
++
++                  @adapter = connection
++                  @ran_async = true
++                  run_query!
++                  pump_retries
++                  cast_before_release
++                  # Finish the log of a failure here, with the mutex and on the thread
++                  # that holds the connection, rather than in its checkin.
++                  finish_log(exception: @error) if @error
+                 end
+-
+-                @adapter = connection
+-                @ran_async = true
+-                run_query!
+-                pump_retries
+-                cast_before_release
++              rescue => error
++                # execute_intent may have finalized the intent already: nobody can
++                # deliver to it any more, so nobody may run it again.
++                @error = error
++                @raw_result_available = true
++                finish_log(exception: error) if @adapter
++              ensure
++                ActiveSupport::IsolatedExecutionState[:active_record_instrumenter] = previous_instrumenter
++                @mutex.unlock
+               end
+-            rescue => error
+-              @error = error
+-            ensure
+-              ActiveSupport::IsolatedExecutionState[:active_record_instrumenter] = previous_instrumenter
+-              @mutex.unlock
+             end
+           end
+         end
+@@ -194,7 +206,18 @@ def canceled?
+ 
+       def cancel
+         return unless pending?
+-        @error = FutureResult::Canceled.new
++        # Whoever holds the mutex is running the query: too late to cancel it.
++        return unless @mutex.try_lock
++
++        begin
++          if pending?
++            @error = FutureResult::Canceled.new
++            @finalized = true
++            @raw_result_available = true
++          end
++        ensure
++          @mutex.unlock
++        end
+       end
+ 
+       # Returns raw SQL, compiling from arel if needed, memoized
+@@ -499,10 +522,8 @@ def execute_or_wait
+             end
+           rescue => error
+             @error = error
+-            unless @adapter
+-              @raw_result_available = true
+-              @finalized = true
+-            end
++            @raw_result_available = true
++            @finalized = true unless @adapter
+           end
+         end
+ 

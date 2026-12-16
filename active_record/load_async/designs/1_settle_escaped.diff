@@ -1,0 +1,28 @@
+diff --git a/activerecord/lib/active_record/connection_adapters/query_intent.rb b/activerecord/lib/active_record/connection_adapters/query_intent.rb
+index 8dd155f6f8b..434b099c4e4 100644
+--- a/activerecord/lib/active_record/connection_adapters/query_intent.rb
++++ b/activerecord/lib/active_record/connection_adapters/query_intent.rb
+@@ -173,7 +173,10 @@ def execute_or_skip
+                 cast_before_release
+               end
+             rescue => error
++              # execute_intent may have finalized the intent already: nobody can
++              # deliver to it any more, so nobody may run it again.
+               @error = error
++              @raw_result_available = true
+             ensure
+               ActiveSupport::IsolatedExecutionState[:active_record_instrumenter] = previous_instrumenter
+               @mutex.unlock
+@@ -499,10 +502,8 @@ def execute_or_wait
+             end
+           rescue => error
+             @error = error
+-            unless @adapter
+-              @raw_result_available = true
+-              @finalized = true
+-            end
++            @raw_result_available = true
++            @finalized = true unless @adapter
+           end
+         end
+ 

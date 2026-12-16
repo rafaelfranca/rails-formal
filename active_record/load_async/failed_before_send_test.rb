@@ -16,7 +16,7 @@
 # The first test needs no interleaving: the executor fails, then the reader
 # falls back. The second is the trace of reader_fails_first.cfg: the reader's
 # fallback fails, and the executor runs the intent before the reader settles
-# the failure in pump_retries.
+# the failure in pump_retries. The third is that of reader_raises_early.cfg.
 require_relative "load_async_helper"
 
 class FailedBeforeSendTest < ActiveRecord::TestCase
@@ -84,5 +84,58 @@ class FailedBeforeSendTest < ActiveRecord::TestCase
   ensure
     Thread.current[:fail_ready] = nil
     ActiveSupport::Notifications.unsubscribe(subscriber) if subscriber
+  end
+
+  # The trace of reader_raises_early.cfg. The fallback raises before the begin
+  # of execute_intent, so nothing finalizes the intent, and it stays pending.
+  # The executor runs it while the reader is in ensure_result, which is past
+  # the mutex: the reader casts the result on the executor's connection.
+  test "the reader's fallback raises before it sends, and the reader casts on the executor's connection" do
+    main = @main
+    wrap(:materialize_transactions) do |original|
+      raise ActiveRecord::StatementInvalid, "raised before the query" if Thread.current == main && Thread.current[:fail_early]
+      original.call
+    end
+    casts = Concurrent::Array.new
+    wrap(:cast_result, :private) do |original, raw_result|
+      casts << [owner, ActiveSupport::IsolatedExecutionState.context]
+      original.call(raw_result)
+    end
+    delivered = Concurrent::Event.new
+    reader_cast = Concurrent::Event.new
+    executor = nil
+
+    future, intent = schedule_held_back("SELECT 3 AS failed_before_send")
+    # the executor delivers the result, and waits before cast_before_release
+    intent.define_singleton_method(:cast_before_release) do
+      unless Thread.current == main
+        delivered.set
+        reader_cast.wait(5)
+      end
+      super()
+    end
+    # the reader is past the mutex, with its own error, when the executor runs
+    intent.define_singleton_method(:pump_retries) do
+      if Thread.current == main && error
+        singleton_class.send(:remove_method, :pump_retries)
+        executor = Thread.new { execute_or_skip }
+        delivered.wait(5)
+      end
+      super()
+    end
+
+    Thread.current[:fail_early] = true
+    rows = future.result.rows
+    reader_cast.set
+    executor.join(5)
+
+    assert_equal [[3]], rows, "the reader gets the rows of the executor, not the error its own attempt raised"
+    assert_equal 1, casts.size
+    owner, context = casts.first
+    assert_same main, context, "the reader cast the result"
+    assert_not_same main, owner, "on a connection the executor holds"
+  ensure
+    Thread.current[:fail_early] = nil
+    reader_cast&.set
   end
 end

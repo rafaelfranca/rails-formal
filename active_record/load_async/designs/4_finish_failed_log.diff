@@ -1,0 +1,18 @@
+diff --git a/activerecord/lib/active_record/connection_adapters/query_intent.rb b/activerecord/lib/active_record/connection_adapters/query_intent.rb
+index 8dd155f6f8b..d8b7dcea747 100644
+--- a/activerecord/lib/active_record/connection_adapters/query_intent.rb
++++ b/activerecord/lib/active_record/connection_adapters/query_intent.rb
+@@ -171,9 +171,13 @@ def execute_or_skip
+                 run_query!
+                 pump_retries
+                 cast_before_release
++                # Finish the log of a failure here, with the mutex and on the thread
++                # that holds the connection, rather than in its checkin.
++                finish_log(exception: @error) if @error
+               end
+             rescue => error
+               @error = error
++              finish_log(exception: error) if @adapter
+             ensure
+               ActiveSupport::IsolatedExecutionState[:active_record_instrumenter] = previous_instrumenter
+               @mutex.unlock
