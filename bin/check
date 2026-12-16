@@ -60,7 +60,7 @@ check active_record/pinned_lease PinnedLease before_60182    violation
 check active_record/pinned_lease PinnedLease after_60182     pass
 check active_record/pinned_lease PinnedLease unpin_in_flight violation
 
-# checked once for their size, not here (see active_record/pool/README.md): checkout_ends, faults_checkout_ends, wide, flush_zero_checkout_ends, maintenance, maintenance_flush_zero, forced_maintenance, pinned_tx_any, unpin_locked_any, unpin_locked_tx, unpin_locked_tx_any, unpin_atomic_any, unpin_atomic_tx, unpin_atomic_tx_any, stalled, stalled_flush_zero, stalled_faults
+# checked once for their size, not here (see active_record/pool/README.md): checkout_ends, faults_checkout_ends, wide, flush_zero_checkout_ends, maintenance, maintenance_flush_zero, forced_maintenance, pinned_tx_any, unpin_anytime_any, unpin_anytime_tx, unpin_anytime_tx_any, unpin_anytime_any_lockless, stalled, stalled_flush_zero, stalled_faults
 # the code as it is
 check active_record/pool Pool main                      pass
 check active_record/pool Pool faults                    pass
@@ -69,6 +69,10 @@ check active_record/pool Pool maintenance_sync          pass
 check active_record/pool Pool maintenance_checkout_ends pass
 check active_record/pool Pool pinned                    pass
 check active_record/pool Pool pinned_group              pass
+check active_record/pool Pool pinned_lockless           pass
+check active_record/pool Pool pinned_group_lockless     pass
+check active_record/pool Pool unpin_anytime             pass
+check active_record/pool Pool unpin_anytime_lockless    pass
 check active_record/pool Pool pinned_tx                 pass
 check active_record/pool Pool fibers                    pass
 check active_record/pool Pool group_signalled_first     pass
@@ -81,13 +85,9 @@ check active_record/pool Pool pinned_unpin_in_flight    violation HolderOwns
 check active_record/pool Pool fibers_abandoned          violation temporal
 check active_record/pool Pool discard_during_connect    violation CheckoutReturnsLeased
 check active_record/pool Pool faults_maintenance        violation NoStrandedWaiter
-check active_record/pool Pool late_unpin                violation GroupWaits
-check active_record/pool Pool late_unpin_deadlock       violation NoLockCycle
-check active_record/pool Pool late_unpin_raises         violation NoPoolError
-check active_record/pool Pool late_unpin_disconnect     violation PinnedDisconnectIsPinned
-# two designs for the late unpin: unpin_connection! takes the reaper lock; or it runs in one critical section, and a group operation keeps the monitor from its last look to the end of its block
-check active_record/pool Pool unpin_locked              pass
-check active_record/pool Pool unpin_atomic              pass
+# what the check for concurrent use (rails/rails#60621) raises for, as it should: a borrower after the unpin, and a thread whose connection a forced group operation took
+check active_record/pool Pool owner_check_unpin_in_flight violation CheckNeverRaises
+check active_record/pool Pool owner_check_forced        violation CheckNeverRaises
 # fixed bugs, replayed
 check active_record/pool Pool before_4992df6            violation LeaseRecorded
 check active_record/pool Pool before_fb13445            violation NoLeak
@@ -109,6 +109,15 @@ check active_record/pool Pool before_59172_lost_signal  violation NoLostSignal
 check active_record/pool Pool before_59172_spurious     violation NoLostSignal
 check active_record/pool Pool before_59172_signal_to_nobody violation NoSignalToNobody
 check active_record/pool Pool before_60610              violation NoWaiterBehindStalled
+check active_record/pool Pool before_60612              violation GroupWaits
+check active_record/pool Pool before_60612_deadlock     violation NoLockCycle
+check active_record/pool Pool before_60612_raises       violation NoPoolError
+check active_record/pool Pool before_60612_disconnect   violation PinnedDisconnectIsPinned
+check active_record/pool Pool before_60612_lockless            violation GroupWaits
+check active_record/pool Pool before_60612_raises_lockless     violation NoPoolError
+check active_record/pool Pool before_60612_disconnect_lockless violation PinnedDisconnectIsPinned
+check active_record/pool Pool before_60621              violation CheckNeverRaises
+check active_record/pool Pool before_60621_disconnect   violation CheckNeverRaises
 
 # the code as it is
 check active_record/adapter Adapter main                        pass
