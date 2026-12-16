@@ -81,7 +81,7 @@ Invariant `LeaseOwned`: a thread never holds a lease on a connection that is nei
 | Configuration | Meaning | Result |
 |---|---|---|
 | `before_60182` | the code before #60182 | violated in 8 states, the scenario that pull request describes |
-| `after_60182` | with that fix, and no unit of work in flight at unpin | holds |
+| `main` | with that fix, and no unit of work in flight at unpin | holds |
 | `unpin_in_flight` | with that fix, unpin allowed while a unit of work is in flight | violated in 5 states |
 
 ## Replay: #60182, a lease kept across the end of a unit of work

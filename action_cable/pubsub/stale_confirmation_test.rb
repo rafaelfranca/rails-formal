@@ -1,7 +1,8 @@
 # frozen_string_literal: true
 
-# Replays on the real Redis::Listener the trace TLC finds for Confirmed in
-# before_59023_in_backoff.cfg. Copy this file and listener_fakes.rb into
+# Replays on the real Redis::Listener the finding of before_59023.cfg
+# (Confirmed), in the window where it is likeliest: the unsubscribe runs while
+# the listener waits to reconnect. Copy this file and listener_fakes.rb into
 # actioncable/test/subscription_adapter/ of a rails/rails checkout and run:
 #
 #   cd actioncable && bin/test test/subscription_adapter/stale_confirmation_test.rb
