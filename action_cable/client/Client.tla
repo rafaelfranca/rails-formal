@@ -1,10 +1,10 @@
 ------------------------------- MODULE Client -------------------------------
 (* The subscriptions of the Action Cable JavaScript client against the
-   commands of one connection on the server, as of rails/rails 57a91c19de7,
-   the merge of #58698: subscriptions.js, subscription_guarantor.js and
+   commands of one connection on the server, as of rails/rails bf8b363f87f,
+   the merge of #60631: subscriptions.js, subscription_guarantor.js and
    connection.js of the client, and connection/subscriptions.rb,
-   channel/base.rb, channel/streams.rb, server/socket.rb and
-   server/worker.rb of the server.
+   channel/base.rb, channel/streams.rb, server/socket.rb,
+   server/socket/message_buffer.rb and server/worker.rb of the server.
    README.md maps actions to methods.
 
    One identifier. The page creates up to N subscriptions to it, one after
@@ -30,6 +30,9 @@
                 in main and in no release. FALSE is the server of every
                 release up to 8.1: each command is a task of the pool, and
                 two of them run at once on two threads
+   Joins        #60631: with the cooldown, a subscribe that finds a
+                postponed one for its identifier waits with it, also once
+                the cooldown has ended. FALSE sends it at once
 
    Cooldown is the wait of #58698 after an unsubscribe:
    "none"   the default, subscribeCooldownInterval = 0: a subscribe is
@@ -45,12 +48,17 @@
                interval is longer than the server takes
 
    Two more designs:
-   Joins        a subscribe that finds a postponed one for its identifier
-                waits with it, also once the cooldown has ended
    IdleConfirm  what the client does with a confirmation that finds
                 subscriptions which all wait for the cooldown: "ignore" is
                 the code, and "unsubscribe" the design, which is what the
                 code does when it finds no subscription
+
+   Buffers has the socket's MessageBuffer: the event loop thread buffers
+   the commands that arrive before Socket#handle_open has called process!,
+   and a thread of the pool posts them from there. Without it the open is
+   one step, and a command is posted as the client sends it: no command
+   arrives while handle_open runs. BufferLocked is a design: append and
+   process! each run under one lock.
 
    Defers has the channel call stream_from, so its confirmation is sent
    later, by the thread that runs the callback of pubsub.subscribe.
@@ -58,6 +66,7 @@
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 
 CONSTANTS N, Overlap, TracksState, Ordered, Threads, Cooldown, Timing, Joins, IdleConfirm,
+          Buffers, BufferLocked,
           Acks, Defers, Rejects, MaxRetries, MaxDrops
 
 Subs == 1..N
@@ -86,10 +95,16 @@ VARIABLES
   unsubd,   \* the channels with @unsubscribed set
   defer,    \* the channels whose confirmation waits for pubsub.subscribe
   rejecting, \* whether `subscribed` rejects
+  wire,     \* the commands the client sent and the event loop has still to read
+  el,       \* the command the event loop thread is in MessageBuffer#append with
+  buf,      \* @buffered_messages of the socket
+  processing, \* @processing of its MessageBuffer
+  hpc,      \* where the worker is in Socket#handle_open
   inbox     \* what the server transmitted and the client has still to read
 
 client == <<conn, sub, st, cb, guar, pu, ps>>
-server == <<queue, thr, srv, nch, active, unsubd, defer, inbox>>
+boot == <<el, buf, processing, hpc>>
+server == <<queue, thr, srv, nch, active, unsubd, defer, inbox, wire, boot>>
 vars == <<client, server, retries, drops, rejecting>>
 
 Live == {s \in Subs : sub[s] = "live"}
@@ -97,7 +112,10 @@ Open == conn \in {"open", "ready"}  \* Connection#isOpen
 Idle(t) == thr[t].pc = "idle"
 Free == [pc |-> "idle", ch |-> 0]
 
-Executed == queue = <<>> /\ \A t \in Threads : Idle(t)
+NoCommand == [cmd |-> "none", saw |-> FALSE]
+\* what is left in @buffered_messages once handle_open has ended stays there
+Executed == /\ queue = <<>> /\ \A t \in Threads : Idle(t)
+            /\ wire = <<>> /\ el = NoCommand /\ hpc \in {"off", "done"}
 Delivered == Executed /\ defer = {} /\ inbox = <<>>
 TimerMay == Timing = "any" \/ Executed
 
@@ -119,6 +137,11 @@ Init ==
   /\ unsubd = {}
   /\ defer = {}
   /\ inbox = <<>>
+  /\ wire = <<>>
+  /\ el = NoCommand
+  /\ buf = <<>>
+  /\ processing = FALSE
+  /\ hpc = "off"
   /\ rejecting \in (IF Rejects THEN BOOLEAN ELSE {FALSE})
 
 -----------------------------------------------------------------------------
@@ -128,7 +151,9 @@ Init ==
 Start == [st |-> st, cb |-> cb, g |-> guar, pu |-> pu, ps |-> ps, out |-> <<>>]
 More(n) == IF n < 2 THEN n + 1 ELSE 2
 
-\* Subscriptions#subscribe(subscription), with `live` the subscriptions
+\* Subscriptions#subscribe(subscription), with `live` the subscriptions.
+\* `connected` of a subscription that joins a subscribed one is called from
+\* a timer of 0 ms, which is this step
 SubscribeOne(c, s, live) ==
   IF ~TracksState THEN
     IF Open THEN [c EXCEPT !.g = @ \cup {s}, !.out = Append(@, "sub")] ELSE c
@@ -161,20 +186,24 @@ Apply(c) ==
   /\ guar' = c.g
   /\ pu' = c.pu
   /\ ps' = c.ps
-  /\ queue' = queue \o c.out
+  /\ IF Buffers THEN wire' = wire \o c.out /\ queue' = queue
+     ELSE queue' = queue \o c.out /\ wire' = wire
 
 \* WebSocket onopen
 Opens ==
   /\ conn = "closed"
   /\ conn' = "open"
-  /\ UNCHANGED <<sub, st, cb, guar, pu, ps, server, retries, drops, rejecting>>
+  /\ hpc' = IF Buffers THEN "welcome" ELSE "off"
+  /\ UNCHANGED <<sub, st, cb, guar, pu, ps, queue, thr, srv, nch, active, unsubd, defer, inbox,
+                 wire, el, buf, processing, retries, drops, rejecting>>
 
 \* the welcome message: Subscriptions#reload
 Welcome ==
   /\ conn = "open"
+  /\ hpc # "welcome"
   /\ conn' = "ready"
   /\ Apply(SubscribeAll(Start, Live))
-  /\ UNCHANGED <<sub, thr, srv, nch, active, unsubd, defer, inbox, retries, drops, rejecting>>
+  /\ UNCHANGED <<sub, thr, srv, nch, active, unsubd, defer, inbox, retries, drops, rejecting, boot>>
 
 \* Subscriptions#create
 Create(s) ==
@@ -183,7 +212,7 @@ Create(s) ==
   /\ Overlap \/ Live = {}
   /\ sub' = [sub EXCEPT ![s] = "live"]
   /\ Apply(SubscribeOne(Start, s, Live \cup {s}))
-  /\ UNCHANGED <<conn, thr, srv, nch, active, unsubd, defer, inbox, retries, drops, rejecting>>
+  /\ UNCHANGED <<conn, thr, srv, nch, active, unsubd, defer, inbox, retries, drops, rejecting, boot>>
 
 \* Subscription#unsubscribe: Subscriptions#remove
 Remove(s) ==
@@ -193,7 +222,7 @@ Remove(s) ==
      Apply(IF Live # {s} THEN c
            ELSE IF ~TracksState THEN [c EXCEPT !.out = IF Open THEN <<"unsub">> ELSE <<>>]
            ELSE Unsubscribe(c))
-  /\ UNCHANGED <<conn, thr, srv, nch, active, unsubd, defer, inbox, retries, drops, rejecting>>
+  /\ UNCHANGED <<conn, thr, srv, nch, active, unsubd, defer, inbox, retries, drops, rejecting, boot>>
 
 Forgotten == [s \in Subs |-> IF sub[s] = "live" THEN "gone" ELSE sub[s]]
 
@@ -228,7 +257,7 @@ Deliver ==
                      ELSE IF pu > 1 \/ ~ps THEN [Start EXCEPT !.pu = @ - 1]
                      ELSE SubscribeAll([Start EXCEPT !.pu = 0, !.ps = FALSE], Live))
             /\ UNCHANGED sub
-  /\ UNCHANGED <<conn, thr, srv, nch, active, unsubd, defer, retries, drops, rejecting>>
+  /\ UNCHANGED <<conn, thr, srv, nch, active, unsubd, defer, retries, drops, rejecting, boot>>
 
 \* the timer of resetUnsubscribeCooldownLater
 CooldownEnds ==
@@ -245,8 +274,9 @@ PostponedFires ==
   /\ Cooldown = "timer"
   /\ ps
   /\ pu = 0
+  /\ TimerMay
   /\ Apply(SubscribeAll([Start EXCEPT !.ps = FALSE], Live))
-  /\ UNCHANGED <<conn, sub, thr, srv, nch, active, unsubd, defer, inbox, retries, drops, rejecting>>
+  /\ UNCHANGED <<conn, sub, thr, srv, nch, active, unsubd, defer, inbox, retries, drops, rejecting, boot>>
 
 \* the guarantor's timer sends a subscribe for the pending identifier.
 \* Before #58698 it subscribed each pending subscription again
@@ -258,7 +288,7 @@ Retry ==
   /\ retries' = retries + 1
   /\ Apply(IF ~TracksState THEN SubscribeAll(Start, guar)
            ELSE [Start EXCEPT !.out = <<"sub">>])
-  /\ UNCHANGED <<conn, sub, thr, srv, nch, active, unsubd, defer, inbox, drops, rejecting>>
+  /\ UNCHANGED <<conn, sub, thr, srv, nch, active, unsubd, defer, inbox, drops, rejecting, boot>>
 
 \* The socket closes. The server's Connection, its subscriptions and its
 \* tasks belong to the old socket: the next one starts empty. Since #58698
@@ -281,6 +311,11 @@ Drop ==
   /\ unsubd' = {}
   /\ defer' = {}
   /\ inbox' = <<>>
+  /\ wire' = <<>>
+  /\ el' = NoCommand
+  /\ buf' = <<>>
+  /\ processing' = FALSE
+  /\ hpc' = "off"
   /\ UNCHANGED <<sub, retries, rejecting>>
 
 -----------------------------------------------------------------------------
@@ -294,16 +329,72 @@ Transmit(m) == inbox' = Append(inbox, m)
 Take(t) ==
   /\ Idle(t)
   /\ queue # <<>>
-  /\ Ordered => \A u \in Threads : Idle(u)
+  /\ Ordered => (\A u \in Threads : Idle(u)) /\ hpc \in {"off", "done"}
   /\ queue' = Tail(queue)
   /\ Goto(t, IF Head(queue) = "sub" THEN "add_check" ELSE "rem_find")
-  /\ UNCHANGED <<client, srv, nch, active, unsubd, defer, inbox, retries, drops, rejecting>>
+  /\ UNCHANGED <<client, srv, nch, active, unsubd, defer, inbox, retries, drops, rejecting, wire, boot>>
+
+(* Socket#on_message on the event loop thread, and Socket#handle_open on a
+   thread of the pool, with Buffers. BufferLocked is a design:
+   MessageBuffer#append and #process! each run under one lock. *)
+
+\* MessageBuffer#append: processing?
+AppendReads ==
+  /\ Buffers /\ ~BufferLocked
+  /\ wire # <<>> /\ el = NoCommand
+  /\ el' = [cmd |-> Head(wire), saw |-> processing]
+  /\ wire' = Tail(wire)
+  /\ UNCHANGED <<client, queue, thr, srv, nch, active, unsubd, defer, inbox, buf, processing, hpc,
+                 retries, drops, rejecting>>
+
+\* and then receive, which posts the command, or buffer
+AppendActs ==
+  /\ el # NoCommand
+  /\ IF el.saw THEN queue' = Append(queue, el.cmd) /\ buf' = buf
+     ELSE buf' = Append(buf, el.cmd) /\ queue' = queue
+  /\ el' = NoCommand
+  /\ UNCHANGED <<client, thr, srv, nch, active, unsubd, defer, inbox, wire, processing, hpc,
+                 retries, drops, rejecting>>
+
+AppendLocked ==
+  /\ Buffers /\ BufferLocked
+  /\ wire # <<>>
+  /\ wire' = Tail(wire)
+  /\ IF processing THEN queue' = Append(queue, Head(wire)) /\ buf' = buf
+     ELSE buf' = Append(buf, Head(wire)) /\ queue' = queue
+  /\ UNCHANGED <<client, thr, srv, nch, active, unsubd, defer, inbox, el, processing, hpc,
+                 retries, drops, rejecting>>
+
+\* handle_open: @connection.handle_open, which sends the welcome
+OpenWelcomes ==
+  /\ hpc = "welcome"
+  /\ hpc' = "process"
+  /\ UNCHANGED <<client, queue, thr, srv, nch, active, unsubd, defer, inbox, wire, el, buf,
+                 processing, retries, drops, rejecting>>
+
+\* message_buffer.process!: @processing = true
+OpenProcesses ==
+  /\ hpc = "process"
+  /\ processing' = TRUE
+  /\ IF BufferLocked THEN queue' = queue \o buf /\ buf' = <<>> /\ hpc' = "done"
+     ELSE hpc' = "drain" /\ UNCHANGED <<queue, buf>>
+  /\ UNCHANGED <<client, thr, srv, nch, active, unsubd, defer, inbox, wire, el, retries, drops,
+                 rejecting>>
+
+\* receive_buffered_messages: receive buffered_messages.shift until
+\* buffered_messages.empty?
+OpenDrains ==
+  /\ hpc = "drain"
+  /\ IF buf = <<>> THEN hpc' = "done" /\ UNCHANGED <<queue, buf>>
+     ELSE queue' = Append(queue, Head(buf)) /\ buf' = Tail(buf) /\ hpc' = hpc
+  /\ UNCHANGED <<client, thr, srv, nch, active, unsubd, defer, inbox, wire, el, processing,
+                 retries, drops, rejecting>>
 
 \* add: raise AlreadySubscribedError if subscriptions.key?(id_key)
 AddCheck(t) ==
   /\ thr[t].pc = "add_check"
   /\ IF srv # 0 THEN Done(t) ELSE Goto(t, "add_set")
-  /\ UNCHANGED <<client, queue, srv, nch, active, unsubd, defer, inbox, retries, drops, rejecting>>
+  /\ UNCHANGED <<client, queue, srv, nch, active, unsubd, defer, inbox, retries, drops, rejecting, wire, boot>>
 
 \* subscriptions[id_key] = subscription_from_identifier(id_key)
 AddSet(t) ==
@@ -311,7 +402,7 @@ AddSet(t) ==
   /\ nch' = nch + 1
   /\ srv' = nch + 1
   /\ thr' = [thr EXCEPT ![t] = [pc |-> "add_run", ch |-> nch + 1]]
-  /\ UNCHANGED <<client, queue, active, unsubd, defer, inbox, retries, drops, rejecting>>
+  /\ UNCHANGED <<client, queue, active, unsubd, defer, inbox, retries, drops, rejecting, wire, boot>>
 
 \* subscribe_to_channel runs `subscribed`, which may reject, or call
 \* stream_from, which returns at once when @unsubscribed is set
@@ -333,14 +424,14 @@ AddRun(t) ==
         /\ unsubd' = unsubd \cup {thr[t].ch}
         /\ Goto(t, "rej_del")
         /\ UNCHANGED <<active, defer>>
-  /\ UNCHANGED <<client, queue, srv, nch, inbox, retries, drops, rejecting>>
+  /\ UNCHANGED <<client, queue, srv, nch, inbox, retries, drops, rejecting, wire, boot>>
 
 \* ensure_confirmation_sent, with nothing deferred
 AddConfirm(t) ==
   /\ thr[t].pc = "add_conf"
   /\ Transmit("conf")
   /\ Done(t)
-  /\ UNCHANGED <<client, queue, srv, nch, active, unsubd, defer, retries, drops, rejecting>>
+  /\ UNCHANGED <<client, queue, srv, nch, active, unsubd, defer, retries, drops, rejecting, wire, boot>>
 
 \* and its second: subscriptions.delete(subscription.identifier), whatever
 \* channel the identifier has by now
@@ -348,14 +439,14 @@ RejectDelete(t) ==
   /\ thr[t].pc = "rej_del"
   /\ srv' = 0
   /\ Goto(t, "rej_tx")
-  /\ UNCHANGED <<client, queue, nch, active, unsubd, defer, inbox, retries, drops, rejecting>>
+  /\ UNCHANGED <<client, queue, nch, active, unsubd, defer, inbox, retries, drops, rejecting, wire, boot>>
 
 \* transmit_subscription_rejection
 RejectTx(t) ==
   /\ thr[t].pc = "rej_tx"
   /\ Transmit("rej")
   /\ Done(t)
-  /\ UNCHANGED <<client, queue, srv, nch, active, unsubd, defer, retries, drops, rejecting>>
+  /\ UNCHANGED <<client, queue, srv, nch, active, unsubd, defer, retries, drops, rejecting, wire, boot>>
 
 \* the callback of pubsub.subscribe: ensure_confirmation_sent, which does
 \* not look at whether the channel was unsubscribed since
@@ -363,7 +454,7 @@ DeferredConfirm(ch) ==
   /\ ch \in defer
   /\ defer' = defer \ {ch}
   /\ Transmit("conf")
-  /\ UNCHANGED <<client, queue, thr, srv, nch, active, unsubd, retries, drops, rejecting>>
+  /\ UNCHANGED <<client, queue, thr, srv, nch, active, unsubd, retries, drops, rejecting, wire, boot>>
 
 After(t) == IF Acks THEN Goto(t, "ack_tx") ELSE Done(t)
 
@@ -371,7 +462,7 @@ After(t) == IF Acks THEN Goto(t, "ack_tx") ELSE Done(t)
 RemFind(t) ==
   /\ thr[t].pc = "rem_find"
   /\ IF srv = 0 THEN After(t) ELSE thr' = [thr EXCEPT ![t] = [pc |-> "rem_unsub", ch |-> srv]]
-  /\ UNCHANGED <<client, queue, srv, nch, active, unsubd, defer, inbox, retries, drops, rejecting>>
+  /\ UNCHANGED <<client, queue, srv, nch, active, unsubd, defer, inbox, retries, drops, rejecting, wire, boot>>
 
 \* remove_subscription: unsubscribe_from_channel, which sets @unsubscribed
 \* and runs `unsubscribed`
@@ -380,7 +471,7 @@ RemUnsubscribe(t) ==
   /\ active' = active \ {thr[t].ch}
   /\ unsubd' = unsubd \cup {thr[t].ch}
   /\ Goto(t, "rem_del")
-  /\ UNCHANGED <<client, queue, srv, nch, defer, inbox, retries, drops, rejecting>>
+  /\ UNCHANGED <<client, queue, srv, nch, defer, inbox, retries, drops, rejecting, wire, boot>>
 
 \* and then subscriptions.delete(subscription.identifier), whatever
 \* channel the identifier has by now
@@ -388,14 +479,14 @@ RemDelete(t) ==
   /\ thr[t].pc = "rem_del"
   /\ srv' = 0
   /\ After(t)
-  /\ UNCHANGED <<client, queue, nch, active, unsubd, defer, inbox, retries, drops, rejecting>>
+  /\ UNCHANGED <<client, queue, nch, active, unsubd, defer, inbox, retries, drops, rejecting, wire, boot>>
 
 \* the design: an answer to every unsubscribe
 AckTx(t) ==
   /\ thr[t].pc = "ack_tx"
   /\ Transmit("ack")
   /\ Done(t)
-  /\ UNCHANGED <<client, queue, srv, nch, active, unsubd, defer, retries, drops, rejecting>>
+  /\ UNCHANGED <<client, queue, srv, nch, active, unsubd, defer, retries, drops, rejecting, wire, boot>>
 
 Next ==
   \/ Opens \/ Welcome \/ Deliver \/ CooldownEnds \/ PostponedFires \/ Retry \/ Drop
@@ -404,6 +495,7 @@ Next ==
                         \/ RejectDelete(t) \/ RejectTx(t)
                         \/ RemFind(t) \/ RemUnsubscribe(t) \/ RemDelete(t) \/ AckTx(t)
   \/ \E ch \in defer : DeferredConfirm(ch)
+  \/ AppendReads \/ AppendActs \/ AppendLocked \/ OpenWelcomes \/ OpenProcesses \/ OpenDrains
 
 Spec == Init /\ [][Next]_vars
 
@@ -420,6 +512,8 @@ TypeOK ==
   /\ active \subseteq 1..nch
   /\ defer \subseteq 1..nch
   /\ unsubd \subseteq 1..nch
+  /\ hpc \in {"off", "welcome", "process", "drain", "done"}
+  /\ processing \in BOOLEAN
 
 \* Nothing is on its way and no timer of the cooldown runs: what the client
 \* and the server hold now is what they keep, but for the guarantor
@@ -442,6 +536,9 @@ NoServerOnly == Quiet /\ srv # 0 => Live # {}
 AllConnected == Quiet => \A s \in Live : Believes(s)
 \* `connected` is called once for each, for one socket
 ConnectedOnce == \A s \in Subs : cb[s] <= 1
+\* No command stays in @buffered_messages, which nothing reads once
+\* handle_open has ended
+NoStuckCommand == hpc = "done" /\ el = NoCommand => buf = <<>>
 \* No channel is left running that the connection has lost: its streams
 \* stay, and nothing unsubscribes it until the socket closes
 NoLostChannel == Settled => active \subseteq {srv}

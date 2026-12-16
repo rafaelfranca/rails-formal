@@ -37,7 +37,7 @@ test("an unsubscribe that runs before the subscribe it follows", async () => {
 })
 
 // before_59371_cooldown_long.cfg: the same, with the cooldown, and a server
-// that is done long before the cooldown ends. Fails on 57a91c19de7: the second
+// that is done long before the cooldown ends. Fails on bf8b363f87f: the second
 // subscription waits for the cooldown, the confirmation finds it idle and is
 // ignored, and the postponed subscribe is a duplicate. (961e845a168 has no
 // cooldown, and no second subscribe is sent before the server is done.)
@@ -64,22 +64,23 @@ test("with the cooldown, an unsubscribe that runs before the subscribe it follow
   assert.equal(connected, 1)
 })
 
-// before_59371.cfg and before_59371_cooldown.cfg: the ghost. Fails on
-// 57a91c19de7 and on 961e845a168, with any cooldown that ends before the
-// server runs the unsubscribe; here there is none. command_order_test.rb is
-// the same interleaving on the real server.
+// before_59371.cfg and before_59371_cooldown.cfg: the ghost, by another of
+// its traces, where the first subscribe is still running. Fails on
+// bf8b363f87f and on 961e845a168, with any cooldown that ends before the
+// server runs the unsubscribe; here there is none. The first test of
+// command_order_test.rb is this trace on the real server.
 test("an unsubscribe that runs after the subscribe that follows it", async () => {
   const { consumer, server, stop } = connect()
   let connected = 0
 
   const first = consumer.subscriptions.create("NotificationsChannel")
   server.check(0)
-  server.add(0)    // its thread is in `subscribed`
+  server.add(0)     // thread 1 is in `subscribed`
   first.unsubscribe()
   consumer.subscriptions.create("NotificationsChannel", { connected() { connected++ } })
 
-  server.run(2)     // the second subscribe: a duplicate
-  server.confirm(0) // the first one's confirmation, which the second subscription takes
+  server.run(2)     // thread 2, the second subscribe: a duplicate
+  server.confirm(0) // thread 1: the confirmation, which the second subscription takes
   server.run(1)     // the unsubscribe
   await settle(server)
   const stillRetrying = retrying(consumer)

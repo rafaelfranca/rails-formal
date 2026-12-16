@@ -14,7 +14,8 @@
 # the unsubscribe deleted the subscription, and the first subscribe then sent
 # its confirmation, which the client takes for the
 # subscription it kept. #59371 runs one connection's commands in the order
-# they came.
+# they came. The trace TLC reports is shorter, with no first subscribe: the
+# unsubscribe deletes the channel the second subscribe has just added.
 #
 # The second test has two subscribes for one identifier run at once, as when
 # the client's guarantor sends the subscribe again after 500 ms while the first

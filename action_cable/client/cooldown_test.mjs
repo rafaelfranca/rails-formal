@@ -1,11 +1,11 @@
 // The client with Subscriptions.subscribeCooldownInterval set, against a server
 // that runs one connection's commands in order: the finding of
-// cooldown_overlap.cfg.
+// before_60631.cfg.
 //
 //   RAILS=<rails/rails checkout> node --test action_cable/client/cooldown_test.mjs
 //
-// The assertions describe what should hold. The test fails on 57a91c19de7, the
-// merge of rails/rails#58698, which added the cooldown.
+// The assertions describe the fixed behaviour: they pass on bf8b363f87f, the
+// merge of rails/rails#60631, and fail on 13f677740e2, its first parent.
 import test from "node:test"
 import assert from "node:assert/strict"
 import { connect, retrying, settle, sleep } from "./harness.mjs"

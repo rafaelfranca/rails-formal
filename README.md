@@ -24,7 +24,7 @@ Each of those READMEs has diagrams of the Ruby the model stands for: the threads
 | [`active_record/load_async`](active_record/load_async/README.md) | a query scheduled with `load_async`: `QueryIntent`, the executor thread and the reader | `fee38901ff7` |
 | [`active_support/parallelization`](active_support/parallelization/README.md) | the shutdown of the process executor of parallel tests | `e98e4d81f5f6` |
 | [`action_cable/pubsub`](action_cable/pubsub/README.md) | the Redis, PostgreSQL and async subscription adapters, and the confirmation of a stream | `6b44454ea38` |
-| [`action_cable/client`](action_cable/client/README.md) | the subscriptions of the JavaScript client, and the commands of one connection on the server | `57a91c19de7` |
+| [`action_cable/client`](action_cable/client/README.md) | the subscriptions of the JavaScript client, and the commands of one connection on the server | `bf8b363f87f` |
 
 ## Findings
 
@@ -39,7 +39,7 @@ A fixed finding stays in its model as a replay: a `before_*` configuration turns
 | `load_async` | [#60600](https://github.com/rails/rails/pull/60600) | a reader during the executor's checkin loses the event of a failed query, or publishes it twice; the reader still uses the executor's connection for the warnings and the log; in a transactional test, a read inside a transaction block deadlocks with the executor; a fallback that fails before it sends, then the executor, gives the reader `FinalizedError` |
 | `parallelization` | [#57053](https://github.com/rails/rails/pull/57053), [#59730](https://github.com/rails/rails/pull/59730), [#60320](https://github.com/rails/rails/pull/60320), [#60323](https://github.com/rails/rails/pull/60323), [#60331](https://github.com/rails/rails/pull/60331), [#60363](https://github.com/rails/rails/pull/60363) | with work stealing, a worker whose setup raised may record no result; the tests left in a dead worker's queue get no result |
 | `pubsub` | [#59751](https://github.com/rails/rails/pull/59751), [#59969](https://github.com/rails/rails/pull/59969), [#59023](https://github.com/rails/rails/pull/59023), [#59043](https://github.com/rails/rails/pull/59043), [#60422](https://github.com/rails/rails/pull/60422), [#60441](https://github.com/rails/rails/pull/60441), [#60442](https://github.com/rails/rails/pull/60442), [#60450](https://github.com/rails/rails/pull/60450), [#60472](https://github.com/rails/rails/pull/60472), [#60480](https://github.com/rails/rails/pull/60480) | nothing |
-| `client` | [#58698](https://github.com/rails/rails/pull/58698), [#59371](https://github.com/rails/rails/pull/59371) | with `subscribeCooldownInterval` set: a subscribe sent while another waits for the cooldown is never confirmed; on a server that runs commands out of order, a confirmation that finds a subscription that waits is ignored |
+| `client` | [#58698](https://github.com/rails/rails/pull/58698), [#59371](https://github.com/rails/rails/pull/59371), [#60631](https://github.com/rails/rails/pull/60631) | a command that arrives while `Socket#handle_open` posts the buffered ones runs before them, or never; with `subscribeCooldownInterval` set, on a server that runs commands out of order, a confirmation that finds a subscription that waits is ignored |
 
 ## Diagrams
 
