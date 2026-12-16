@@ -166,7 +166,7 @@ check active_record/adapter Adapter deadlock_60608_restores         violation No
 check active_record/adapter Adapter deadlock_60608_restores_aborted violation AbortedIsRolledBack
 
 # checked once for their size, not here (see active_record/interrupt/README.md): main_four_interrupts, pool_main, pool_stalled_fixed, stalled_cancel_on_reconnect, stalled_main, main_three_interrupts, main_four_interrupts_clean
-# rails/rails 8b2071180a6a, where an interrupt can abandon a query: the code as it is
+# rails/rails a42d5fc731f7, and the pool of bf7957a6acc4, where an interrupt can abandon a query: the code as it is
 check active_record/interrupt Interrupt main                                    pass
 check active_record/interrupt Interrupt main_two_interrupts                     pass
 check active_record/interrupt Interrupt main_lost_connection                    pass
@@ -184,7 +184,8 @@ check active_record/interrupt Interrupt pool_main_backends                      
 check active_record/interrupt Interrupt main_no_flush_orphan                    violation NoOrphan
 check active_record/interrupt Interrupt main_no_flush_backends                  violation BackendsBounded
 check active_record/interrupt Interrupt main_no_flush_orphan_lock               violation OrphanNeverBlocks
-# open on main: a server that stops answering, where the wait is bounded since rails/rails#59172, and three and four interrupts before a COMMIT, which lose nothing more
+# open on main: a server that stops answering, where the wait is bounded since rails/rails#59172, and three and four interrupts before a COMMIT, which lose nothing more;
+# three end inside a restore or at the end of its :immediate block, which the verify of rails/rails#60597 does not see, and four leave a query in progress, which it skips
 check active_record/interrupt Interrupt stalled_main_waits                      violation NoCheckoutBehindStall
 check active_record/interrupt Interrupt main_three_interrupts_commit            violation CommitReachesTransaction
 check active_record/interrupt Interrupt main_four_interrupts_commit             violation CommitReachesTransaction
@@ -218,6 +219,8 @@ check active_record/interrupt Interrupt before_59172                            
 check active_record/interrupt Interrupt before_59172_raises                     violation NoTimeoutBehindStall
 # replay: before rails/rails#60598, a savepoint that an interrupt left on the stack, which the outer block commits in place of its own transaction
 check active_record/interrupt Interrupt before_60598                            violation CommitMeansCommitted
+# replay: before rails/rails#60597, three interrupts, the last before the reconnect of a statement resets the socket: the COMMIT reconnects once its transaction is popped
+check active_record/interrupt Interrupt before_60597                            violation CommitReachesTransaction
 # #60562 on the cancel that is left out, and the shapes of it that do not hold
 check active_record/interrupt Interrupt keep_transactions                       pass
 check active_record/interrupt Interrupt keep_transactions_two_interrupts        pass

@@ -1,21 +1,20 @@
 ----------------------------- MODULE Interrupt -----------------------------
 (* A query that an exception which is not a StandardError abandons, in
-   ActiveRecord::ConnectionAdapters::AbstractAdapter, PostgreSQLAdapter and
-   ConnectionPool as of rails/rails 8b2071180a6a, with the server's side of
-   each connection: a backend that goes on running the statement, in its
-   transaction and with its lock, until the statement ends or is cancelled.
+   ActiveRecord::ConnectionAdapters::AbstractAdapter and PostgreSQLAdapter as
+   of rails/rails a42d5fc731f7, and ConnectionPool as of bf7957a6acc4, with
+   the server's side of each connection: a backend that goes on running the
+   statement, in its transaction and with its lock, until the statement
+   ends or is cancelled.
    rails/rails#60066 is the bug, and rails/rails#60105, merged as
    bd1d29a32690, the fix this model was used to check, with
    rails/rails#60545, #60561, #60562, #60564, #60594 and #60598, merged as
    599c887858bc, 2a215b2ee499, 96a9114192cb, d02ce181e085, c1c937c7c141 and
    8b2071180a6a.
-   rails/rails#60593, merged as bc6dccadaa84, is a finding of Adapter.tla,
-   and a step here (Fix60593). rails/rails#59172, merged as bf7957a6acc4,
-   is the pool's part of it (FixStall), and Pool.tla has the rest. The
-   adapter and the transactions are as of 8b2071180a6a: rails/rails#60597,
-   merged between the two as a42d5fc731f7, is not in this model. It also checks the cancel
-   #60105 had at 6ad658931228 and left out. README.md maps actions to
-   methods.
+   rails/rails#60593 and #60597, merged as bc6dccadaa84 and a42d5fc731f7,
+   are findings of Adapter.tla, and switches here (Fix60593, Fix60597).
+   rails/rails#59172, merged as bf7957a6acc4, is the pool's part of it
+   (FixStall), and Pool.tla has the rest. It also checks the cancel #60105
+   had at 6ad658931228 and left out. README.md maps actions to methods.
 
    Pool.tla has no adapter and Adapter.tla has one thread and no server, so
    neither can say "the server still runs it". This module has a little of
@@ -102,6 +101,11 @@
               transaction on the stack is restoring, which a reconnect that
               failed inside its restore leaves. The finding, a BEGIN sent
               twice, is Adapter.tla's: no property here sees it
+   Fix60597   #60597: commit_transaction calls verify before it pops a
+              transaction that is materialized, while no query is in
+              progress, so that a reconnect restores that transaction too
+              and its COMMIT or RELEASE SAVEPOINT goes to a connection that
+              has it
 
    The environment:
    Rescues    the exceptions the application may rescue inside a transaction
@@ -143,7 +147,8 @@ EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS Clients, Idlers, Reaper, Conns, None, Backends,
           Mysql, Fix60105, Cancel, CancelBounded, CancelLate, FixA, FixB, FixC, FixD, FixE, FixF, FixG,
-          Rescues, Kills, Outside, MaxInt, MaxKill, Stalls, ReaperOps, Shapes, FixStall, Fix60593
+          Rescues, Kills, Outside, MaxInt, MaxKill, Stalls, ReaperOps, Shapes, FixStall, Fix60593,
+          Fix60597
 
 VARIABLES pool,      \* @connections
           owner,     \* AbstractAdapter#owner of each connection, or None
@@ -954,15 +959,35 @@ Tx2(t) ==
 In1(t) == /\ App(t, "in1") /\ Stmt(t, "in2", Q("w", <<t, 2>>, TRUE, FALSE))
           /\ UNCHANGED <<poolv, ad, be, committed, env, hist>>
 
-\* commit_transaction of the savepoint: pop, dirty the parent, RELEASE SAVEPOINT
+\* Fix60597, #60597: commit_transaction calls verify before it pops the
+\* transaction i, @stack.last, when it is materialized and no query is in
+\* progress (query_in_progress?, which only PostgreSQLAdapter says). verify
+\* returns at once when @verified, after a recent query, or when the
+\* adapter's transactions are not restorable?, which reads no flag another
+\* thread sets. A transaction that restarts its parent is left out
+Verifies(a, i) == /\ Fix60597 /\ a.txs[i].mat /\ ~(a.pend /\ ~Mysql)
+                  /\ ~a.verified /\ ~a.recent /\ Restorable(a)
+\* What raises there leaves the transaction popped by the ensure around it.
+\* A savepoint stays in the sequence for the rollback that rescue Exception
+\* sends, which pops it
+Popped(txs) == IF Len(txs) = 2 /\ txs[2].on THEN [txs EXCEPT ![2].on = FALSE] ELSE [txs EXCEPT ![1].on = FALSE]
+
+\* commit_transaction of the savepoint: verify (In2V), pop, dirty the parent,
+\* RELEASE SAVEPOINT
+CommitInner(t) ==
+  LET a == ad[C(t)]
+      txs == [a.txs EXCEPT ![2].on = FALSE, ![1].dirty = @ \/ a.txs[2].dirty]
+  IN /\ ad' = [ad EXCEPT ![C(t)].txs = txs]
+     /\ IF a.txs[2].mat THEN Stmt(t, "in3", Q("relsp", NoTok, TRUE, FALSE))
+                        ELSE th' = [th EXCEPT ![t].pc = "in3"]
 In2(t) ==
   /\ App(t, "in2")
-  /\ LET a == ad[C(t)]
-         txs == [a.txs EXCEPT ![2].on = FALSE, ![1].dirty = @ \/ a.txs[2].dirty]
-     IN /\ ad' = [ad EXCEPT ![C(t)].txs = txs]
-        /\ IF a.txs[2].mat THEN Stmt(t, "in3", Q("relsp", NoTok, TRUE, FALSE))
-                           ELSE th' = [th EXCEPT ![t].pc = "in3"]
+  /\ IF Verifies(ad[C(t)], 2) THEN th' = [th EXCEPT ![t].pc = "in2v", ![t].stk = <<F("verify")>>] /\ UNCHANGED ad
+     ELSE CommitInner(t)
   /\ UNCHANGED <<poolv, be, committed, env, hist>>
+
+In2V(t) == /\ App(t, "in2v") /\ CommitInner(t)
+           /\ UNCHANGED <<poolv, be, committed, env, hist>>
 
 In3(t) == /\ App(t, "in3")
           /\ ad' = [ad EXCEPT ![C(t)].txs = SubSeq(@, 1, 1)]
@@ -975,23 +1000,32 @@ Tx3(t) ==
      \/ Stmt(t, "tx4", Q("w", <<t, 3>>, TRUE, FALSE))
   /\ UNCHANGED <<poolv, ad, be, committed, env, hist>>
 
-\* commit_transaction: @stack.pop, then COMMIT if materialized?, or with FixC
-\* if its BEGIN was sent. It is a method of the TransactionManager the block
-\* began with, also once the adapter has another
+\* commit_transaction: with Fix60597 verify (Tx4V), then @stack.pop, then
+\* COMMIT if materialized?, or with FixC if its BEGIN was sent. It is a
+\* method of the TransactionManager the block began with, also once the
+\* adapter has another
+CommitOuter(t) ==
+  IF Stale(t)
+    \* transaction = @stack.last is the savepoint an inner block left:
+    \* pop, dirty the parent, RELEASE SAVEPOINT, and no COMMIT
+    THEN LET a == ad[C(t)]
+         IN /\ ad' = [ad EXCEPT ![C(t)].txs = <<[a.txs[1] EXCEPT !.dirty = @ \/ a.txs[2].dirty]>>]
+            /\ IF a.txs[2].mat THEN Stmt(t, "txs", Q("relsp", NoTok, TRUE, FALSE))
+                               ELSE th' = [th EXCEPT ![t].pc = "txs"]
+    ELSE /\ ad' = [ad EXCEPT ![C(t)].txs[1].on = FALSE]
+         /\ IF ad[C(t)].txs[1].mat \/ (FixC /\ ad[C(t)].txs[1].begun)
+              THEN Stmt(t, "tx5", Q("commit", NoTok, TRUE, FALSE))
+              ELSE th' = [th EXCEPT ![t].pc = "tx5"]
+
 Tx4(t) ==
   /\ App(t, "tx4")
-  /\ IF Stale(t)
-       \* transaction = @stack.last is the savepoint an inner block left:
-       \* pop, dirty the parent, RELEASE SAVEPOINT, and no COMMIT
-       THEN LET a == ad[C(t)]
-            IN /\ ad' = [ad EXCEPT ![C(t)].txs = <<[a.txs[1] EXCEPT !.dirty = @ \/ a.txs[2].dirty]>>]
-               /\ IF a.txs[2].mat THEN Stmt(t, "txs", Q("relsp", NoTok, TRUE, FALSE))
-                                  ELSE th' = [th EXCEPT ![t].pc = "txs"]
-       ELSE /\ ad' = [ad EXCEPT ![C(t)].txs[1].on = FALSE]
-            /\ IF ad[C(t)].txs[1].mat \/ (FixC /\ ad[C(t)].txs[1].begun)
-                 THEN Stmt(t, "tx5", Q("commit", NoTok, TRUE, FALSE))
-                 ELSE th' = [th EXCEPT ![t].pc = "tx5"]
+  /\ IF Verifies(ad[C(t)], IF Stale(t) THEN 2 ELSE 1)
+       THEN th' = [th EXCEPT ![t].pc = "tx4v", ![t].stk = <<F("verify")>>] /\ UNCHANGED ad
+       ELSE CommitOuter(t)
   /\ UNCHANGED <<poolv, be, committed, env, hist>>
+
+Tx4V(t) == /\ App(t, "tx4v") /\ CommitOuter(t)
+           /\ UNCHANGED <<poolv, be, committed, env, hist>>
 
 \* ... and the ensure of within_new_transaction finds the block's own
 \* transaction not completed: throw_away!, with no exception on its way, so
@@ -1044,7 +1078,8 @@ AppRaise(t) ==
           \* in commit_transaction: a StandardError invalidates, an interrupt
           \* rolls back (rescue Exception), a kill runs neither; the outer
           \* ensure throws away a connection whose transaction is not completed
-          [] p \in {"tx5", "txs"} -> IF e = "int" THEN RollBack(t, "rbout", "rbo", e) ELSE ThrowAway(t, "tao")
+          [] p \in {"tx5", "txs", "tx4v"} -> IF e = "int" THEN RollBack(t, "rbout", "rbo", e) ELSE ThrowAway(t, "tao")
+          [] p = "in2v" -> IF e = "int" THEN RollBack(t, "rbin", "rbi", e) ELSE ThrowAway(t, "tai")
           [] p = "rbi" -> ThrowAway(t, "tai")
           [] p \in {"rbo", "rbs"} -> ThrowAway(t, "tao")
           \* out of the ensure, in place of the exception that was on its
@@ -1052,7 +1087,9 @@ AppRaise(t) ==
           \* place of the kill too: the thread goes on if something rescues it
           [] p \in {"tai", "tao"} -> th' = [th EXCEPT ![t].exc = "none", ![t].pexc = e] /\ UNCHANGED poolv
           [] OTHER -> Ends(t, e) /\ UNCHANGED poolv
-  /\ UNCHANGED <<ad, be, committed, env, hist>>
+  \* Fix60597: the verify of commit_transaction raised, and its ensure popped
+  /\ ad' = IF th[t].pc \in {"tx4v", "in2v"} THEN [ad EXCEPT ![C(t)].txs = Popped(@)] ELSE ad
+  /\ UNCHANGED <<be, committed, env, hist>>
 
 \* the rollback is done: the exception goes on
 AfterRollback(t) ==
@@ -1194,7 +1231,7 @@ Adapter == QReady \/ QReady2 \/ QVerified \/ QSend \/ QWait \/ QRescued \/ MLoop
            \/ RbOutStart \/ RbOutPop \/ Unwind
            \/ \E t \in Threads : QStart(t) \/ QStart2(t) \/ CancelStep(t, "reconnect", "reset") \/ CancelStep(t, "disc", "flags")
 Client(t) == Checkout(t) \/ BgWait(t) \/ Release(t) \/ Body(t) \/ Tx1(t) \/ Tx2(t) \/ In1(t) \/ In2(t)
-             \/ In3(t) \/ Tx3(t) \/ Tx4(t) \/ TxStale(t) \/ Tx5(t) \/ Rc(t) \/ AppRaise(t) \/ AfterRollback(t) \/ Interrupt(t)
+             \/ In2V(t) \/ In3(t) \/ Tx3(t) \/ Tx4(t) \/ Tx4V(t) \/ TxStale(t) \/ Tx5(t) \/ Rc(t) \/ AppRaise(t) \/ AfterRollback(t) \/ Interrupt(t)
              \/ InterruptOutsideRescue(t)
 Next == Adapter \/ (\E t \in Clients : Client(t))
         \/ MaintStalls \/ Preconnect \/ KeepAlive \/ KeepAlive2 \/ Return \/ Reap \/ Reap2 \/ Flush \/ Dropped
