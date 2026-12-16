@@ -101,6 +101,25 @@
                        pops a transaction that is materialized?, so a
                        reconnect restores that one too
 
+   These three are for a deadlock and rails/rails#60608, which is open:
+   FALSE is the code as it is.
+   Deadlocks           a query of the application, or a COMMIT, may raise
+                       Deadlocked, after which the server has rolled the
+                       whole transaction back, as MySQL does
+                       (savepoint_errors_invalidate_transactions?), and the
+                       connection is fine. A block then ends in
+                       rollback_transaction with its queries, or in
+                       commit_transaction, and the application may rescue
+                       any exception inside the blocks it is in
+   AbortsTransaction   #60608 at 464fefac0d6: invalidate_transaction calls
+                       TransactionManager#abort!; materialize_transactions,
+                       commit_transaction and within_new_transaction raise
+                       TransactionAborted while aborted?; and the rollback
+                       of a RestartParentTransaction does not restart a
+                       parent that is invalidated
+   AbortedNotRestorable #60608 at 32b447ee7a7: restorable? is false while
+                       aborted?
+
    The others choose the environment. With Rescues the application may
    rescue the connection error of a call inside the transaction blocks it is in,
    and go on there. With CommitQueries the end of a block that commits is
@@ -118,7 +137,8 @@ CONSTANTS Retries, MaxFaults, MaxTx, Fix59567, RestoreResumes, KeepTxOnRetry,
           RestartSkipsRestore, RecheckDeadline, SavepointKeepsClean,
           ClearsUnmat, RestoreGuard, SkipsRestoring, BareSavepoint,
           UserSavepoint, DirtyVerify, CommitGuard, KeepTxOnFailure,
-          RefusesThrownAway, RestoresFirst, VerifiesBeforeCommit, Rescues, CommitQueries, Eager, Timed, Deadline, MaxClock, DepthBound, ConnectBound, DeadlineBound
+          RefusesThrownAway, RestoresFirst, VerifiesBeforeCommit, Deadlocks,
+          AbortsTransaction, AbortedNotRestorable, Rescues, CommitQueries, Eager, Timed, Deadline, MaxClock, DepthBound, ConnectBound, DeadlineBound
 
 VARIABLES stack,    \* the call stack, the running method last
           exc,      \* the exception being raised: "none", "conn", "internal",
@@ -147,6 +167,11 @@ VARIABLES stack,    \* the call stack, the running method last
 \* without the COMMIT as a query, the end of a block dirties its parent with
 \* no round trip, also on a connection a rescued error left closed
 ASSUME Rescues => CommitQueries
+\* a block that a deadlock is raised in is left through rollback_transaction
+\* or rescues it, and the two designs are about what a deadlock leaves
+ASSUME Deadlocks => Rescues
+ASSUME AbortsTransaction => Deadlocks
+ASSUME AbortedNotRestorable => AbortsTransaction
 
 srv == <<srvTx, srvSp>>
 app == <<appTx, appSp>>
@@ -160,14 +185,20 @@ EmptyTm == [txs |-> <<>>, unmat |-> FALSE, busy |-> FALSE, committing |-> FALSE]
 Blank == [m |-> "", pc |-> "start", kind |-> "", ar |-> FALSE, mt |-> FALSE,
           hasB |-> FALSE, left |-> 0, dl |-> 0, rcn |-> FALSE, r |-> FALSE,
           tm |-> 0, i |-> 0, restore |-> FALSE, old |-> 0, saved |-> FALSE,
-          wasBusy |-> FALSE, j |-> FALSE, keep |-> 0, wrote |-> FALSE]
+          wasBusy |-> FALSE, j |-> FALSE, keep |-> 0, wrote |-> FALSE,
+          err |-> "none"]
 \* kind: "app", "config", "begin" or "savepoint", and for the savepoint of
 \* the application "usp" (SAVEPOINT), "resp" (the same, sent by a restore),
 \* "rbsp" (ROLLBACK TO SAVEPOINT) and "relsp" (RELEASE SAVEPOINT), and for
 \* commit_transaction "commit" (COMMIT) and "release" (the RELEASE SAVEPOINT
 \* of a transaction, where i is how many transactions and savepoints the
-\* server has open when it has that one); ar and mt are allow_retry and
-\* materialize_transactions
+\* server has open when it has that one), and for rollback_transaction
+\* "rollback" (ROLLBACK), "chain" (ROLLBACK AND CHAIN, the restart of a real
+\* transaction on MySQL), "rbtx" (the ROLLBACK TO SAVEPOINT of a
+\* transaction, with i as for "release") and "rstx" (the same, as the
+\* restart of a savepoint, which stays); "bare" is a query of the
+\* application with materialize_transactions: false; ar and mt are
+\* allow_retry and materialize_transactions
 Query(kind, ar, mt) == [Blank EXCEPT !.m = "query", !.kind = kind, !.ar = ar, !.mt = mt]
 Verify == [Blank EXCEPT !.m = "verify"]
 Reconnect(restore) == [Blank EXCEPT !.m = "reconnect", !.restore = restore]
@@ -208,8 +239,29 @@ SpResent == UserSavepoint \in {"resent", "resent_no_restart"}
 SpTracked == UserSavepoint \in {"resent", "resent_no_restart", "no_restore"}
 Restartable(t) == t.joinable /\ ~t.dirty
                   /\ ~(UserSavepoint \in {"resent_no_restart", "no_restore"} /\ t.usp)
-Restorable(m) == ~tms[m].committing /\ \A i \in 1..Len(Txs(m)) :
+\* TransactionManager#aborted?: a transaction on the stack is invalidated
+Aborted(m) == \E i \in 1..Len(Txs(m)) : Txs(m)[i].inval
+Restorable(m) == ~tms[m].committing /\ ~(AbortedNotRestorable /\ Aborted(m))
+                 /\ \A i \in 1..Len(Txs(m)) :
                    ~Txs(m)[i].dirty /\ ~(UserSavepoint = "no_restore" /\ Txs(m)[i].usp)
+\* invalidate_transaction after a TransactionRollbackError, with
+\* savepoint_errors_invalidate_transactions? true, and then the failed query
+\* dirties the current transaction, when it materializes (mt). TransactionState#invalidate! invalidates
+\* the children too, and each transaction is a child of the one below it, so
+\* what is invalidated is the stack from one transaction up. The code as it
+\* is: current_transaction.invalidate!, the last one. rails/rails#60608:
+\* TransactionManager#abort!, from the first transaction that is dirty?, or
+\* the last, when only RestartParentTransactions are between it and the
+\* first of the stack, and else the whole stack.
+Invalidated(mt) ==
+  LET ts == Txs(cur)  n == Len(ts)
+      D == {i \in 1..n : ts[i].dirty}
+      index == IF D = {} THEN n ELSE CHOOSE i \in D : \A k \in D : i <= k
+      from == IF ~AbortsTransaction THEN n
+              ELSE IF index > 1 /\ \A k \in 2..index : ts[k].kind = "restart" THEN index
+              ELSE 1
+  IN [tms EXCEPT ![cur].txs = [i \in 1..n |-> [ts[i] EXCEPT !.inval = @ \/ i >= from,
+                                                            !.dirty = @ \/ (mt /\ i = n)]]]
 \* the restore of the i-th transaction, which has a BEGIN or SAVEPOINT, sends
 \* the savepoint of the application next: it was made in that transaction or
 \* in one that restarts it
@@ -300,16 +352,44 @@ QSend ==
                \/ /\ ad.raw = "live" /\ c = clock /\ f.kind = "release" /\ srvTx < f.i
                   /\ Finish("rejected")
                   /\ UNCHANGED <<ad, tms, srv, faults, sent>>
+               \* the same for the ROLLBACK TO SAVEPOINT of a transaction
+               \/ /\ ad.raw = "live" /\ c = clock /\ f.kind \in {"rbtx", "rstx"} /\ srvTx < f.i
+                  /\ Finish("internal")
+                  /\ UNCHANGED <<ad, tms, srv, faults, sent>>
+               \* Deadlocked, a TransactionRollbackError: the server rolled
+               \* the whole transaction back, as MySQL does, and the
+               \* connection is fine. perform_sync_attempt calls
+               \* invalidate_transaction, and deliver_failure then
+               \* downgrade_connection_after_error, where the query is not
+               \* retryable in a transaction that is invalidated, and dirties
+               \* the transaction. A query of the application deadlocks, and
+               \* a COMMIT, as where a cluster certifies the transaction
+               \* then: commit_transaction popped it, so abort! finds an
+               \* empty stack, and nothing is invalidated, so the error
+               \* counts as one a query may be retried after and the
+               \* connection is not downgraded.
+               \/ /\ Deadlocks /\ ad.raw = "live" /\ c = clock
+                  /\ \/ f.kind \in {"app", "bare"} /\ Txs(cur) # <<>>
+                     \/ f.kind = "commit"
+                  /\ ad' = IF f.kind = "commit" THEN ad
+                            ELSE [ad EXCEPT !.verified = FALSE, !.recent = FALSE]
+                  /\ SrvGone
+                  /\ tms' = Invalidated(f.mt)
+                  /\ Finish("deadlock")
+                  /\ UNCHANGED <<faults, sent>>
                \/ /\ ad.raw = "live" /\ c = clock /\ ~rejects
-                  /\ ~(f.kind = "release" /\ srvTx < f.i)
+                  /\ ~(f.kind \in {"release", "rbtx", "rstx"} /\ srvTx < f.i)
                   /\ ad' = [ad EXCEPT !.verified = TRUE, !.recent = TRUE]
                   /\ srvTx' = IF f.kind \in {"begin", "savepoint"} /\ srvTx <= MaxTx
                                 THEN srvTx + 1
-                              ELSE IF f.kind = "commit" THEN 0
-                              ELSE IF f.kind = "release" THEN f.i - 1 ELSE srvTx
+                              ELSE IF f.kind \in {"commit", "rollback"} THEN 0
+                              ELSE IF f.kind = "chain" THEN 1
+                              ELSE IF f.kind = "rstx" THEN f.i
+                              ELSE IF f.kind \in {"release", "rbtx"} THEN f.i - 1 ELSE srvTx
                   /\ srvSp' = IF f.kind \in {"usp", "resp"} THEN srvTx
-                               ELSE IF f.kind \in {"relsp", "commit"} THEN 0
-                               ELSE IF f.kind = "release" /\ srvSp >= f.i THEN 0 ELSE srvSp
+                               ELSE IF f.kind \in {"relsp", "commit", "rollback", "chain"} THEN 0
+                               ELSE IF f.kind \in {"release", "rbtx", "rstx"} /\ srvSp >= f.i THEN 0
+                               ELSE srvSp
                   /\ sent' = sent + own
                   /\ tms' = IF f.mt THEN Dirtied ELSE tms
                   /\ Finish("none")
@@ -329,7 +409,10 @@ QSend ==
 \* --- TransactionManager#materialize_transactions ----------------------------
 MStart ==
   /\ At("mat", "start")
-  /\ IF tms[Top.tm].busy \/ ~tms[Top.tm].unmat
+  \* rails/rails#60608: raise_if_aborted, TransactionAborted
+  /\ IF AbortsTransaction /\ Aborted(Top.tm)
+       THEN Finish("aborted") /\ UNCHANGED tms
+     ELSE IF tms[Top.tm].busy \/ ~tms[Top.tm].unmat
        THEN Finish("none") /\ UNCHANGED tms
      ELSE IF RestoresFirst /\ ~Top.r /\ \E i \in 1..Len(Txs(Top.tm)) : Txs(Top.tm)[i].pending
        \* #60593: a transaction a failed reconnect left @restoring is
@@ -557,7 +640,9 @@ StartCall(f) == /\ stack' = <<f>> /\ clock' = 0 /\ faults' = 0
                               ELSE IF f.ar /\ Restorable(cur) THEN 2 ELSE 1
                 /\ UNCHANGED <<exc, result, ad, tms, cur, srv, app>>
 
-AppQuery == Idle /\ \E ar \in BOOLEAN : StartCall(Query("app", ar, TRUE))
+AppQuery == Idle /\ \E ar \in BOOLEAN :
+              \/ StartCall(Query("app", ar, TRUE))
+              \/ Deadlocks /\ StartCall(Query("bare", ar, FALSE))
 \* verify! by hand, or by a checkout of the pinned connection, in a dirty
 \* transaction only with DirtyVerify. Since #60351 the checkout calls verify,
 \* which returns there without calling verify!, a stutter step; in a clean
@@ -565,18 +650,26 @@ AppQuery == Idle /\ \E ar \in BOOLEAN : StartCall(Query("app", ar, TRUE))
 \* return first.
 AppVerify == Idle /\ (DirtyVerify # "none" \/ Restorable(cur)) /\ StartCall(Verify)
 
-\* TransactionManager#begin_transaction, lazy
+\* TransactionManager#begin_transaction, lazy. rails/rails#60608:
+\* within_new_transaction raises TransactionAborted first, in AppBeginAborted
 AppBegin ==
   /\ Idle /\ Len(Txs(cur)) < MaxTx /\ appTx = Len(Txs(cur))
+  /\ ~(AbortsTransaction /\ Aborted(cur))
   /\ \E j \in BOOLEAN :
        LET ts == Txs(cur)  n == Len(ts)
            kind == IF n = 0 THEN "real"
                    ELSE IF Restartable(ts[n]) THEN "restart" ELSE "savepoint"
        IN tms' = [tms EXCEPT ![cur].txs = Append(ts, [kind |-> kind, mat |-> FALSE, dirty |-> FALSE,
-                                                     pending |-> FALSE, joinable |-> j, usp |-> FALSE]),
+                                                     pending |-> FALSE, joinable |-> j, usp |-> FALSE,
+                                                     inval |-> FALSE]),
                              ![cur].unmat = @ \/ ~(kind = "restart" /\ Mat(cur, n))]
   /\ appTx' = appTx + 1
   /\ UNCHANGED <<stack, exc, result, ad, cur, srv, appSp, env, hist>>
+
+AppBeginAborted ==
+  /\ Idle /\ appTx = Len(Txs(cur)) /\ AbortsTransaction /\ Aborted(cur)
+  /\ result' = "aborted"
+  /\ UNCHANGED <<stack, exc, ad, tms, cur, srv, app, env, hist>>
 
 \* begin_transaction(_lazy: false): materialize! at once, and push when it
 \* did not raise. Left out: an eager transaction that restarts a parent which
@@ -603,7 +696,7 @@ EPush ==
   /\ At("eager", "push")
   /\ tms' = [tms EXCEPT ![cur].txs = Append(@, [kind |-> Top.kind, mat |-> Top.kind # "restart",
                                                  dirty |-> FALSE, pending |-> FALSE, joinable |-> Top.j,
-                                                 usp |-> FALSE])]
+                                                 usp |-> FALSE, inval |-> FALSE])]
   /\ appTx' = appTx + 1
   /\ Finish("none")
   /\ UNCHANGED <<ad, cur, srv, appSp, env, hist>>
@@ -646,7 +739,7 @@ UDone ==
 \* the application's too. The application gives its savepoint up with the
 \* block it made it in.
 AppClose ==
-  /\ Idle /\ Txs(cur) # <<>> /\ appTx = Len(Txs(cur))
+  /\ ~Deadlocks /\ Idle /\ Txs(cur) # <<>> /\ appTx = Len(Txs(cur))
   /\ \E commit \in IF CommitQueries THEN {FALSE} ELSE BOOLEAN :
        LET ts == Txs(cur)  n == Len(ts)  t == ts[n]
            rest == SubSeq(ts, 1, n - 1)
@@ -684,9 +777,14 @@ AppCommit ==
 \* popped when it raises too (CRescue)
 CVerify ==
   /\ At("commit", "start")
+  \* rails/rails#60608: raise_if_aborted, before anything is popped, and
+  \* within_new_transaction rolls the transaction back and raises
+  \* TransactionAborted
+  /\ IF AbortsTransaction /\ Aborted(cur)
+       THEN SetTop([Blank EXCEPT !.m = "rollback", !.tm = cur, !.err = "aborted"])
   \* verify returns at once when @verified, after a recent query, or when
   \* the transactions are not restorable?
-  /\ IF VerifiesBeforeCommit /\ Txs(cur)[Len(Txs(cur))].kind # "restart"
+     ELSE IF VerifiesBeforeCommit /\ Txs(cur)[Len(Txs(cur))].kind # "restart"
              /\ Mat(cur, Len(Txs(cur))) /\ Restorable(cur)
              /\ ~ad.verified /\ ~ad.recent
        THEN Call([Top EXCEPT !.pc = "pop"], Verify)
@@ -742,7 +840,13 @@ CRescue ==
      \/ /\ exc = "conn" /\ ad.raw = "nil"
         /\ tms' = [popped EXCEPT ![Top.tm].committing = FALSE]
         /\ UNCHANGED <<ad, cur, srv>>
-     \/ /\ ad' = [ad EXCEPT !.raw = "nil", !.verified = FALSE, !.needs = FALSE,
+     \* a COMMIT that deadlocked: commit_transaction invalidates the
+     \* transaction, so its rollback sends nothing and completes it
+     \/ /\ exc = "deadlock"
+        /\ tms' = [popped EXCEPT ![Top.tm].committing = FALSE]
+        /\ UNCHANGED <<ad, cur, srv>>
+     \/ /\ exc # "deadlock"
+        /\ ad' = [ad EXCEPT !.raw = "nil", !.verified = FALSE, !.needs = FALSE,
                              !.recent = FALSE, !.thrown = TRUE]
         /\ tms' = Append([popped EXCEPT ![Top.tm].committing = FALSE], EmptyTm)
         /\ cur' = Len(tms) + 1
@@ -750,6 +854,81 @@ CRescue ==
   /\ appTx' = IF Top.pc = "pop" THEN appTx - 1 ELSE appTx
   /\ appSp' = IF appSp > appTx' THEN 0 ELSE appSp
   /\ Finish(exc)
+  /\ UNCHANGED <<env, hist>>
+
+\* rollback_transaction, with its queries, at the end of a block that raises:
+\* an exception of the application, or one of a call that it does not rescue.
+\* Only with Deadlocks. Transaction#rollback:
+\* - a RealTransaction sends ROLLBACK when it is materialized and not
+\*   invalidated, and rollback_db_transaction rescues a connection error;
+\* - a SavepointTransaction sends ROLLBACK TO SAVEPOINT when it is
+\*   materialized, not invalidated and the connection is active?, a ping;
+\* - a RestartParentTransaction is rolled back first (@state.rollback!, so
+\*   it is not invalidated any more) and then restarts its parent, when that
+\*   is materialized: ROLLBACK AND CHAIN, as on MySQL, or ROLLBACK TO
+\*   SAVEPOINT. rails/rails#60608: unless the parent is invalidated.
+\* Each of the three is query_command with allow_retry: false and
+\* materialize_transactions: true.
+AppRollback ==
+  /\ Deadlocks /\ Idle /\ Txs(cur) # <<>> /\ appTx = Len(Txs(cur))
+  /\ StartCall([Blank EXCEPT !.m = "rollback", !.tm = cur])
+
+XStart ==
+  /\ At("rollback", "start")
+  /\ LET m == Top.tm  ts == Txs(m)  n == Len(ts)  t == ts[n]
+         level == Len(SelectSeq(ts, LAMBDA x : x.kind # "restart"))
+         f == [Top EXCEPT !.pc = "pop"]
+         Q(kind) == [Query(kind, FALSE, TRUE) EXCEPT !.i = level]
+         same == UNCHANGED <<ad, srv, faults>>
+     IN IF t.kind = "restart"
+          THEN /\ tms' = [tms EXCEPT ![m].txs[n].inval = FALSE]
+               /\ IF Mat(m, n) /\ ~(AbortsTransaction /\ ts[n - 1].inval)
+                    THEN Call(f, Q(IF level = 1 THEN "chain" ELSE "rstx"))
+                    ELSE SetTop(f)
+               /\ same
+        ELSE IF ~t.mat \/ t.inval THEN SetTop(f) /\ same /\ UNCHANGED tms
+        ELSE IF t.kind = "real" THEN Call(f, Q("rollback")) /\ same /\ UNCHANGED tms
+        ELSE /\ \/ ad.raw = "live" /\ Call(f, Q("rbtx")) /\ same
+                \/ ad.raw # "live" /\ SetTop(f) /\ same
+                \/ /\ ad.raw = "live" /\ faults < MaxFaults   \* the ping fails
+                   /\ faults' = faults + 1
+                   /\ ad' = [ad EXCEPT !.raw = "lost"]
+                   /\ SrvGone
+                   /\ SetTop(f)
+             /\ UNCHANGED tms
+  /\ UNCHANGED <<exc, result, cur, app, clock, hist>>
+
+\* the transaction is popped, and the exception goes on: err, or none when
+\* the application rescues it around this block
+XPop ==
+  /\ At("rollback", "pop")
+  /\ tms' = [tms EXCEPT ![Top.tm].txs = SubSeq(@, 1, Len(@) - 1)]
+  /\ appTx' = appTx - 1
+  /\ appSp' = IF appSp > appTx' THEN 0 ELSE appSp
+  /\ Finish(Top.err)
+  /\ UNCHANGED <<ad, cur, srv, env, hist>>
+
+\* The query of a rollback raised. rollback_db_transaction rescues a
+\* connection error. Any other is raised, after the ensure of
+\* rollback_transaction popped the transaction. A RestartParentTransaction
+\* is rolled back by then; the others are not completed, so the ensure of
+\* within_new_transaction calls throw_away!, as in CRescue.
+XRescue ==
+  /\ Raised({"rollback"})
+  /\ LET m == Top.tm  n == Len(Txs(m))  t == Txs(m)[n]
+         popped == [tms EXCEPT ![m].txs = SubSeq(@, 1, n - 1)]
+     IN IF t.kind = "real" /\ exc = "conn"
+          THEN tms' = popped /\ Finish(Top.err) /\ UNCHANGED <<ad, cur, srv>>
+        ELSE IF t.kind = "restart"
+          THEN tms' = popped /\ Finish(exc) /\ UNCHANGED <<ad, cur, srv>>
+        ELSE /\ ad' = [ad EXCEPT !.raw = "nil", !.verified = FALSE, !.needs = FALSE,
+                                  !.recent = FALSE, !.thrown = TRUE]
+             /\ tms' = Append(popped, EmptyTm)
+             /\ cur' = Len(tms) + 1
+             /\ SrvGone
+             /\ Finish(exc)
+  /\ appTx' = appTx - 1
+  /\ appSp' = IF appSp > appTx' THEN 0 ELSE appSp
   /\ UNCHANGED <<env, hist>>
 
 \* The end of a block whose transaction the adapter does not have any more,
@@ -781,8 +960,10 @@ Rest ==
   /\ stack = <<>> /\ result # "none"
   /\ result' = "none"
   /\ \E v \in BOOLEAN, r \in BOOLEAN, kill \in BOOLEAN, stays \in BOOLEAN :
-       /\ stays => (result = "ok" \/ (Rescues /\ appTx > 0 /\ result = "conn"))
-       /\ ~stays => result # "ok"
+       \* with Deadlocks every block ends in AppRollback or AppCommit, so
+       \* an exception is rescued here and may leave the block there
+       /\ stays => (result = "ok" \/ (Rescues /\ appTx > 0 /\ result = "conn") \/ Deadlocks)
+       /\ ~stays => (result # "ok" /\ (Deadlocks => appTx = 0))
        /\ (CommitQueries /\ stays /\ appTx > 0) => v
        /\ ad' = [ad EXCEPT !.verified = @ /\ v, !.recent = @ /\ r,
                            !.raw = IF kill /\ @ = "live" THEN "lost" ELSE @,
@@ -798,8 +979,9 @@ Run == QStart \/ QReady \/ QReady2 \/ QSend \/ MStart \/ MLoop \/ MDone \/ MResc
        \/ VStart \/ VEnd \/ RStart \/ RConnect \/ RConfigure \/ RRestore \/ RLoop
        \/ RDone \/ RSavepoint \/ RFinish \/ RRescue \/ Unwind \/ EStart \/ EPush
        \/ UStart \/ UDone \/ CVerify \/ CStart \/ CDone \/ CRescue
+       \/ XStart \/ XPop \/ XRescue
 Next == Run \/ AppCommit \/ AppLeave \/ AppQuery \/ AppVerify \/ AppBegin \/ AppBeginEager \/ AppSavepoint
-        \/ AppClose \/ Rest
+        \/ AppClose \/ AppBeginAborted \/ AppRollback \/ Rest
 
 Spec == Init /\ [][Next]_vars
 FairSpec == Spec /\ WF_vars(Run)
@@ -823,7 +1005,7 @@ Materializes == result = "ok" => \A i \in 1..Len(Txs(cur)) :
                   \/ Mat(cur, i) \/ tms[cur].unmat
                   \/ Txs(cur)[Owner(cur, i)].pending /\ (ad.needs \/ ad.raw = "nil")
 \* and the server has as many open as the adapter thinks.
-TxAgreement == (result = "ok" /\ ad.raw = "live")
+TxAgreement == (result = "ok" /\ ad.raw = "live" /\ ~(AbortsTransaction /\ Aborted(cur)))
                  => srvTx = Len(SelectSeq(Txs(cur), LAMBDA t : t.kind # "restart" /\ t.mat))
 \* Between two calls, the server has the savepoint the application holds.
 SavepointKept == (stack = <<>> /\ result \in {"none", "ok"} /\ ad.raw = "live" /\ appSp # 0)
@@ -838,9 +1020,15 @@ CommitReachesTransaction == ~misplaced
 \* savepoint.
 ReleaseReachesSavepoint == exc # "rejected" /\ result # "rejected"
 \* After a call that raised, the adapter does not count a dead connection as verified.
-RaiseLeavesClean == result \notin {"none", "ok"} => ~(ad.verified /\ ad.raw # "live")
+RaiseLeavesClean == result \notin {"none", "ok", "aborted"} => ~(ad.verified /\ ad.raw # "live")
 \* No query is sent again later than DeadlineBound ticks after it was first sent.
 DeadlineRespected == resentAfter <= DeadlineBound
+\* (a) Once the outermost block has ended, the server has no transaction open.
+NoTransactionLeft == (stack = <<>> /\ appTx = 0) => srvTx = 0
+\* (c) While the transactions are aborted, where the next statement, nested
+\* transaction or commit raises TransactionAborted, the server has no
+\* transaction. (b) is NoAutocommit.
+AbortedIsRolledBack == (AbortsTransaction /\ Aborted(cur)) => srvTx = 0
 \* Every call ends.
 Returns == []<>(stack = <<>>)
 =============================================================================

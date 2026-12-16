@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Runs one configuration and prints the checker's output: bin/tlc active_record/pool Pool main [options]
+# (the directory relative to the repository, or absolute for a configuration made elsewhere).
+# bin/check and bin/trace run every check through it, and so does any one-off run.
+# Set TLC_BIN to use another TLC-compatible command.
+# A run gets RF_WORKERS workers (4) and at most RF_MEM of memory (6G, in M or G), so
+# that it cannot take the machine: over the cap it is killed, and exits 137 with a line
+# that says so. A larger run is an explicit `RF_MEM=12G RF_WORKERS=8 bin/tlc ...`.
+set -u
+mem=${RF_MEM:-6G}
+case $mem in
+  *[0-9]G) mb=$((${mem%G} * 1024)) ;;
+  *[0-9]M) mb=${mem%M} ;;
+  *) echo "bin/tlc: RF_MEM must be in M or G, e.g. 6G" >&2; exit 2 ;;
+esac
+cd "$(dirname "$0")/.." && cd "$1" || exit 2
+cap=()
+if command -v systemd-run >/dev/null; then
+  # the checker's state files in memory rather than on disk, so that the cap kills a
+  # run that outgrows it rather than leaving it to crawl on writeback
+  tmp=/dev/shm
+  cap=(systemd-run --user --scope --collect -q -p "MemoryMax=$mem" -p MemorySwapMax=0)
+fi
+# TLC names its directory after the second it starts in, which two runs may share
+meta=$(mktemp -d -p "${tmp:-${TMPDIR:-/tmp}}" rails-formal.XXXXXX)
+trap 'rm -rf "$meta"' EXIT
+trap 'exit 130' INT TERM
+# TLC's heap below the cap
+JAVA_TOOL_OPTIONS="-Xmx$((mb / 2))m" "${cap[@]}" "${TLC_BIN:-tlc}" -workers "${RF_WORKERS:-4}" -metadir "$meta/states" "${@:4}" -config "$3.cfg" "$2.tla" 2>&1
+status=$?
+[ "$status" -eq 137 ] && echo "bin/tlc: out of memory ($mem cap)" >&2
+exit $status
