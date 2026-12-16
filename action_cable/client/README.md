@@ -1,6 +1,6 @@
 # `action_cable/client`
 
-The subscriptions of the Action Cable JavaScript client against the commands of one connection on the server, as of rails/rails `bf8b363f87f`, the merge of [#60631](https://github.com/rails/rails/pull/60631): `Subscriptions`, `SubscriptionGuarantor` and `Connection` of the client, and `Connection::Subscriptions`, `Channel::Base`, `Server::Socket` and its `MessageBuffer` on the server. "Current main" below means that commit.
+The subscriptions of the Action Cable JavaScript client against the commands of one connection on the server, as of rails/rails `6fa15bd5620`, the merge of [#60649](https://github.com/rails/rails/pull/60649): `Subscriptions`, `SubscriptionGuarantor` and `Connection` of the client, and `Connection::Subscriptions`, `Channel::Base`, `Server::Socket` and its `MessageBuffer` on the server. "Current main" below means that commit.
 
 A page creates up to three subscriptions to one identifier and removes any of them at any moment. The channel may confirm later, from `stream_from`, or reject; the socket may close and open again; the guarantor sends its subscribe again.
 
@@ -16,20 +16,20 @@ The server is modelled twice. Main runs one connection's commands in order, sinc
 | On a server that runs commands out of order, an unsubscribe that runs before its subscribe leaves the next subscription pending forever ([#44652](https://github.com/rails/rails/issues/44652)) | `before_59371_and_58698` | [#58698](https://github.com/rails/rails/pull/58698) for the client, [#59371](https://github.com/rails/rails/pull/59371) for the server | `out_of_order_server_test.mjs`, first test | `961e845a168` |
 | On that server, an unsubscribe that runs after the next subscribe leaves a subscription that was told it is connected, and that the server does not have: a ghost | `before_59371`, `before_59371_cooldown` | [#59371](https://github.com/rails/rails/pull/59371) | `command_order_test.rb`, first test; `out_of_order_server_test.mjs`, third test | `01cd56551da` |
 | On that server, two subscribes that run at once make two channels, and the connection keeps one | `before_59371_duplicate` | [#59371](https://github.com/rails/rails/pull/59371) | `command_order_test.rb`, second test | `01cd56551da` |
+| A command that arrives while `Socket#handle_open` posts the buffered ones runs before commands the client sent earlier. An unsubscribe and a subscribe swap, and the client keeps a ghost, on main's server | `before_60649` | [#60649](https://github.com/rails/rails/pull/60649) | `open_buffer_test.rb`, first test | `8414acd9856` |
+| A command that arrives as `handle_open` ends is buffered once the buffer was emptied, and never runs | `before_60649_stuck` | [#60649](https://github.com/rails/rails/pull/60649) | `open_buffer_test.rb`, second test | `8414acd9856` |
 
-Each of these tests asserts the fixed behaviour: it passes on `bf8b363f87f` and fails on the commit in the last column, the first parent of the merge of its fix. The third test of `out_of_order_server_test.mjs` is the ghost with a server written in JavaScript: no client closes it, so it fails on every client.
+Each of these tests asserts the fixed behaviour: it passes on `6fa15bd5620` and fails on the commit in the last column, the first parent of the merge of its fix. The third test of `out_of_order_server_test.mjs` is the ghost with a server written in JavaScript: no client closes it, so it fails on every client.
 
-Three findings are open:
+One finding is open:
 
 | Finding | Configurations | Design | Test |
 |---|---|---|---|
-| A command that arrives while `Socket#handle_open` posts the buffered ones runs before commands the client sent earlier. An unsubscribe and a subscribe swap, and the client keeps a ghost, on main's server | `open_buffer` | `fix_buffer_locked` | `open_buffer_test.rb`, first test |
-| A command that arrives as `handle_open` ends is buffered once the buffer was emptied, and never runs | `open_buffer_stuck` | `fix_buffer_locked` | `open_buffer_test.rb`, second test |
 | With `Subscriptions.subscribeCooldownInterval` set, on a server that runs commands out of order, a cooldown longer than the server takes turns #44652 back on: the confirmation finds a subscription that waits, and is ignored | `before_59371_cooldown_long` | `fix_idle_confirm` | `out_of_order_server_test.mjs`, second test |
 
-These tests assert what should hold, and fail on `bf8b363f87f`.
+Its test asserts what should hold, and fails on `6fa15bd5620`.
 
-For main, every property holds once `handle_open` has ended (`main`, and `cooldown` with the cooldown). The first two open findings are the two windows of `MessageBuffer`, a few instructions wide, when a socket opens. For a release up to 8.1, the ghost and the two channels stay whatever the client does: #59371 is what closes them, and it is not backported.
+For main, every property holds (`main`, `main_buffers` with the `MessageBuffer`, and `cooldown` with the cooldown). For a release up to 8.1, the ghost and the two channels stay whatever the client does: #59371 is what closes them, and it is not backported.
 
 ## The model
 
@@ -37,7 +37,7 @@ For main, every property holds once `handle_open` has ended (`main`, and `cooldo
 
 The diagrams of this page are of the code, with its names. A participant is the page, the client, a thread of the server or the connection's `@subscriptions`; the step that breaks a property is in red, with the name of the property.
 
-**The threads.** The client is one thread: a handler runs to its end. On the server nothing takes a lock: `@subscriptions` is a `Hash` that the commands of one connection read and write, and what keeps two of them apart is the executor they are posted to.
+**The threads.** The client is one thread: a handler runs to its end. On the server, but for `MessageBuffer`, nothing takes a lock: `@subscriptions` is a `Hash` that the commands of one connection read and write, and what keeps two of them apart is the executor they are posted to.
 
 ```mermaid
 flowchart LR
@@ -59,7 +59,7 @@ flowchart LR
 
 Before #59371 there is no `@serial_executor`: the event loop posts each command to the pool, and two commands of one connection run at once.
 
-`MessageBuffer` takes no lock either. The event loop thread calls `append`, and a thread of the pool calls `process!` from `Socket#handle_open`; both read and write `@processing` and `@buffered_messages`.
+`MessageBuffer` has a lock since #60649. The event loop thread calls `append`, and a thread of the pool calls `process!` from `Socket#handle_open`; each runs under the lock, and both read and write `@processing` and `@buffered_messages`.
 
 **The main flow** on current main: a page that replaces an element unsubscribes and subscribes again.
 
@@ -117,16 +117,16 @@ One client step is two handlers: a subscription that joins a subscribed one is t
 | `TracksState` | [#58698](https://github.com/rails/rails/pull/58698) | each subscription has a state, one subscribe is sent for an identifier, the guarantor watches identifiers, and `reset` clears all of it when the socket closes | every subscription sends its subscribe, a confirmation calls `connected` on every subscription of the identifier, and the guarantor watches subscriptions |
 | `Ordered` | [#59371](https://github.com/rails/rails/pull/59371) | a thread takes a command once the one before has ended | any idle thread takes the next command |
 | `Joins` | [#60631](https://github.com/rails/rails/pull/60631) | with the cooldown, a subscribe that finds a postponed one for its identifier waits with it, also once the cooldown has ended | it is sent at once |
+| `BufferLocked` | [#60649](https://github.com/rails/rails/pull/60649) | `MessageBuffer#append` and `#process!` each run under one lock | `append` reads `@processing` and then posts or buffers, and `process!` sets it and then posts the buffered commands, each a step of its own |
 
 `Cooldown` is `"none"` for the default, and `"timer"` for an application that sets `subscribeCooldownInterval`. `Timing` says when a timer of the client may fire, the two of the cooldown and the guarantor's: `"any"` is at any moment, so the interval may be shorter than the server takes, and `"executed"` is once the server has run every command the client sent.
 
-Three designs, none of them in rails/rails:
+Two designs, neither of them in rails/rails:
 
 | Constant | Design |
 |---|---|
 | `IdleConfirm = "unsubscribe"` | a confirmation that finds only subscriptions that wait for the cooldown sends an unsubscribe, as the code does when it finds no subscription |
 | `Cooldown = "ack"` with `Acks` | the server answers every unsubscribe ([#24874](https://github.com/rails/rails/issues/24874)), and the client holds its subscribes until every answer has come, with no timer |
-| `BufferLocked` | `MessageBuffer#append` and `#process!` each run under one lock |
 
 `N` is the number of subscriptions and `Overlap` whether the page may hold two at once. `Buffers` has the `MessageBuffer`; without it the open is one step, and no command arrives while `handle_open` runs. `Defers` has the channel call `stream_from`, `Rejects` has the channel of some runs reject, `MaxDrops` and `MaxRetries` bound the reconnects and the guarantor's retries.
 
@@ -140,9 +140,9 @@ Three designs, none of them in rails/rails:
 | `CooldownEnds`, `PostponedFires` | the timer of `resetUnsubscribeCooldownLater`; the timer of `postponedSubscribes` |
 | `Retry` | the interval of `SubscriptionGuarantor#startGuaranteeing` |
 | `Drop` | the socket closes: `Connection.events.close` and `Subscriptions#reset`; the server's connection, its tasks and its subscriptions are gone |
-| `AppendReads`, `AppendActs` | `MessageBuffer#append` on the event loop thread: `processing?`, then `receive`, which posts the command, or `buffer` |
-| `OpenWelcomes`, `OpenProcesses`, `OpenDrains` | `Socket#handle_open` on a thread of the pool: `@connection.handle_open`, which sends the welcome; `process!`, which sets `@processing`; and each `receive buffered_messages.shift` |
-| `AppendLocked` | the `BufferLocked` design: `append` in one step |
+| `AppendLocked` | `MessageBuffer#append` on the event loop thread, under the lock: `processing?`, then `receive`, which posts the command, or `buffer` |
+| `AppendReads`, `AppendActs` | the same before #60649, in two steps |
+| `OpenWelcomes`, `OpenProcesses`, `OpenDrains` | `Socket#handle_open` on a thread of the pool: `@connection.handle_open`, which sends the welcome; `process!`, which under the lock sets `@processing` and posts the buffered commands; before #60649, each `receive buffered_messages.shift` was a step of its own |
 | `Take(t)` | a thread of the pool starts `Socket#dispatch_websocket_message` |
 | `AddCheck`, `AddSet`, `AddRun`, `AddConfirm` | `Subscriptions#add`: `subscriptions.key?`, `subscriptions[id_key] = subscription`, `subscribe_to_channel` with `subscribed`, `ensure_confirmation_sent` |
 | `RejectDelete`, `RejectTx` | `reject_subscription`: `remove_subscription(self)`, `transmit_subscription_rejection` |
@@ -177,21 +177,22 @@ Every configuration has two threads in the pool. "Everything" is `Defers`, `Reje
 |---|---|---|
 | `main` | three subscriptions that may overlap, everything | holds, 59,622 states |
 | `cooldown` | the same with the cooldown | holds, 132,613 states |
+| `main_buffers` | `main` with `Buffers`, and `NoStuckCommand` | holds, 233,630 states |
 
-Both are without `Buffers`: every command arrives once `handle_open` has ended.
+`main` and `cooldown` are without `Buffers`: every command arrives once `handle_open` has ended.
 
 ### Open
 
 | Configuration | What it allows | Result |
 |---|---|---|
-| `open_buffer` | two subscriptions that may overlap, no cooldown, and `Buffers`; checks `NoGhost` | violated in 24 states |
-| `open_buffer_stuck` | the same; checks `NoStuckCommand` | violated in 8 states |
 | `before_59371_cooldown_long` | the server before #59371, and a cooldown longer than the server takes | `NoEndlessRetry` violated in 18 states |
 
 ### Replays
 
 | Configuration | What it allows | Result |
 |---|---|---|
+| `before_60649` | two subscriptions that may overlap, no cooldown, `Buffers` without the lock; checks `NoGhost` | violated in 24 states |
+| `before_60649_stuck` | the same; checks `NoStuckCommand` | violated in 8 states |
 | `before_60631` | the cooldown and three subscriptions that may overlap, without `Joins` | `NoEndlessRetry` violated in 18 states |
 | `before_58698` | the client before #58698, one subscription at a time, everything | `ConnectedOnce` violated in 22 states |
 | `before_58698_overlap` | the client before #58698, two subscriptions that overlap; checks `NoEndlessRetry` | violated in 13 states |
@@ -205,93 +206,15 @@ Both are without `Buffers`: every command arrives once `handle_open` has ended.
 
 | Configuration | What it allows | Result |
 |---|---|---|
-| `fix_buffer_locked` | `main` with `Buffers` and `BufferLocked`, three subscriptions, everything, and `NoStuckCommand` | holds, 233,630 states |
 | `fix_idle_confirm` | `before_59371_cooldown_long` with `IdleConfirm = "unsubscribe"`, three subscriptions: every property but `NoLostChannel` | holds, 465,944 states |
 | `fix_ack` | the server before #59371 with the `"ack"` design and `IdleConfirm = "unsubscribe"`, timers at any moment, two subscriptions, deferred confirmations, rejections and a reconnect: every property but `NoLostChannel` | holds, 250,765 states |
 | `fix_ack_three` | the same with three subscriptions and two retries, and without deferred confirmations, rejections and reconnects | holds, 501,691 states |
 | `fix_ack_alone` | the `"ack"` design without `IdleConfirm` | `NoEndlessRetry` violated in 18 states |
 | `fix_ack_in_order` | the `"ack"` design on main's server, everything | holds, 42,709 states |
 
-`fix_ack_alone`, `before_60631` and `open_buffer` are what show these checks can fail: each is a design, or the code, with one part taken out.
+`fix_ack_alone`, `before_60631` and `before_60649` are what show these checks can fail: each is a design, or the code, with one part taken out.
 
 ## Open findings
-
-### A command that arrives while `handle_open` runs
-
-`open_buffer` and `open_buffer_stuck`, on main. A socket's commands are buffered until `Socket#handle_open` has run `connect` and sent the welcome. Then `process!` sets `@processing` and posts the buffered commands one by one, on a thread of the pool, while the event loop thread goes on calling `append`.
-
-A client sends commands in that window: a page that subscribes while the socket opens has its commands buffered, and the welcome makes `Subscriptions#reload` send more.
-
-```mermaid
-sequenceDiagram
-  autonumber
-  participant C as client<br/>Subscriptions
-  participant E as event loop thread<br/>MessageBuffer#append
-  participant O as worker thread<br/>Socket#handle_open
-  participant W as @serial_executor
-  C->>E: unsubscribe, of a subscription made before the socket opened
-  E->>E: append: processing? is false, buffer
-  O-->>C: welcome
-  O->>O: process!: @processing = true
-  C->>E: subscribe, of a new subscription B
-  E->>W: append: processing? is true, receive: posted
-  O->>W: receive buffered_messages.shift: the unsubscribe, posted after it
-  W->>W: add: []= channel 1, confirm_subscription: B is subscribed
-  W->>W: remove: delete channel 1
-  rect rgb(255, 225, 225)
-    Note over C,W: ✗ NoGhost: B was told it is connected, and @subscriptions is empty
-  end
-```
-
-The other window is one step earlier: `append` reads `@processing` as false, `process!` sets it and finds the buffer empty, and `append` then buffers its command, which nothing reads again (`NoStuckCommand`). The client's guarantor sends a subscribe again after 500 ms; an unsubscribe or a `perform` is lost.
-
-**Design.** `BufferLocked`: one lock around the test and the act of `append`, and around `process!`. A command is buffered before `process!` empties the buffer, or posted after it has.
-
-```diff
-         def append(message)
-           if valid? message
--            if processing?
--              receive message
--            else
--              buffer message
-+            @lock.synchronize do
-+              if processing?
-+                receive message
-+              else
-+                buffer message
-+              end
-             end
-@@
-         def process!
--          @processing = true
--          receive_buffered_messages
-+          @lock.synchronize do
-+            @processing = true
-+            receive_buffered_messages
-+          end
-         end
-```
-
-```mermaid
-sequenceDiagram
-  autonumber
-  participant E as event loop thread<br/>MessageBuffer#append
-  participant O as worker thread<br/>Socket#handle_open
-  participant W as @serial_executor
-  alt current main
-    O->>O: process!: @processing = true
-    E->>W: append: receive, posted first
-    O->>W: the buffered commands, posted after it
-  else with the design
-    O->>O: process!, under @lock: @processing = true
-    E->>E: append waits for @lock
-    O->>W: the buffered commands, posted
-    Note over O: leaves @lock
-    E->>W: append, under @lock: receive, posted after them
-  end
-```
-
-`receive` only posts to the executor, so the lock is held for no longer than that. `fix_buffer_locked` holds every property. `open_buffer_test.rb` puts the event loop's call at each of the two points; its two tests fail on `bf8b363f87f` and pass with the change above, three runs each.
 
 ### With the cooldown, on a server that runs commands out of order
 
@@ -385,6 +308,67 @@ sequenceDiagram
 It is a change of the protocol, in the server and the client, and it was not applied to Rails here. On main's server it changes nothing (`fix_ack_in_order` holds, as `main` does).
 
 ## Replays
+
+### #60649: a command that arrived while `handle_open` ran
+
+`before_60649` and `before_60649_stuck`, on main's server. A socket's commands are buffered until `Socket#handle_open` has run `connect` and sent the welcome. Then `process!` sets `@processing` and posts the buffered commands one by one, on a thread of the pool, while the event loop thread goes on calling `append`. Before #60649 neither took a lock.
+
+A client sends commands in that window: a page that subscribes while the socket opens has its commands buffered, and the welcome makes `Subscriptions#reload` send more.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant C as client<br/>Subscriptions
+  participant E as event loop thread<br/>MessageBuffer#append
+  participant O as worker thread<br/>Socket#handle_open
+  participant W as @serial_executor
+  C->>E: unsubscribe, of a subscription made before the socket opened
+  E->>E: append: processing? is false, buffer
+  O-->>C: welcome
+  O->>O: process!: @processing = true
+  C->>E: subscribe, of a new subscription B
+  alt before #35;60649
+    E->>W: append: processing? is true, receive: posted
+    O->>W: receive buffered_messages.shift: the unsubscribe, posted after it
+    W->>W: add: []= channel 1, confirm_subscription: B is subscribed
+    W->>W: remove: delete channel 1
+    rect rgb(255, 225, 225)
+      Note over C,W: ✗ NoGhost: B was told it is connected, and @subscriptions is empty
+    end
+  else since #35;60649
+    Note over O: process! holds @lock
+    E->>E: append waits for @lock
+    O->>W: the unsubscribe, posted
+    Note over O: leaves @lock
+    E->>W: append, under @lock: the subscribe, posted after it
+  end
+```
+
+The other window is one step earlier: `append` read `@processing` as false, `process!` set it and found the buffer empty, and `append` then buffered its command, which nothing read again. The client's guarantor sends a subscribe again after 500 ms; an unsubscribe or a `perform` was lost.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant E as event loop thread<br/>MessageBuffer#append
+  participant O as worker thread<br/>Socket#handle_open
+  participant W as @serial_executor
+  alt before #35;60649
+    E->>E: append: processing? is false
+    O->>O: process!: @processing = true, the buffer is empty
+    E->>E: buffer the command
+    rect rgb(255, 225, 225)
+      Note over E,O: ✗ NoStuckCommand: handle_open has ended, and the command is in @buffered_messages
+    end
+  else since #35;60649
+    E->>E: append, under @lock: processing? is false, buffer
+    O->>O: process! waits for @lock
+    O->>W: process!, under @lock: @processing = true, the command is posted
+  end
+```
+
+#60649 is the design the model had checked: one lock around the test and the act of `append`, and around `process!`. `receive` only posts to the executor, so the lock is held for no longer than that. `main_buffers` holds every property with it. `open_buffer_test.rb` puts the event loop's call at each of the two points: its two tests pass on `6fa15bd5620` and fail on `8414acd9856`, three runs each.
+
+The `MessageBuffer` of 8-1-stable, `ActionCable::Connection::MessageBuffer`, takes no lock either: 8.1 has both windows unless #60649 is backported.
 
 ### #60631: with the cooldown, a subscribe sent while another waited
 
@@ -560,7 +544,7 @@ The JavaScript tests load the client from the source of a rails/rails checkout, 
 RAILS=<rails/rails checkout> node --test action_cable/client/
 ```
 
-| Test | `bf8b363f87f` | `13f677740e2`, before #60631 | `961e845a168`, before #58698 |
+| Test | `6fa15bd5620` | `13f677740e2`, before #60631 | `961e845a168`, before #58698 |
 |---|---|---|---|
 | `in_order_server_test.mjs`, both | pass | pass | fail |
 | `cooldown_test.mjs` | passes | fails | fails, on its second assertion, having no cooldown |
@@ -568,14 +552,14 @@ RAILS=<rails/rails checkout> node --test action_cable/client/
 | `out_of_order_server_test.mjs`, second: the cooldown, open | fails | fails | passes, having no cooldown |
 | `out_of_order_server_test.mjs`, third: the ghost | fails | fails | fails |
 
-With the `IdleConfirm` design applied to `bf8b363f87f`, every test passes but the ghost.
+With the `IdleConfirm` design applied to `bf8b363f87f`, every test passes but the ghost. #60649 changed nothing of the client: on `6fa15bd5620` they give what they gave on `bf8b363f87f`.
 
 The Ruby tests run as the Action Cable tests of the top-level README do, three runs each:
 
-| Test | `bf8b363f87f` | `01cd56551da`, before #59371 |
+| Test | `6fa15bd5620` | Fails on |
 |---|---|---|
-| `command_order_test.rb`, both | pass | fail |
-| `open_buffer_test.rb`, both, open | fail | not run |
+| `command_order_test.rb`, both | pass | `01cd56551da`, before #59371 |
+| `open_buffer_test.rb`, both | pass | `8414acd9856`, before #60649 |
 
 `command_order_test.rb` waits a fixed 0.3 s for the commands that can run to run, and `open_buffer_test.rb` for a thread that should be blocked to stay blocked.
 
@@ -587,7 +571,7 @@ The Ruby tests run as the Action Cable tests of the top-level README do, three r
 - **The connection monitor,** its reconnect delays and `Connection#reopen`. A close is one step, and the next socket starts with an empty server: commands of the old socket that still run on the server are not followed.
 - **Time.** A timer fires at any moment, or once the server has run every command; no two intervals are compared, so "the guarantor fires before the cooldown" is allowed everywhere.
 - **The timer of 0 ms** between a subscription that joins a subscribed one and its `connected`.
-- **The `MessageBuffer` together with the server before #59371, with the cooldown or with the designs of the client:** `Buffers` is on in `open_buffer`, `open_buffer_stuck` and `fix_buffer_locked` only.
+- **The `MessageBuffer` together with the server before #59371, with the cooldown or with the designs of the client:** `Buffers` is on in `main_buffers`, `before_60649` and `before_60649_stuck` only.
 - **More than two threads** of the pool, and more than three subscriptions.
 - **The pub/sub** behind `stream_from`: [`action_cable/pubsub`](../pubsub/README.md) is that model. Here the deferred confirmation is one step, sent at any moment.
 - **Liveness.** `NoEndlessRetry` is an invariant about the state the retries start from, not a temporal property.

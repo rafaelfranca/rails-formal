@@ -1,7 +1,7 @@
 ------------------------------- MODULE Client -------------------------------
 (* The subscriptions of the Action Cable JavaScript client against the
-   commands of one connection on the server, as of rails/rails bf8b363f87f,
-   the merge of #60631: subscriptions.js, subscription_guarantor.js and
+   commands of one connection on the server, as of rails/rails 6fa15bd5620,
+   the merge of #60649: subscriptions.js, subscription_guarantor.js and
    connection.js of the client, and connection/subscriptions.rb,
    channel/base.rb, channel/streams.rb, server/socket.rb,
    server/socket/message_buffer.rb and server/worker.rb of the server.
@@ -33,6 +33,11 @@
    Joins        #60631: with the cooldown, a subscribe that finds a
                 postponed one for its identifier waits with it, also once
                 the cooldown has ended. FALSE sends it at once
+   BufferLocked #60649: MessageBuffer#append and #process! each run under
+                one lock, with Buffers. FALSE is the buffer of 8414acd9856,
+                which takes none: append reads @processing and then posts or
+                buffers, and process! sets it and then posts the buffered
+                commands one by one
 
    Cooldown is the wait of #58698 after an unsubscribe:
    "none"   the default, subscribeCooldownInterval = 0: a subscribe is
@@ -57,8 +62,7 @@
    the commands that arrive before Socket#handle_open has called process!,
    and a thread of the pool posts them from there. Without it the open is
    one step, and a command is posted as the client sends it: no command
-   arrives while handle_open runs. BufferLocked is a design: append and
-   process! each run under one lock.
+   arrives while handle_open runs.
 
    Defers has the channel call stream_from, so its confirmation is sent
    later, by the thread that runs the callback of pubsub.subscribe.
@@ -335,7 +339,7 @@ Take(t) ==
   /\ UNCHANGED <<client, srv, nch, active, unsubd, defer, inbox, retries, drops, rejecting, wire, boot>>
 
 (* Socket#on_message on the event loop thread, and Socket#handle_open on a
-   thread of the pool, with Buffers. BufferLocked is a design:
+   thread of the pool, with Buffers. With BufferLocked (#60649),
    MessageBuffer#append and #process! each run under one lock. *)
 
 \* MessageBuffer#append: processing?
