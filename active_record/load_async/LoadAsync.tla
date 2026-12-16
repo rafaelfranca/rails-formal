@@ -183,14 +183,20 @@ FlCheck(t) ==  \* return if @finalized
   /\ IF I.finalized THEN Ret(t) ELSE Goto(t, "fl_set")
   /\ UNCHANGED <<L, I, owner, lease, unfin, K, S, W>>
 
-FlSet(t) ==  \* settle_failure if exception; @finalized = true
+FlSet(t) ==  \* settle_failure if exception: @raw_result_available = true, in adapter.lock.synchronize
   /\ pc[t] = "fl_set"
   /\ LET settles == L[t].xarg /\ I.err # "none" /\ ~I.avail IN
        /\ settles => CanLock(t)
-       /\ I' = [I EXCEPT !.finalized = TRUE, !.avail = @ \/ settles]
-       \* adapter.finish_intent_log comes next, whatever @adapter is
+       /\ I' = [I EXCEPT !.avail = @ \/ settles]
        /\ W' = [W EXCEPT !.bad = IF settles THEN Use(t, I.adapter, "dirty") ELSE @,
-                         !.nil = @ \/ I.adapter = None]
+                         !.nil = @ \/ (settles /\ I.adapter = None)]
+  /\ Goto(t, "fl_final")
+  /\ UNCHANGED <<L, owner, lease, unfin, K, S>>
+
+FlFinal(t) ==  \* @finalized = true, outside the lock; then adapter.finish_intent_log, whatever @adapter is
+  /\ pc[t] = "fl_final"
+  /\ I' = [I EXCEPT !.finalized = TRUE]
+  /\ W' = [W EXCEPT !.nil = @ \/ I.adapter = None]
   /\ Goto(t, "fl_read")
   /\ UNCHANGED <<L, owner, lease, unfin, K, S>>
 
@@ -388,7 +394,7 @@ ExRdRel(t) ==
 
 Shared(t) ==
   \/ RqLog(t) \/ RqLock(t) \/ RqReady(t) \/ RqRaise(t) \/ RqSend(t) \/ RqDeliver(t) \/ RqRel(t)
-  \/ FlCheck(t) \/ FlSet(t) \/ FlRead(t) \/ FlFin(t) \/ FlAdd(t)
+  \/ FlCheck(t) \/ FlSet(t) \/ FlFinal(t) \/ FlRead(t) \/ FlFin(t) \/ FlAdd(t)
   \/ PrCheck(t) \/ PrReset(t) \/ PrSettle(t)
   \/ CiTake(t) \/ CiExpire(t)
   \/ ExP1(t) \/ ExRd(t) \/ ExP2(t) \/ ExCheckout(t) \/ Co(t) \/ ExLock(t) \/ ExTry(t) \/ ExP3(t)
@@ -403,8 +409,13 @@ RSchedule ==  \* async_schedule!: @mutex = Mutex.new, @session, @adapter = nil, 
   /\ UNCHANGED <<stk, L, I, owner, lease, unfin, K, S, W>>
 
 RFuture ==  \* future_result: pending? || can_run_async?, which is adapter.async_enabled?
-  /\ pc["r"] = "r_future" /\ Goto("r", "r_choose")
-  /\ W' = [W EXCEPT !.bad = IF Pending THEN @ ELSE Use("r", I.adapter, "config")]
+  \* A session that has ended already makes the intent not pending while
+  \* @adapter is still nil: select_all raises, and there is no future to read.
+  /\ pc["r"] = "r_future"
+  /\ IF ~Pending /\ I.adapter = None
+       THEN Goto("r", "r_fin") /\ W' = [W EXCEPT !.nil = TRUE]
+       ELSE /\ Goto("r", "r_choose")
+            /\ W' = [W EXCEPT !.bad = IF Pending THEN @ ELSE Use("r", I.adapter, "config")]
   /\ UNCHANGED <<L, I, owner, lease, unfin, K, S>>
 
 RChoose ==

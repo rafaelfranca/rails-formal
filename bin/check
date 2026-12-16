@@ -336,6 +336,8 @@ check active_record/load_async LoadAsync retry_raises_early                 viol
 check active_record/load_async LoadAsync retry_raises_early_settled         violation UsedByOwner
 check active_record/load_async LoadAsync fixed_retry_raises_early           pass
 check active_record/load_async LoadAsync fixed_retry_raises_early_reader    pass
+check active_record/load_async LoadAsync fixed_retry_given_up               violation RetriesSpent
+check active_record/load_async LoadAsync retry_raises_early_session_stays   violation UsedByOwner
 # open on main: a fallback that raises before it sends, and a session another thread ends
 check active_record/load_async LoadAsync reader_raises_early                violation UsedByOwner
 check active_record/load_async LoadAsync reader_settles                     violation SettledByOwner

@@ -120,8 +120,13 @@ class LoadAsyncDesignsTest < ActiveRecord::TestCase
     end
 
     future = @connection.select_all("SELECT 3 AS design_2", async: true)
+    intent = future.instance_variable_get(:@intent)
     assert sending.wait(5), "the executor did not get to the query"
-    future.cancel # returns at once: the executor holds the mutex
+    future.cancel
+    # cancel did not wait for the mutex: the executor still holds it, and has
+    # not sent the query
+    assert_predicate intent.instance_variable_get(:@mutex), :locked?
+    assert_not_predicate intent, :raw_result_available?
     cancelled.set
 
     assert_equal [[3]], future.result.rows
@@ -192,12 +197,14 @@ class LoadAsyncPinnedDesignTest < ActiveRecord::TestCase
   test "design 3: another thread of the test checks the connection out and queries while the executor runs" do
     main = @main
     sending = Concurrent::Event.new
-    other_started = Concurrent::Event.new
+    other = nil
+    other_waited = false
     wrap(:perform_query, :private) do |original, raw_connection, intent|
       if Thread.current != main && intent.processed_sql.include?("design_3")
         sending.set # the executor holds the connection's lock, and the mutex
-        other_started.wait(1)
-        sleep 0.05 # the other thread gets to the lock, and waits for it
+        # until the other thread waits for that lock, in its checkout
+        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 2
+        sleep 0.001 until (other_waited = other&.status == "sleep") || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
       end
       original.call(raw_connection, intent)
     end
@@ -205,11 +212,11 @@ class LoadAsyncPinnedDesignTest < ActiveRecord::TestCase
     future = @connection.select_all("SELECT 2 AS design_3", async: true)
     assert sending.wait(5), "the executor did not get to the query"
     other = Thread.new do
-      other_started.set
       ActiveRecord::Base.connection_pool.with_connection { |c| c.select_value("SELECT 7") }
     end
 
     assert_equal [[2]], Timeout.timeout(5) { future.result.rows }
+    assert other_waited, "the other thread waited for the connection's lock while the executor ran"
     assert_equal 7, Timeout.timeout(5) { other.value }
   end
 end

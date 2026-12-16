@@ -7,7 +7,8 @@
 #   cd activerecord && bin/test test/cases/session_ends_test.rb
 #
 # The assertions describe what happens today, so the test passes while the
-# hazard exists. It is the trace of session_ends_elsewhere.cfg.
+# hazard exists. Both tests are session_ends_elsewhere.cfg: the second is the
+# trace TLC reports, the first the same hazard one call later.
 #
 # FutureResult#result tests canceled? first, and execute_or_wait tests
 # pending? with the mutex. A session that another thread ends in between makes
@@ -41,5 +42,20 @@ class SessionEndsTest < ActiveRecord::TestCase
     assert_match(/handle_warnings/, error.message)
     assert_nil intent.adapter, "nobody ran the query"
     assert_raises(ActiveRecord::FutureResult::Canceled) { future.result }
+  end
+
+  # The shorter route, and the trace TLC reports: the session ends after the
+  # query was posted and before select_all has built the future. future_result
+  # finds the intent not pending and asks adapter.async_enabled?.
+  test "a session that ends before select_all returns gives the caller NoMethodError" do
+    pool = @connection.pool
+    session = ActiveRecord::Base.asynchronous_queries_session
+    pool.define_singleton_method(:schedule_query) { |_| Thread.new { session.finalize }.join }
+
+    error = assert_raises(NoMethodError) { @connection.select_all("SELECT 2 AS session_ends", async: true) }
+
+    assert_match(/async_enabled\?/, error.message)
+  ensure
+    pool.singleton_class.send(:remove_method, :schedule_query)
   end
 end
