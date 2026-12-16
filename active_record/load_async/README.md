@@ -11,7 +11,7 @@ The checkout queue and the reaper are in [`active_record/pool`](../pool/README.m
 | The reader cast the result on the executor's connection after its checkin, while another thread could hold it | `before_60600` | fixed by [#60600](https://github.com/rails/rails/pull/60600) | `cast_before_release_test.rb` |
 | A reader that arrives during the executor's checkin loses the `sql.active_record` event of a failed query | `lost_event` | open | `failed_query_event_test.rb` |
 | A reader and the executor's checkin that finish the log of a failed query together publish its event twice | `double_event` | open | `failed_query_event_test.rb` |
-| The reader still handles the warnings and finishes the log of a query on the executor's connection, which another thread may hold | `reader_touches` | open; for [#60621](https://github.com/rails/rails/pull/60621), the owner check | `reader_touches_test.rb` |
+| The reader still handles the warnings and finishes the log of a query on the executor's connection, which another thread may hold | `reader_touches` | open. The owner check of [#60621](https://github.com/rails/rails/pull/60621), which merged after the pin, does not see these calls: they do not take the connection's lock | `reader_touches_test.rb` |
 | In a transactional test, a scheduled query read inside a transaction block deadlocks with the executor | `pinned_deadlock`, `pinned_reader_hangs` | open | `pinned_deadlock_test.rb` |
 | The reader's fallback fails before it sends the query, the executor runs the intent before the reader settles the failure, and the reader gets `FinalizedError` | `reader_fails_first` | open | `failed_before_send_test.rb` |
 | The reader's fallback raises before the `begin` of `execute_intent`, the executor runs the intent, and the reader casts the result on the executor's connection | `reader_raises_early` | open | `failed_before_send_test.rb` |
@@ -353,7 +353,7 @@ sequenceDiagram
   end
 ```
 
-`handle_warnings` reads `ActiveRecord.db_warnings_action` and calls it for each warning; it sends nothing itself. What the property is for is the owner check of [#60621](https://github.com/rails/rails/pull/60621): a check on every use of a connection raises here unless these calls are left out of it or moved to the thread that holds the connection. The model marks each use of a connection with its kind, so that the check can be added as a switch over the same steps:
+`handle_warnings` reads `ActiveRecord.db_warnings_action` and calls it for each warning; it sends nothing itself. What the property is for is the owner check of [#60621](https://github.com/rails/rails/pull/60621), which merged after this pin (`0d690b5060c6`). As merged, the check is the lock of a connection that is not pinned, `ConcurrentUseCheck#synchronize` (`abstract_adapter.rb` 320 at `14f787fbfe3`): it sees a use that takes the connection's `@lock`, and raises when the owner is inside that lock. Of the kinds below, `query` and `dirty` take the lock, and so does a `cast` that sends a query. `log`, `warnings`, `retry` and `config` do not, so the check does not see the reader's calls of those four: `reader_touches_test.rb` passes on `14f787fbfe3` as it does on the pin. The model marks each use of a connection with its kind, so that the check can be added as a switch over the same steps:
 
 | Kind | Ruby | By a thread that does not own the connection, on main |
 |---|---|---|
@@ -391,7 +391,7 @@ sequenceDiagram
   end
 ```
 
-Outside a transaction block the same test is safe: the reader holds the lock only for the length of a query. So is the application, where the executor has a connection of its own and its lock is `NullLock` (`main_in_transaction`).
+Outside a transaction block the same test is safe: the reader holds the lock only for the length of a query. So is the application, where the executor has a connection of its own and its lock never waits: `NullLock` at this pin, and a `ConcurrentUseCheck` since #60621 (`main_in_transaction`).
 
 `pinned_deadlock_test.rb` gets out of it with a `Timeout` of one second around the read; a test suite waits for ever.
 
@@ -601,7 +601,7 @@ sequenceDiagram
 
 ### 3. The connection's lock before the intent's mutex
 
-For `pinned_deadlock` and `pinned_reader_hangs`. `execute_or_skip` takes the connection's lock around the `try_lock` and everything the mutex guards. Outside a transactional test that lock is `NullLock`, and nothing changes.
+For `pinned_deadlock` and `pinned_reader_hangs`. `execute_or_skip` takes the connection's lock around the `try_lock` and everything the mutex guards. Outside a transactional test that lock is `NullLock` at this pin, and nothing changes. Since #60621 it is a `ConcurrentUseCheck`, which has its paragraph below.
 
 ```ruby
 @pool.with_connection do |connection|
@@ -661,6 +661,10 @@ sequenceDiagram
 | another thread of the test | in `checkout` the connection's lock then the pool's monitor; the connection's lock for its query |
 
 The one place where a thread takes the connection's lock while it holds the mutex is the reader's fallback. The executor that holds the lock then does not wait for the mutex: its `try_lock` fails and it lets the lock go. `fixed_pinned_fallback` and `lock_before_mutex` hold `NoLockCycle`, `ReaderReturns` and `AllReturn` with the third thread checking out and querying at any point. `unpin_connection!` takes the two in the same order; it is not in the model.
+
+**With the owner check of #60621.** It merged after the pin and the model does not have it, so this is from reading `14f787fbfe3` and from the Ruby runs on it. Outside a transactional test the connection's lock is now a `ConcurrentUseCheck` (`abstract_adapter.rb` 298). Its `synchronize` (320) never waits. For the connection's `@owner` it marks the owner as inside for the length of the block (324 to 334), and yields at once when the owner is inside already (325). For any other thread it raises when the owner is inside (335). The executor takes the lock of design 3 inside `with_connection`, which has leased the connection to it (`lease`, 438). It is the owner, so the check cannot raise for it, and the locks it takes inside that block, in `execute_intent` (`database_statements.rb` 755), `deliver_result` and `settle_failure`, are the reentrant case. A connection pinned with a lock keeps its `ThreadMonitor` (`connection_pool.rb` 437), so the deadlock and its fix are as above.
+
+What the design changes there is how long the executor counts as inside: the whole of its section, where today it is each query and the checkin (`connection_pool.rb` 760). The mutex keeps the reader out of that section, but for the moment between `@mutex.unlock` and the end of the lock's block. The one call of the reader that takes the lock of the executor's connection is `settle_failure` (`query_intent.rb` 396), for a failure nobody settled. With design 1 the executor leaves none: `SettledByOwner` holds in every shape. Without it, by reading, the same call can already raise on `14f787fbfe3` when it lands inside the executor's checkin; no test here reaches that.
 
 **It changes one test of Rails.** `test_load_async_instrumentation_is_thread_safe` in `load_async_test.rb` holds the executor inside `start_intent_log` until the test's thread has run `Post.count`. With design 3 the executor is inside the pinned connection's lock there, `Post.count` waits for that lock, and the test hangs: on SQLite and on PostgreSQL, with design 3 alone and with the four. Nothing outside a test parks the executor on the test's thread. The same test with the executor let go after half a second passes on `fee38901ff7`, with design 3 and with the four, so a PR for design 3 has to change how that test holds the executor. It is also the cost of the design: in a transactional test, a query of the test's thread now waits for the executor's `start_intent_log` as well as for its query.
 
@@ -808,6 +812,8 @@ Rails' own `asynchronous_queries_test.rb`, `relation/load_async_test.rb` and `co
 | designs 1, 2, 4, and 1 with 4 | pass | pass | pass |
 | design 3, and the four | pass | hangs in the test above; the other 41 pass | pass |
 
+All of it was run again on rails main `14f787fbfe3`, which has the owner check of #60621, on SQLite. The six diffs apply unchanged. `designs/fixed_test.rb` gives what it gives on the pin, in three runs of each: five failures and one error without a design, none with the four, and with one design only its own tests pass. The tests of the hazards pass without a design, and with the four the same ones fail. Rails' three files pass without a design, with designs 1 and 4 together and with design 2 (24, 42 and 205 runs). With design 3 and with the four, `load_async_test.rb` hangs in the same test, its other 41 tests pass, and the other two files pass.
+
 ## Replay: #60600, a result cast on a connection that was released
 
 `before_60600`. `cast_result` ran `adapter.send(:cast_result, @raw_result)` on the reader's thread. For a scheduled query `@adapter` is the executor's connection, and a cast can send a query: on PostgreSQL an unknown type OID loads its type.
@@ -866,7 +872,7 @@ Each was run ten times on `fee38901ff7`; the third test of `failed_before_send_t
 - an error of `finish_log` or `finish_intent_log` themselves, on main and in design 4;
 - the checkout as more than taking a connection nobody owns: the queue, the timeout, the reaper and `verify` on checkout are in [`Pool.tla`](../pool/README.md). The executor's checkout always finds a connection here;
 - the pinned connection as more than its lock and the pool's monitor around its checkout: `unpin_connection!`, a pin without `lock_thread`, `verify` on checkout, and a server thread of a system test as the reader;
-- the owner check of #60621, which is open: the uses of a connection are marked for it, and it is not a switch yet;
+- the owner check of #60621, which merged after the pin: the uses of a connection are marked for it, and it is not a switch yet. What this page says of it is from reading `14f787fbfe3` and from the Ruby runs on it;
 - the session's read-write lock as more than readers and one writer that waits for them: `Concurrent::ReadWriteLock` lets a writer in before readers that arrive later;
 - fibers as the isolation level, and the proxy pool of the Ractor handler, which has its own executor;
 - `Relation#load_async` above `select_all(async: true)`: `Relation#reset`, `exec_queries` and the query cache.
