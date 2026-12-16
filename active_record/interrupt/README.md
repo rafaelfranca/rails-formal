@@ -202,7 +202,7 @@ Every configuration of `bin/check` was checked with TLC and with manyan, with th
 | `main_lost_transactions`, `main_failed_connect` | the application may rescue the interrupt of a reconnect that failed; and no interrupt: the server ends the connection being configured, and the application rescues the error. `NoAutocommit` | hold, 49,215 and 10,303 states |
 | `main_reconnect`, `main_reconnect_two_interrupts` | the application also calls `reconnect!` itself (`restore_transactions: false`), and may rescue the interrupt of a reconnect that failed: every property of `main`, also with two interrupts | hold, 53,110 and 714,902 states |
 | `main_rescues_thrown` | two interrupts, where the application may also rescue the interrupt of a reconnect that failed, and around a block that threw the connection away: every property of `main` | holds, 665,587 states |
-| `main_three_interrupts` | three interrupts: those of `main` but `CommitReachesTransaction`, which three interrupts break, and `RolledBackStaysOut`, which the model cannot say of three | holds, 6,283,228 states |
+| `main_three_interrupts` | three interrupts: those of `main` but `CommitReachesTransaction`, which three interrupts break (`main_three_interrupts_commit`, below), and `RolledBackStaysOut`, which the model cannot say of three | holds, 6,283,228 states |
 | `main_four_interrupts`, `main_four_interrupts_clean` | four interrupts or kills in transaction blocks, where the application may rescue the interrupt of a reconnect that failed: `NoAutocommit` and `CommitMeansCommitted`; and four where it may not: `NoStrayTransaction` and `CheckedInClean` | hold, 7,054,847 and 41,384,781 states |
 | `pool_main`, `pool_stalled_main` | two clients, and a server that may stop answering: `NoWaitOutsideTx`, `NoCheckoutBehindAbandoned`, `HolderOwns`, `DisconnectNeverWaits` | hold, 3,273,919 and 6,547,838 states |
 
@@ -212,7 +212,7 @@ Every configuration of `bin/check` was checked with TLC and with manyan, with th
 |---|---|---|
 | `main_orphan`, `main_backends`, `main_orphan_lock`, `pool_main_backends` | each reconnect leaves the statement running | `NoOrphan`, `BackendsBounded`, `OrphanNeverBlocks` and `BackendsBounded` violated in 34, 39, 58 and 51 states |
 | `main_no_flush_orphan`, `main_no_flush_backends`, `main_no_flush_orphan_lock` | the same without `flush` | violated in 35, 39 and 58 states |
-| `main_four_interrupts_commit` | four interrupts around a `COMMIT`, which lose nothing the block was told it wrote | `CommitReachesTransaction` violated in 77 states |
+| `main_three_interrupts_commit`, `main_four_interrupts_commit` | three and four interrupts before a `COMMIT`, which lose nothing the block was told it wrote | `CommitReachesTransaction` violated in 87 and 77 states |
 | `main_waits_in_tx` | a rescued timeout inside a transaction | `NoWaitInTx` violated in 47 states |
 | `stalled_main`, `stalled_main_raises` | the server may stop answering | `NoCheckoutBehindStall` and `NoTimeoutBehindStall` violated in 13 and 14 states |
 
@@ -624,6 +624,38 @@ An interrupt inside the fix has nothing to break: it is one assignment, and the 
 
 **What it leaves, with four interrupts** (`main_four_interrupts_commit`). After the two interrupts the block sends another statement, whose `verify!` reconnects and restores the transaction, which drops the abandoned `INSERT`, as it does with two interrupts. A third interrupt arrives while `configure_connection` waits on the new socket, and a fourth inside the `disconnect!` of the rescue, before it closes that socket. The application rescues it and the block returns. `query_in_progress?` is true of the configure query, so the `COMMIT` skips `verify!` in spite of `@needs_reconnect` and goes to the new socket, which never got a `BEGIN`. Nothing is lost that the block was told it wrote (`CommitMeansCommitted` holds in `main_four_interrupts`): with the reconnect done, the `COMMIT` would commit an empty transaction instead. So this is not a finding, and has no Ruby test.
 
+**And with three** (`main_three_interrupts_commit`), by another way to the same end. After the two interrupts the block sends another statement, whose `verify!` begins the reconnect that restores the transaction. The third interrupt arrives inside it, before `reconnect` resets the socket. The rescue of `attempt_configure_connection` disconnects, `keep_transactions_on_failure` puts the transaction back and sets `@needs_reconnect`, the application rescues the interrupt and the block returns. `commit_transaction` pops the transaction and asks `query_in_progress?`, which is false now: there is no socket. The transaction is clean, so the `COMMIT` may reconnect, and it does. Nothing is restored, since the stack is empty, and the `COMMIT` goes to a backend that never got a `BEGIN`.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant App as Application thread
+    participant TM as TransactionManager
+    participant Ad as PostgreSQLAdapter
+    participant B1 as PG backend 1
+    participant B2 as PG backend 2
+    Note over App,Ad: the thread holds the adapter's @lock from transaction do to its last line
+    App->>Ad: execute(INSERT), the first statement of the block
+    Ad->>B1: BEGIN, then INSERT is sent
+    Note over App,Ad: interrupt 1 in get_result, the INSERT still runs
+    Ad->>Ad: rescue Exception in perform_sync_attempt sets @verified = false
+    Note over App,Ad: interrupt 2 before dirty_current_transaction, so the transaction stays clean
+    App->>Ad: the block rescues, execute(a second statement)
+    Ad->>Ad: verify!, reconnect!(restore_transactions: true)
+    Note over App,Ad: interrupt 3 in attempt_configure_connection, before reconnect
+    Ad->>B1: rescue Exception: disconnect! closes the socket, the INSERT is never committed
+    Ad->>Ad: keep_transactions_on_failure puts the transaction back, @needs_reconnect = true
+    App->>TM: the block rescues and returns, commit_transaction
+    TM->>TM: @stack.pop
+    TM->>Ad: query_in_progress?
+    Ad-->>TM: false, @raw_connection is nil
+    TM->>Ad: @committing_dirty = false, commit_db_transaction
+    Ad->>B2: verify! reconnects and restores nothing, then COMMIT
+    Note over Ad,B2: ✗ CommitReachesTransaction: backend 2 has no transaction.<br/>No statement of the block was acknowledged
+```
+
+Neither statement returned to the block: each raised the interrupt that the block rescued, and `CommitMeansCommitted` holds with three interrupts (`main_three_interrupts`). Without the third interrupt that reconnect restores the transaction on backend 2 without the `INSERT`, as above, and the `COMMIT` commits what came after; here nothing came after, and the block cannot tell a `COMMIT` of nothing from a `COMMIT` outside a transaction. So this is not a finding either, and has no Ruby test. A property that saw it would have to say that a `COMMIT` is never sent outside a transaction, and what PostgreSQL answers to that is a warning.
+
 ### #60562: a block that rescued a failed connect went on outside any transaction
 
 `before_60562`, `before_60562_failed_connect`, on `2a215b2ee499`: `reconnect!` fails while it connects for the first `BEGIN` of a block. Either an interrupt arrives, or, with no interrupt, the server ends the new connection while `configure_connection` runs and the retries are used up. The `rescue Exception` of `attempt_configure_connection` calls `disconnect!`, whose `reset_transaction` replaces the `TransactionManager`. An application that rescues the exception inside the block goes on with an adapter that has no transaction: its next statement is committed at once, and a rollback of the block undoes nothing. #60301 keeps the transactions across a retry of `reconnect!`, and the `disconnect!` after it dropped them.
@@ -905,7 +937,7 @@ What the model takes as given is that no interrupt is raised between the start o
 
 Three things no mask holds back, measured on Ruby 3.4.13 and not in the model: an exception that a signal handler raises in the main thread, `Fiber#raise`, and so the cancel of a fiber scheduler.
 
-**With three interrupts** main holds every property of `main` but two (`main_three_interrupts`). `CommitReachesTransaction` is broken by three, away from this `ensure`: two abandon the first statement and keep the transaction clean, and the third stops the reconnect of the next statement, so the `COMMIT` reconnects (87 states, checked once on `d02ce181e085`). `RolledBackStaysOut` the model cannot say of three.
+**With three interrupts** main holds every property of `main` but two (`main_three_interrupts`). `CommitReachesTransaction` is broken by three, away from this `ensure`: two abandon the first statement and keep the transaction clean, and the third stops the reconnect of the next statement, so the `COMMIT` reconnects: `main_three_interrupts_commit`, which loses nothing the block was told it wrote, as [#60561](#60561-a-second-interrupt-kept-the-transaction-clean-and-its-commit-reconnected) says where it draws it. `RolledBackStaysOut` the model cannot say of three.
 
 **What it left.** The savepoint that the same interrupt leaves on the stack of a block with `requires_new: true`, which needs no interrupt in the outer `ensure`: #60598, next.
 
