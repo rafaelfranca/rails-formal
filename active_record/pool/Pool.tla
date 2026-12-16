@@ -16,9 +16,10 @@
                    up to the number of connections it took, as `#remove` does
    FixMaintaining  #60256: return_from_maintenance counts @maintaining down
                    when `expire` raises
-   CountPinnedOnce #60257: a group operation counts the pinned connection up
-                   front and takes the others from the queue, not through
-                   checkout
+   CountPinnedOnce #60257: a group operation takes the other connections from
+                   the queue, not through checkout, which returns the
+                   pinned one; without GroupHoldsMonitor it also counts
+                   the pinned connection up front, a count #60612 removed
    KeepPinned      #60258: clear_reloadable_connections keeps the pinned
                    connection in @connections
    BiasContext     #60259: BiasableQueue compares execution contexts, so it
@@ -63,12 +64,12 @@
    code before; "count" is the ensure without that counter, which no
    configuration has: it is wrong once two fibers of one thread wait.
 
-   WakeOnRemove is rails/rails#60610, which is open, and FALSE for the code
-   as it is: remove calls @available.wake_all when it leaves a waiting thread
-   to maintenance and can_establish_new_connection?, so not while a group
-   operation blocks new connections. One waiting in
-   try_to_checkout_new_connection then establishes its own connection, as it
-   does since #60268 after a connect that failed.
+   WakeOnRemove is rails/rails#60610, TRUE for the code as it is: remove
+   calls @available.wake_all when it leaves a waiting thread to maintenance
+   and can_establish_new_connection?, so not while a group operation blocks
+   new connections. One waiting in try_to_checkout_new_connection then
+   establishes its own connection, as it does since #60268 after a connect
+   that failed.
 
    rails/rails#60621 is three constants, each TRUE for the code as it is.
    OwnerCheck: the lock of a connection that is not pinned is a ConcurrentUseCheck,

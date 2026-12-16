@@ -1,9 +1,9 @@
 # frozen_string_literal: true
 
 # Replays on the real pool the traces of before_60612_deadlock.cfg,
-# before_60612_raises.cfg and before_60612_disconnect.cfg, and those of a pin
-# without a lock (before_60612_raises_lockless.cfg and
-# before_60612_disconnect_lockless.cfg), which all start as before_60612.cfg.
+# before_60612_raises.cfg and before_60612_disconnect.cfg, and the last two
+# again with a pin without a lock (LockThreads = FALSE in the same
+# configurations), which all start as before_60612.cfg.
 # Copy into activerecord/test/cases/ of a rails/rails checkout and run:
 #
 #   cd activerecord && bin/test test/cases/late_unpin_test.rb

@@ -13,7 +13,7 @@ Thirteen findings of this model are fixed on main, and one in a pull request bef
 | A checkout waits for its timeout on a pool that has room, when it races a `disconnect` | `before_60249` | [#60249](https://github.com/rails/rails/pull/60249) | `stranded_waiter_test.rb` |
 | The same when `flush` takes the connection the checkout was signalled for | `before_60249_flush` | #60249 | `stranded_waiter_test.rb` |
 | `disconnect!` during maintenance leaves `@maintaining` too high | `before_60256` | [#60256](https://github.com/rails/rails/pull/60256) | `maintenance_leak_test.rb` |
-| With a pinned connection, `disconnect` takes a connection another thread is using | `before_60257` | [#60257](https://github.com/rails/rails/pull/60257) | `pinned_disconnect_test.rb` |
+| With a pinned connection, `disconnect` takes a connection another thread is using | retired, see [Replays](#replays) | [#60257](https://github.com/rails/rails/pull/60257) | `pinned_disconnect_test.rb` |
 | With a pinned connection, `disconnect` never returns | `before_60257_spins` | #60257 | `pinned_disconnect_test.rb` |
 | `clear_reloadable_connections` and then unpin make a pool of one give out two connections | `before_60258` | [#60258](https://github.com/rails/rails/pull/60258) | `pinned_clear_orphan_test.rb` |
 | Under fiber isolation, a waiting `disconnect` is not served first | `before_60259` | [#60259](https://github.com/rails/rails/pull/60259) | `fiber_isolation_test.rb` |
@@ -24,7 +24,7 @@ Thirteen findings of this model are fixed on main, and one in a pull request bef
 | A checkout waits behind maintenance that stalls, in a pool with room, and raises ([#58990](https://github.com/rails/rails/issues/58990), reported by a user) | `before_59172`, `before_59172_raises` | [#59172](https://github.com/rails/rails/pull/59172) | `stalled_server_test.rb` of [`interrupt`](../interrupt/README.md) |
 | A `disconnect` whose wait returned early is counted twice, and a later signal goes to nobody | `before_59172_spurious` | #59172 | `spurious_wakeup_bias_test.rb` |
 | A checkout waiting for a full pool is not woken when `remove` makes room during maintenance that then stalls | `before_60610` | [#60610](https://github.com/rails/rails/pull/60610) | `stalled_maintenance_test.rb` |
-| An unpin during a `disconnect` in another thread: the two deadlock, the unpin raises, or the `disconnect` closes a connection in use. Without a lock on the pin (`lock_threads = false`), the last two | `before_60612`, `before_60612_deadlock`, `before_60612_raises`, `before_60612_disconnect`, and `before_60612_lockless`, `before_60612_raises_lockless`, `before_60612_disconnect_lockless` | [#60612](https://github.com/rails/rails/pull/60612) | `late_unpin_test.rb` |
+| An unpin during a `disconnect` in another thread: the two deadlock, the unpin raises, or the `disconnect` closes a connection in use. Without a lock on the pin (`lock_threads = false`), the last two | `before_60612`, `before_60612_deadlock`, `before_60612_raises`, `before_60612_disconnect` | [#60612](https://github.com/rails/rails/pull/60612) | `late_unpin_test.rb` |
 | The check for concurrent use raises in a `checkout`, or in a group operation, that used no connection (in the pull request only) | `before_60621`, `before_60621_disconnect` | [#60621](https://github.com/rails/rails/pull/60621) | `owner_check_test.rb` |
 | A disconnect clears the lease registry during a checkout | `before_4992df6` | [4992df6324f](https://github.com/rails/rails/commit/4992df6324f) | `pool_invariants_stress_test.rb` |
 | A `reset!` that raises leaves the reaping thread owning the dead thread's connection | `before_fb13445` | [fb134455f47](https://github.com/rails/rails/commit/fb134455f47) | |
@@ -338,35 +338,33 @@ sequenceDiagram
 
 | Configuration | Meaning | Result |
 |---|---|---|
-| `main` | current main, every invariant | holds, 107,929 states |
-| `checkout_ends` | current main under `FairSpec`, `CheckoutEnds` only, without symmetry | holds |
+| `main` | current main, every invariant and `GroupSignalledFirst` | holds, 107,929 states |
 | `faults` | with connects that raise and `flush(0)` at any time, every invariant and `GroupSignalledFirst` | holds, 169,055 states |
 | `faults_checkout_ends` | with connects that raise, under `FairSpec`, `CheckoutEnds` only | holds |
 | `wide` | four clients, two of which may die | holds |
-| `flush_zero` | with `flush(0)` at any time | holds, 135,396 states |
-| `flush_zero_checkout_ends` | the same under `FairSpec`, `CheckoutEnds` only | holds |
-| `maintenance` | one executor thread doing maintenance, `min_connections: 1` and `prepopulate` | holds, 2,767,365 states |
-| `maintenance_sync` | the same with the reaper thread doing the maintenance, under the reaper lock | holds |
-| `maintenance_flush_zero` | an executor thread doing maintenance and `flush(0)` at any time | holds |
+| `flush_zero_checkout_ends` | with `flush(0)` at any time, under `FairSpec`, `CheckoutEnds` only | holds |
+| `maintenance_sync` | the reaper thread doing maintenance under the reaper lock, `min_connections: 1` and `prepopulate` | holds |
 | `maintenance_checkout_ends` | two clients and an executor thread under `FairSpec`, `CheckoutEnds` only | holds |
-| `forced_maintenance` | `maintenance` with `disconnect!` and `clear_reloadable_connections!`, `MaintainingCounts` only | holds |
+| `forced_maintenance` | an executor thread doing maintenance, with `disconnect!` and `clear_reloadable_connections!`, `MaintainingCounts` only | holds |
 | `pinned` | a thread may pin its connection, and each pin has a lock of its own, under the assumptions below | holds, 596,303 states |
 | `pinned_group` | `pinned` with group operations while a connection is pinned, under the assumptions below | holds for every invariant but `NoStrandedWaiter`, 763,455 states |
 | `pinned_tx` | `pinned_group` where a thread may hold the pinned connection's lock, as inside a transaction on it, and call a group operation from there | holds for the same invariants, 910,239 states |
-| `pinned_tx_any` | the same where any thread runs a group operation, `NoReaperLockCycle`, `NoLockCycle` and `LockExcludes` only | holds |
 | `pinned_lockless`, `pinned_group_lockless` | `pinned` and `pinned_group` where the pin has no lock (`pin_connection!(false)`) | hold, 585,581 and 730,413 states |
 | `unpin_anytime` | `pinned_group` with a pin or an unpin at any time | holds, 1,367,105 states |
 | `unpin_anytime_any` | the same where any thread runs the group operation | holds |
-| `unpin_anytime_tx`, `unpin_anytime_tx_any` | `pinned_tx` and `pinned_tx_any` with a pin or an unpin at any time, the second with `PinnedDisconnectIsPinned` | hold |
+| `unpin_anytime_tx`, `unpin_anytime_tx_any` | `pinned_tx` with a pin or an unpin at any time, and the same where any thread runs a group operation, `NoReaperLockCycle`, `NoLockCycle`, `LockExcludes` and `PinnedDisconnectIsPinned` only | hold |
 | `unpin_anytime_lockless`, `unpin_anytime_any_lockless` | `unpin_anytime` and `unpin_anytime_any` where the pin has no lock | hold, 1,324,825 states for the first |
 | `fibers` | under fiber isolation, with `GroupSignalledFirst` | holds, 94,866 states |
-| `group_signalled_first` | under thread isolation, with `GroupSignalledFirst` | holds |
 | `dead_reclaimed` | two clients under `ReaperSpec`, `DeadReclaimed` only | holds |
 | `discard` | with `discard!` at any time, `DiscardedIsEmpty` and `Capacity` | holds |
-| `stalled`, `stalled_flush_zero` | `maintenance` where the maintenance may stall, and the same with `flush(0)` at any time: every invariant of `maintenance`, `NoWaiterBehindStalled`, `BiasCounted` and `NoSignalToNobody`, and `NoTimeoutWithRoom` | hold, 5,387,131 and 5,766,101 states |
+| `stalled` | an executor thread doing maintenance that may stall, `min_connections: 1` and `prepopulate`: every invariant of `main`, `NoWaiterBehindStalled`, `BiasCounted` and `NoSignalToNobody`, and `NoTimeoutWithRoom` | holds, 5,387,131 states |
+| `stalled_flush_zero` | the same with `min_connections: 0` and `flush(0)` at any time | holds, 5,766,101 states |
 | `stalled_checkout_ends` | two clients and an executor thread under `FairSpec`, where a maintenance may never return: `CheckoutEnds` | holds, 691,364 states |
 | `stalled_faults` | `stalled` with connects that raise: `NoWaiterBehindStalled`, `Capacity`, `NoLostSignal`, `BiasCounted`, `NoSignalToNobody` and `NoTimeoutWithRoom` | holds, 6,506,328 states |
+| `stalled_unpin_anytime` | `unpin_anytime` on two clients, with an executor thread doing maintenance that may stall and `min_connections: 1`: its invariants, `NoWaiterBehindStalled`, `NoLostSignal`, `BiasCounted`, `NoSignalToNobody` and `NoTimeoutWithRoom` | holds, 1,294,594 states |
 | `spurious` | `main` where a `@cond.wait` may return early: every invariant of `main`, `BiasCounted` and `NoSignalToNobody` | holds, 113,682 states |
+
+`faults` checks what `flush_zero` did, with connects that raise as well, so `flush_zero` is not kept; `main` now has the action property of `group_signalled_first`, which had its constants.
 
 The pinned configurations hold only under assumptions:
 
@@ -399,8 +397,7 @@ One thing the model shows about group operations on a pinned pool, which no Ruby
 | `before_60249` | #60249 | `NoStrandedWaiter` violated in 15 states |
 | `before_60249_flush` | the second half of #60249, with `flush(0)` at any time | `NoStrandedWaiter` violated in 22 states |
 | `before_60256` | #60256, with `disconnect!` during maintenance | `MaintainingCounts` violated in 20 states |
-| `before_60257` | #60257, with group operations while a connection is pinned, under the assumptions of `pinned_group` | `GroupWaits` violated in 17 states |
-| `before_60257_spins` | the same, `CollectedBounded` only | violated in 15 states |
+| `before_60257_spins` | #60257, `unpin_anytime`: `CollectedBounded` | violated in 16 states |
 | `before_60258` | #60258 | `AvailIsIdle` violated in 15 states |
 | `before_60259` | #60259, under fiber isolation | `GroupSignalledFirst` violated in 19 states |
 | `before_60262` | #60262 | `NoLockCycle` violated in 16 states |
@@ -413,13 +410,13 @@ One thing the model shows about group operations on a pinned pool, which no Ruby
 | `before_59172_signal_to_nobody` | #59172: `NoSignalToNobody` | violated in 21 states |
 | `before_60610` | #60610, with #59172 and maintenance that stalls: `NoWaiterBehindStalled` | violated in 35 states |
 | `before_60612`, `before_60612_deadlock`, `before_60612_raises`, `before_60612_disconnect` | #60612, `pinned_group` with a pin or an unpin at any time: `GroupWaits`, `NoLockCycle`, `NoPoolError`, `PinnedDisconnectIsPinned` | violated in 13, 14, 15 and 18 states |
-| `before_60612_lockless`, `before_60612_raises_lockless`, `before_60612_disconnect_lockless` | the same where the pin has no lock: `GroupWaits`, `NoPoolError`, `PinnedDisconnectIsPinned` | violated in 13, 15 and 17 states |
 | `before_60621`, `before_60621_disconnect` | the first commit of #60621 alone, the check without what `checkout` and `disconnect_pinned_connection` do about it, with a pin or an unpin at any time: `CheckNeverRaises` | violated in 14 and 19 states |
 
-The replays up to `before_60268` have one lock for every pin (`Repin` off), as the model had when they were written, and keep the traces they had.
+The replays up to `before_60268` but `before_60257_spins` have one lock for every pin (`Repin` off), as the model had when they were written, and keep the traces they had.
 
-`before_60257` and `before_60257_spins` have the assumptions of `pinned_group` and the fix of #60258, so that #60257 alone decides them: with its fix both hold, 652,285 states. Without them both violate with the fix as well, through the orphan of #60258, a group operation by another thread keeping the pinned connection, or a pin and an unpin during the `disconnect`.
+`before_60257_spins` is `unpin_anytime` with the switch of #60257 off, on the group operation of #60612, so #60257 alone decides it. #60257 had two halves, and #60612 rewrote one: the count of `collected_conns` is gone, and only the checkout that bypasses the pinned connection is still the code. The replay of the first half, `before_60257` (`GroupWaits`), needed that count and is retired; it last ran at rails-formal `527229f`.
 
+The outcomes of #60612 without a lock on the pin are not kept as configurations: each reaches `GroupWaits`, `NoPoolError` or `PinnedDisconnectIsPinned` as a replay above does, by another route. `late_unpin_test.rb` replays two of them on the real pool.
 
 ### Checked once, not in `bin/check`
 
@@ -427,17 +424,15 @@ These have more than a million states, so they are not in `bin/check`. Each was 
 
 | Configuration | Result |
 |---|---|
-| `checkout_ends` | holds, 1,157,125 states |
 | `faults_checkout_ends` | holds, 1,404,283 states |
 | `flush_zero_checkout_ends` | holds, 1,435,970 states |
 | `forced_maintenance` | holds, 23,323,265 states |
-| `maintenance` | holds, 2,767,365 states |
-| `maintenance_flush_zero` | holds, 2,990,521 states |
-| `pinned_tx_any` | holds, 8,118,273 states |
 | `unpin_anytime_any`, `unpin_anytime_tx`, `unpin_anytime_tx_any` | hold, 6,676,063, 1,772,683 and 9,613,025 states |
 | `unpin_anytime_any_lockless` | holds, 6,305,157 states |
 | `stalled`, `stalled_flush_zero`, `stalled_faults` | hold, 5,387,131, 5,766,101 and 6,506,328 states |
 | `wide` | holds, 1,313,842 states |
+
+`checkout_ends`, `maintenance`, `maintenance_flush_zero` and `pinned_tx_any` were checked once too, and are not kept: `faults_checkout_ends`, `stalled`, `stalled_flush_zero` and `unpin_anytime_tx_any` have their constants, with connects that raise, maintenance that stalls, or a pin and an unpin during a group operation added, and check the same properties or more.
 
 ## Open findings
 
@@ -752,42 +747,15 @@ sequenceDiagram
 
 ### With a pinned connection, `disconnect` does not wait for the other connections, and deadlocks with a checkout
 
-`attempt_to_checkout_all_existing_connections` has every connection once `collected_conns.size == @connections.size`, and added what `checkout` returned to `collected_conns` without looking at it. With a pinned connection every `checkout` returns that one.
+`attempt_to_checkout_all_existing_connections` had every connection once `collected_conns.size == @connections.size`, and added what `checkout` returned to `collected_conns` without looking at it. With a pinned connection every `checkout` returns that one.
 
-- **`before_60257`:** the pool has the pinned connection and one another thread uses. The second `checkout` returns the pinned connection again, the sizes are equal, and `disconnect` steals and disconnects the connection the other thread is using.
-- **`before_60257_spins`:** another thread is establishing a connection, so the loop goes on, and counts past the number of connections. The sizes are never equal again, and the pinned `checkout` never waits, so there is no timeout: `disconnect` spins on the monitor.
+- **A `disconnect` that takes a connection in use:** the pool has the pinned connection and one another thread uses. The second `checkout` returns the pinned connection again, the sizes are equal, and `disconnect` steals and disconnects the connection the other thread is using. #60612 replaced the count with a look at each connection's owner, so its replay, `before_60257`, is retired; it last ran at rails-formal `527229f`.
+- **`before_60257_spins`:** another thread is establishing a connection, so the loop goes on. The pinned `checkout` never waits, so the loop never ends: `disconnect` spins on the monitor. Before #60612 the loop counted past the number of connections; on main it is not done while the other thread connects, and holds the monitor that thread needs to finish.
 - **`before_60262`:** `checkout` takes the pinned connection's lock, then the pool's monitor. `disconnect` called `disconnect!` on the pinned connection with the monitor held, so it took them in the other order. A `disconnect` and a checkout in another thread could each hold one and wait for the other.
 
-**Fix.** [#60257](https://github.com/rails/rails/pull/60257) counts the pinned connection up front and takes the others from the queue. [#60262](https://github.com/rails/rails/pull/60262) disconnects the pinned connection outside the monitor and leaves it out of `reap`. `pinned_disconnect_test.rb` replays all three.
+**Fix.** [#60257](https://github.com/rails/rails/pull/60257) counts the pinned connection up front and takes the others from the queue, bypassing the pinned connection; the count is gone since #60612, the bypass is still the code. [#60262](https://github.com/rails/rails/pull/60262) disconnects the pinned connection outside the monitor and leaves it out of `reap`. `pinned_disconnect_test.rb` replays all three.
 
-`before_60257`, in the case above: the thread that pinned calls `disconnect` while another thread uses a second connection. The shortest trace TLC finds for the configuration is another one, 14 states: another thread pins and unpins while the `disconnect` collects. That trace does not need the code before #60257. The configuration allows a pin during a group operation (`PinStable = FALSE`), and with the switch of #60257 on (`CountPinnedOnce = TRUE`) it still violates `GroupWaits`, in 13 states. The case above is the trace with `PinStable = TRUE`, 17 states, run once. So `before_60257` and `before_60257_spins` fail as expected, but not only because of what #60257 fixed.
-
-```mermaid
-sequenceDiagram
-  autonumber
-  participant P as pinning thread<br/>ConnectionPool#35;disconnect
-  participant T as another thread<br/>owns a second connection
-  P->>P: pin_connection!: @pinned_connection = connection
-  Note over P: holds @reaper_lock and the monitor
-  P->>P: attempt_to_checkout_all_existing_connections:<br/>collected_conns.size is 1, @connections.size is 2
-  alt before #35;60257
-    P->>P: checkout_for_exclusive_access: checkout(checkout_timeout)<br/>returns @pinned_connection
-    P->>P: collected_conns << conn, and<br/>collected_conns.size == @connections.size: return
-    rect rgb(255, 225, 225)
-      P->>T: the block of disconnect: conn.steal!, checkin conn,<br/>conn.disconnect! on the second connection
-      Note over P,T: ✗ GroupWaits
-    end
-  else since #35;60257
-    P->>P: checkout_for_exclusive_access:<br/>checkout_and_verify(acquire_connection(checkout_timeout))
-    Note over P: holds @reaper_lock
-    P->>P: @cond.wait
-    T->>P: checkin: @available.add conn, @cond.signal
-    Note over P: holds @reaper_lock and the monitor
-    P->>P: collected_conns << conn, and<br/>collected_conns.size == @connections.size: return
-  end
-```
-
-`before_60257_spins`, where the other thread is establishing its connection:
+`before_60257_spins`, where the other thread is establishing its connection, on the group operation of main:
 
 ```mermaid
 sequenceDiagram
@@ -801,11 +769,19 @@ sequenceDiagram
   Note over T: holds no lock
   T->>D: new_connection
   Note over P: holds @reaper_lock and the monitor
-  P->>P: collected_conns.size == @connections.size,<br/>1 and 1, and @now_connecting == 0 is false
-  P->>P: checkout_for_exclusive_access returns @pinned_connection:<br/>collected_conns.size is 2
-  rect rgb(255, 225, 225)
-    P->>P: the loop again: collected_conns.size is 3
-    Note over P,T: ✗ CollectedBounded: the sizes are never equal again
+  P->>P: attempt_to_checkout_all_existing_connections:<br/>@now_connecting == 0 is false
+  alt before #35;60257
+    P->>P: checkout_for_exclusive_access: checkout(remaining_timeout)<br/>returns @pinned_connection at once
+    rect rgb(255, 225, 225)
+      P->>P: the loop again, and again: newly_checked_out<br/>grows past the size of the pool
+      Note over P,T: ✗ CollectedBounded: the loop never waits, and never ends
+    end
+  else since #35;60257
+    P->>P: checkout_for_exclusive_access:<br/>checkout_and_verify(acquire_connection(remaining_timeout))
+    Note over P: holds @reaper_lock
+    P->>P: @cond.wait gives the monitor up
+    Note over T: holds the monitor
+    T->>T: @now_connecting -= 1, adopt_connection(conn)
   end
 ```
 
@@ -850,7 +826,7 @@ sequenceDiagram
 
 Neither wait had a timeout. #60262 left this one and said so.
 
-**Fix.** [#60263](https://github.com/rails/rails/pull/60263) disconnects the pinned connection after the reaper lock is released. The model checked that design before the fix was written: with it there is no cycle between the reaper lock and the pinned connection's lock (`pinned_tx_any`). `reaper_lock_test.rb` replays it.
+**Fix.** [#60263](https://github.com/rails/rails/pull/60263) disconnects the pinned connection after the reaper lock is released. The model checked that design before the fix was written: with it there is no cycle between the reaper lock and the pinned connection's lock (`pinned_tx_any` then, `unpin_anytime_tx_any` since). `reaper_lock_test.rb` replays it.
 
 `before_60263`:
 
@@ -1030,7 +1006,7 @@ sequenceDiagram
 
 **What the model needed.** It did not see this until #58478, for two reasons. It had one lock for every pin, so the second thread entered the lock of the new pin. And `Quiesce` let no thread be in a checkout of the pinned connection at an unpin. `Repin` gives each pin its own lock, and lets a thread be in `checkout`, before it holds the lock it read, at an unpin. The configurations of current main have it on.
 
-**Fix.** [#58490](https://github.com/rails/rails/pull/58490) keeps the connection and the lock it read, and uses the connection only when both are still pinned once it has the two locks. Otherwise it releases them and reads `@pinned_connection` again (`RecheckPin`). The model checked that change before it was merged: `pinned`, `pinned_group`, `pinned_tx` and `pinned_tx_any` hold with it, and without it each violates `NoLockCycle`.
+**Fix.** [#58490](https://github.com/rails/rails/pull/58490) keeps the connection and the lock it read, and uses the connection only when both are still pinned once it has the two locks. Otherwise it releases them and reads `@pinned_connection` again (`RecheckPin`). The model checked that change before it was merged: `pinned`, `pinned_group`, `pinned_tx` and `pinned_tx_any` (since deleted, as `unpin_anytime_tx_any` includes it) held with it, and without it each violated `NoLockCycle`.
 
 **Since #58490:**
 
@@ -1384,7 +1360,7 @@ The trace TLC reports ends with the connection in the queue, before any thread c
 
 `disconnect!`, `clear_reloadable_connections` and `clear_reloadable_connections!` went through the same three reads. It took a group operation in one thread while another thread unpinned: a transactional test whose teardown runs while a server thread, or a thread the test started, disconnects or reloads the pool. A loop of pins and unpins against a loop of `disconnect` did not hit it in four runs of ten seconds: the windows were a few lines of Ruby wide.
 
-**A pin without a lock.** `pin_connection!(false)`, as a test with `lock_threads = false` calls it, leaves the connection its `NullLock`. The three outcomes were two then. Nobody waits for a `NullLock`, so the two threads did not deadlock: `before_60612_lockless` with `NoLockCycle`, `NoReaperLockCycle`, `LockExcludes`, `NoLeak` and `MaintainingCounts` held at 48,427,044 states, checked once before #59172 was in the model, and too large to check again. Where they would have, the `disconnect` went through: its `checkin` took nothing, the connection went back to the queue and was disconnected, and the `steal!` of `unpin_connection!` found a connection nobody had. `before_60612_raises_lockless`:
+**A pin without a lock.** `pin_connection!(false)`, as a test with `lock_threads = false` calls it, leaves the connection its `NullLock`. The three outcomes were two then. Nobody waits for a `NullLock`, so the two threads did not deadlock: `before_60612` without a lock, with `NoLockCycle`, `NoReaperLockCycle`, `LockExcludes`, `NoLeak` and `MaintainingCounts` held at 48,427,044 states, checked once before #59172 was in the model, and too large to check again. Where they would have, the `disconnect` went through: its `checkin` took nothing, the connection went back to the queue and was disconnected, and the `steal!` of `unpin_connection!` found a connection nobody had, `NoPoolError` as in `before_60612_raises`. The trace, with `LockThreads = FALSE`:
 
 ```mermaid
 sequenceDiagram
@@ -1407,7 +1383,7 @@ sequenceDiagram
   end
 ```
 
-`before_60612_disconnect_lockless` is the third outcome, with one more way in: the unpin can also come inside `disconnect_pinned_connection`, since `lock.synchronize` on a `NullLock` keeps nobody out.
+The third outcome, `PinnedDisconnectIsPinned` as in `before_60612_disconnect`, has one more way in without a lock: the unpin can also come inside `disconnect_pinned_connection`, since `lock.synchronize` on a `NullLock` keeps nobody out.
 
 **Fix.** [#60612](https://github.com/rails/rails/pull/60612), merged as `9b773e6a5f6a`, the second of two designs checked here. `unpin_connection!` never waits for more than a critical section, and the pin cannot end between a group operation's last look at the pool and the end of its block.
 
@@ -1538,9 +1514,9 @@ sequenceDiagram
   P->>P: @pinned_connections_depth -= 1, @pinned_connection = nil,<br/>connection.steal!, connection.lock_thread = nil,<br/>checkin(connection): conn.expire, @available.add conn
 ```
 
-The fix is on in every configuration but `before_60612*`, `before_60257`, `before_60257_spins` and `before_60262`. `unpin_anytime` and its `_any`, `_tx` and `_tx_any` variants hold with a pin or an unpin at any time, and `unpin_anytime_lockless` and `unpin_anytime_any_lockless` with a pin that has no lock. Each change is needed. On `before_60612` with every invariant of `pinned_group`: without `GroupHoldsMonitor`, `GroupWaits` is violated in 14 states; without `UnpinAtomic`, `NoLockCycle` in 11; without `RecheckPinnedDisc`, `PinnedDisconnectIsPinned` in 16. Without a lock, and with the check and the `disconnect!` of `disconnect_pinned_connection` as two steps, `unpin_anytime_lockless` violates `PinnedDisconnectIsPinned`. These were run once and are not in `bin/check`. The one without `UnpinAtomic` is not an interleaving the model found: the block is one step with `GroupHoldsMonitor`, so the unpin that writes `@pinned_connection` in the middle of it is an action of its own (`GMidBlock`), written with the wait of `before_60612_deadlock` in it.
+The fix is on in every configuration but `before_60612*` and `before_60262`. `unpin_anytime` and its `_any`, `_tx` and `_tx_any` variants hold with a pin or an unpin at any time, `unpin_anytime_lockless` and `unpin_anytime_any_lockless` with a pin that has no lock, and `stalled_unpin_anytime` on two clients with maintenance that stalls, the shape of #59172. Each change is needed. On `before_60612` with every invariant of `pinned_group`: without `GroupHoldsMonitor`, `GroupWaits` is violated in 14 states; without `UnpinAtomic`, `NoLockCycle` in 11; without `RecheckPinnedDisc`, `PinnedDisconnectIsPinned` in 16. Without a lock, and with the check and the `disconnect!` of `disconnect_pinned_connection` as two steps, `unpin_anytime_lockless` violates `PinnedDisconnectIsPinned`. These were run once and are not in `bin/check`. The one without `UnpinAtomic` is not an interleaving the model found: the block is one step with `GroupHoldsMonitor`, so the unpin that writes `@pinned_connection` in the middle of it is an action of its own (`GMidBlock`), written with the wait of `before_60612_deadlock` in it.
 
-`before_60257`, `before_60257_spins` and `before_60262` keep the fix off: with no count there is nothing to count twice, and with the fix on `before_60257` and `before_60262` hold.
+`before_60262` keeps the fix off. With it on, the block runs in the step that finds every connection, and the model has the wait of the block before #60262 only in a step of its own, so it holds. The code of #60262 is still main's, so its replay stays.
 
 What the model needed for a pin without a lock: taking the connection's lock is no step, `steal!` in `unpin_connection!` is a step of its own before the fix (`UnpinSteal`), the check and the `disconnect!` of `disconnect_pinned_connection` are two steps unless the monitor joins them, and a checkout may be anywhere before its critical section when the connection is unpinned.
 
@@ -1621,7 +1597,7 @@ sequenceDiagram
   R->>R: @pinned_connection is nil:<br/>checkout_and_verify(acquire_connection)
 ```
 
-**Fix.** That second commit (`CheckoutSkipsCheck`, `DisconnectSkipsCheck`), on with the check (`OwnerCheck`) in every configuration but `before_60621*`. `CheckNeverRaises` is an invariant of every configuration of current main that has all of them: `main`, `faults`, `flush_zero`, `maintenance`, `pinned` and `unpin_anytime` with their variants, `fibers`, `spurious`, `stalled`. The property covers a query, every `checkin` (a client's, that of `bulk_make_new_connections`, of `reap`, and of a group operation that timed out), `reset!` in `reap`, the work of maintenance, and the two paths above.
+**Fix.** That second commit (`CheckoutSkipsCheck`, `DisconnectSkipsCheck`), on with the check (`OwnerCheck`) in every configuration but `before_60621*`. `CheckNeverRaises` is an invariant of every configuration of current main that has all of them: `main`, `faults`, `pinned` and `unpin_anytime` with their variants, `fibers`, `spurious`, `stalled` and `stalled_flush_zero`. The property covers a query, every `checkin` (a client's, that of `bulk_make_new_connections`, of `reap`, and of a group operation that timed out), `reset!` in `reap`, the work of maintenance, and the two paths above.
 
 The check raises where it should. `owner_check_unpin_in_flight`: a thread that borrowed the pinned connection still has it after the unpin, and uses it while the next owner is inside. That is the open finding `pinned_unpin_in_flight`, which the check now reports as an error. `owner_check_forced`: `clear_reloadable_connections!` took a connection from a thread that still uses it, and the next owner is inside.
 
