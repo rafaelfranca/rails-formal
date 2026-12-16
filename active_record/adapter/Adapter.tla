@@ -266,6 +266,12 @@ SpResent == UserSavepoint \in {"resent", "resent_no_restart"}
 SpTracked == UserSavepoint \in {"resent", "resent_no_restart", "no_restore"}
 Restartable(t) == t.joinable /\ ~t.dirty
                   /\ ~(UserSavepoint \in {"resent_no_restart", "no_restore"} /\ t.usp)
+\* fin: @instrumenter.finish(:restart) was called and @instrumenter.start
+\* was not, yet. A restart without ROLLBACK AND CHAIN whose BEGIN raised leaves the
+\* transaction materialized? with an instrumenter that is finished: the
+\* next finish, of a restore (RLoop), a restart (XRestart), a rollback or a
+\* commit, raises InstrumentationNotStartedError
+Unstarted(t) == t.kind # "restart" /\ t.mat /\ t.fin
 \* TransactionManager#aborted?: a transaction on the stack is invalidated
 Aborted(m) == \E i \in 1..Len(Txs(m)) : Txs(m)[i].inval
 Restorable(m) == ~tms[m].committing /\ ~(AbortedNotRestorable /\ Aborted(m))
@@ -275,8 +281,8 @@ Restorable(m) == ~tms[m].committing /\ ~(AbortedNotRestorable /\ Aborted(m))
 \* savepoint_errors_invalidate_transactions? true, and then the failed query
 \* dirties the current transaction, when it materializes (mt). TransactionState#invalidate! invalidates
 \* the children too, and each transaction is a child of the one below it, so
-\* what is invalidated is the stack from one transaction up. The code as it
-\* is: current_transaction.invalidate!, the last one. rails/rails#60608:
+\* what is invalidated is the stack from one transaction up. Before
+\* rails/rails#60608: current_transaction.invalidate!, the last one. Since:
 \* TransactionManager#abort!, from the first transaction that is dirty?, or
 \* the last, when only RestartParentTransactions are between it and the
 \* first of the stack, and else the whole stack.
@@ -407,7 +413,10 @@ QSend ==
                   /\ \/ f.kind \in {"app", "bare", "sub"} /\ Txs(cur) # <<>>
                      \/ f.kind = "sub" /\ srvTx > 0
                      \/ f.kind = "commit"
-                  /\ ad' = IF f.kind = "commit" THEN ad
+                  \* with an empty stack current_transaction is the
+                  \* NullTransaction, which is not invalidated: the
+                  \* connection is not downgraded
+                  /\ ad' = IF Txs(cur) = <<>> THEN ad
                             ELSE [ad EXCEPT !.verified = FALSE, !.recent = FALSE]
                   /\ SrvGone
                   /\ tms' = Invalidated(f.mt)
@@ -453,9 +462,10 @@ QSend ==
 MStart ==
   /\ At("mat", "start")
   \* rails/rails#60608: raise_if_aborted, TransactionAborted
-  /\ IF AbortsTransaction /\ Aborted(Top.tm)
+  \* neither this nor the next test is made again after the verify! (r)
+  /\ IF ~Top.r /\ AbortsTransaction /\ Aborted(Top.tm)
        THEN Finish("aborted") /\ UNCHANGED tms
-     ELSE IF tms[Top.tm].busy \/ ~tms[Top.tm].unmat
+     ELSE IF ~Top.r /\ (tms[Top.tm].busy \/ ~tms[Top.tm].unmat)
        THEN Finish("none") /\ UNCHANGED tms
      ELSE IF RestoresFirst /\ ~Top.r /\ \E i \in 1..Len(Txs(Top.tm)) : Txs(Top.tm)[i].pending
        \* #60593: a transaction a failed reconnect left @restoring is
@@ -775,9 +785,14 @@ ENotify ==
 
 EPush ==
   /\ At("eager", "push")
-  /\ tms' = [tms EXCEPT ![cur].txs = Append(@, [kind |-> Top.kind, mat |-> Top.kind # "restart",
-                                                 dirty |-> FALSE, pending |-> FALSE, joinable |-> Top.j,
-                                                 usp |-> FALSE, inval |-> FALSE, fin |-> FALSE])]
+  \* SavepointTransaction.new adds its state to its parent's children before
+  \* materialize!, so an abort! during its start event invalidates it too.
+  \* The parent was not invalidated before: its SAVEPOINT would have raised.
+  /\ LET n == Len(Txs(cur))
+         inval == Top.kind = "savepoint" /\ n > 0 /\ Txs(cur)[n].inval
+     IN tms' = [tms EXCEPT ![cur].txs = Append(@, [kind |-> Top.kind, mat |-> Top.kind # "restart",
+                                                    dirty |-> FALSE, pending |-> FALSE, joinable |-> Top.j,
+                                                    usp |-> FALSE, inval |-> inval, fin |-> FALSE])]
   /\ appTx' = appTx + 1
   /\ Finish("none")
   /\ UNCHANGED <<ad, cur, srv, appSp, env, hist>>
@@ -880,7 +895,10 @@ CStart ==
          rest == SubSeq(ts, 1, n - 1)
          \* how many the server has open when it has this one
          level == Len(SelectSeq(ts, LAMBDA x : x.kind # "restart"))
-         f == [Top EXCEPT !.pc = "done"]
+         \* saved: Transaction#commit ends in @instrumenter.finish(:commit)
+         \* if materialized?, and so does the rollback or the incomplete!
+         \* that follows a commit that raised
+         f == [Top EXCEPT !.pc = "done", !.saved = Unstarted(t)]
      IN /\ tms' = [tms EXCEPT ![m].txs = IF n > 1 /\ t.dirty THEN [rest EXCEPT ![n - 1].dirty = TRUE]
                                                            ELSE rest,
                               ![m].unmat = IF ClearsUnmat THEN \E i \in 1..(n - 1) : ~Mat(m, i)
@@ -902,7 +920,7 @@ CStart ==
 CDone ==
   /\ At("commit", "done")
   /\ tms' = [tms EXCEPT ![Top.tm].committing = FALSE]
-  /\ Finish(Top.err)
+  /\ Finish(IF Top.saved THEN "unstarted" ELSE Top.err)
   /\ UNCHANGED <<ad, cur, srv, app, env, hist>>
 
 \* The ensure of commit_transaction, and what within_new_transaction does
@@ -930,10 +948,12 @@ CRescue ==
         /\ UNCHANGED <<ad, cur, srv>>
      \* a COMMIT that deadlocked: commit_transaction invalidates the
      \* transaction, so its rollback sends nothing and completes it
-     \/ /\ exc = "deadlock"
+     \* and so does one whose verify raised InstrumentationNotStartedError:
+     \* its ROLLBACK finds no connection, which is rescued
+     \/ /\ exc \in {"deadlock", "unstarted"}
         /\ tms' = [popped EXCEPT ![Top.tm].committing = FALSE]
         /\ UNCHANGED <<ad, cur, srv>>
-     \/ /\ exc # "deadlock"
+     \/ /\ exc \notin {"deadlock", "unstarted"}
         /\ ad' = [ad EXCEPT !.raw = "nil", !.verified = FALSE, !.needs = FALSE,
                              !.recent = FALSE, !.thrown = TRUE]
         /\ tms' = Append([popped EXCEPT ![Top.tm].committing = FALSE], EmptyTm)
@@ -941,7 +961,7 @@ CRescue ==
         /\ SrvGone
   /\ appTx' = IF Top.pc = "pop" THEN appTx - 1 ELSE appTx
   /\ appSp' = IF appSp > appTx' THEN 0 ELSE appSp
-  /\ Finish(exc)
+  /\ Finish(IF Top.saved THEN "unstarted" ELSE exc)
   /\ UNCHANGED <<env, hist>>
 
 \* rollback_transaction, with its queries, at the end of a block that raises:
@@ -1012,13 +1032,19 @@ XRestart ==
          next == [Top EXCEPT !.left = k + 1]
          \* the transaction that is restarted, and its instrumenter:
          \* finish and start set @started before they instrument
-         Started(b) == [tms EXCEPT ![m].txs[Owner(m, Len(Txs(m)))].fin = ~b]
-     IN IF k > Len(s) THEN SetTop([Top EXCEPT !.pc = "pop"]) /\ UNCHANGED tms
-        ELSE IF s[k] = "fin" THEN Notify("restart", next) /\ tms' = Started(FALSE)
-        ELSE IF s[k] = "st" THEN Notify("start", next) /\ tms' = Started(TRUE)
-        ELSE IF s[k] = "begin" THEN Call(next, Query("begin", TRUE, FALSE)) /\ UNCHANGED tms
-        ELSE Call(next, [Query(s[k], FALSE, TRUE) EXCEPT !.i = level]) /\ UNCHANGED tms
-  /\ UNCHANGED <<exc, result, ad, cur, srv, app, env, hist>>
+         o == Owner(m, Len(Txs(m)))
+         Started(b) == [tms EXCEPT ![m].txs[o].fin = ~b]
+         same == UNCHANGED <<exc, tms>>
+     IN IF k > Len(s) THEN SetTop([Top EXCEPT !.pc = "pop"]) /\ same
+        \* an earlier restart left the instrumenter finished, when its
+        \* BEGIN raised: InstrumentationNotStartedError
+        ELSE IF s[k] = "fin" /\ Txs(m)[o].fin
+          THEN exc' = "unstarted" /\ UNCHANGED <<stack, tms>>
+        ELSE IF s[k] = "fin" THEN Notify("restart", next) /\ tms' = Started(FALSE) /\ UNCHANGED exc
+        ELSE IF s[k] = "st" THEN Notify("start", next) /\ tms' = Started(TRUE) /\ UNCHANGED exc
+        ELSE IF s[k] = "begin" THEN Call(next, Query("begin", TRUE, FALSE)) /\ same
+        ELSE Call(next, [Query(s[k], FALSE, TRUE) EXCEPT !.i = level]) /\ same
+  /\ UNCHANGED <<result, ad, cur, srv, app, env, hist>>
 
 RollbackRescued ==
   /\ Raised({"rollback"}) /\ Top.pc = "restart" /\ exc = "conn"
@@ -1047,7 +1073,7 @@ Reinvalidated(m) == LET t == Txs(m)[Len(Txs(m))] IN t.kind = "restart" /\ t.inva
 \* the application rescues it around this block
 XPop ==
   /\ At("rollback", "pop")
-  /\ LET m == Top.tm  n == Len(Txs(m))
+  /\ LET m == Top.tm  n == Len(Txs(m))  t == Txs(m)[n]
          popped == [tms EXCEPT ![m].txs = SubSeq(@, 1, n - 1)]
      \* the ensure of within_new_transaction then calls incomplete!, which
      \* finishes the instrumenter of a RestartParentTransaction, since
@@ -1056,7 +1082,11 @@ XPop ==
      \* exception that ended the block
      IN IF Reinvalidated(m)
           THEN ThrownAway(popped) /\ Finish("unstarted")
-          ELSE tms' = popped /\ Finish(Top.err) /\ UNCHANGED <<ad, cur, srv>>
+          \* Transaction#rollback ends in @instrumenter.finish(:rollback)
+          \* if materialized?, after the state is rolled back: it raises
+          \* when a restart left the instrumenter finished (Unstarted)
+          ELSE /\ tms' = popped /\ UNCHANGED <<ad, cur, srv>>
+               /\ Finish(IF Unstarted(t) THEN "unstarted" ELSE Top.err)
   /\ appTx' = appTx - 1
   /\ appSp' = IF appSp > appTx' THEN 0 ELSE appSp
   /\ UNCHANGED <<env, hist>>
@@ -1071,7 +1101,8 @@ XRescue ==
   /\ LET m == Top.tm  n == Len(Txs(m))  t == Txs(m)[n]
          popped == [tms EXCEPT ![m].txs = SubSeq(@, 1, n - 1)]
      IN IF t.kind = "real" /\ exc = "conn"
-          THEN tms' = popped /\ Finish(Top.err) /\ UNCHANGED <<ad, cur, srv>>
+          THEN /\ tms' = popped /\ UNCHANGED <<ad, cur, srv>>
+               /\ Finish(IF Unstarted(t) THEN "unstarted" ELSE Top.err)
         ELSE IF t.kind = "restart" /\ ~t.inval
           THEN tms' = popped /\ Finish(exc) /\ UNCHANGED <<ad, cur, srv>>
         ELSE ThrownAway(popped) /\ Finish(IF t.kind = "restart" THEN "unstarted" ELSE exc)

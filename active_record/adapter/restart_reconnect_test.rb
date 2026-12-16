@@ -34,10 +34,12 @@ class RestartReconnectTest < ActiveRecord::TestCase
   # Without ROLLBACK AND CHAIN, RealTransaction#restart finishes the
   # instrumenter, sends ROLLBACK and calls materialize!, which sends BEGIN.
   # Between the two the transaction is still materialized? and its
-  # instrumenter is not started. The ROLLBACK loses the connection, which
-  # rollback_db_transaction rescues, so the BEGIN reconnects, and restore!
+  # instrumenter is not started. The ROLLBACK loses the connection. SQLite
+  # sends it with allow_retry: true, so its retry reconnects, and restore!
   # calls incomplete!, which finishes the instrumenter again:
-  # InstrumentationNotStartedError, and the connection is thrown away.
+  # InstrumentationNotStartedError, and the connection is thrown away. Where
+  # ROLLBACK is not retried, rollback_db_transaction rescues the error and
+  # the BEGIN reconnects, with the same restore.
   test "a restart whose ROLLBACK loses the connection begins the transaction again" do
     skip "the adapter restarts with ROLLBACK AND CHAIN" if @connection.supports_restart_db_transaction?
 
