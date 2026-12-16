@@ -485,6 +485,8 @@ check action_cable/client Client main_buffers                         pass
 check action_cable/client Client before_59371_cooldown_long           violation NoEndlessRetry
 # designs: a confirmation that finds only subscriptions that wait sends an unsubscribe; the
 # server answers every unsubscribe
+# open: connected is called on a subscription that a connected callback before it unsubscribed
+check action_cable/client Client connected_callback                   violation NoConnectedAfterUnsubscribe
 check action_cable/client Client fix_idle_confirm                     pass
 check action_cable/client Client fix_ack                              pass
 check action_cable/client Client fix_ack_three                        pass
@@ -493,6 +495,7 @@ check action_cable/client Client fix_ack_in_order                     pass
 # fixed bugs, replayed: the client before rails/rails#60631 and before rails/rails#58698, the
 # server before rails/rails#59371, which every release up to 8.1 is, and the MessageBuffer
 # before rails/rails#60649, which takes no lock
+check action_cable/client Client before_60633                         violation PendingIsCovered
 check action_cable/client Client before_60649                         violation NoGhost
 check action_cable/client Client before_60649_stuck                   violation NoStuckCommand
 check action_cable/client Client before_60631                         violation NoEndlessRetry

@@ -1,7 +1,7 @@
 ------------------------------- MODULE Client -------------------------------
 (* The subscriptions of the Action Cable JavaScript client against the
-   commands of one connection on the server, as of rails/rails 6fa15bd5620,
-   the merge of #60649: subscriptions.js, subscription_guarantor.js and
+   commands of one connection on the server, as of rails/rails c656bf2570c,
+   the merge of #60633: subscriptions.js, subscription_guarantor.js and
    connection.js of the client, and connection/subscriptions.rb,
    channel/base.rb, channel/streams.rb, server/socket.rb,
    server/socket/message_buffer.rb and server/worker.rb of the server.
@@ -15,6 +15,10 @@
    is one read or write of the connection's @subscriptions hash, one
    callback of the channel, or one transmit, and a thread of the worker
    pool may stop between two of them.
+
+   A handler that calls a callback of the page for each of several
+   subscriptions, reject and a confirmation, is one step a callback, and a
+   callback may call create and unsubscribe in between.
 
    These are the pull requests merged since. TRUE is the code as it is, and
    FALSE replays the code before the pull request:
@@ -38,6 +42,9 @@
                 which takes none: append reads @processing and then posts or
                 buffers, and process! sets it and then posts the buffered
                 commands one by one
+   ForgetsFirst #60633: reject forgets every subscription of the identifier
+                before it notifies any "rejected". FALSE is the client of
+                17e0ede56b1, which forgets one and notifies it, then the next
 
    Cooldown is the wait of #58698 after an unsubscribe:
    "none"   the default, subscribeCooldownInterval = 0: a subscribe is
@@ -70,7 +77,7 @@
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 
 CONSTANTS N, Overlap, TracksState, Ordered, Threads, Cooldown, Timing, Joins, IdleConfirm,
-          Buffers, BufferLocked,
+          Buffers, BufferLocked, ForgetsFirst,
           Acks, Defers, Rejects, MaxRetries, MaxDrops
 
 Subs == 1..N
@@ -90,6 +97,7 @@ VARIABLES
   guar,     \* the guarantor: {"id"} for pendingIdentifiers, or the pendingSubscriptions before #58698
   pu,       \* pendingUnsubscribes[identifier]: 1 while its timer runs; with "ack", the answers awaited
   ps,       \* postponedSubscribes[identifier]
+  hd,       \* the handler that is calling callbacks of the page, which may call create and unsubscribe
   retries, drops,
   queue,    \* the commands the server received and no thread has taken
   thr,      \* each thread of the worker pool: where it is in a command, and its channel
@@ -106,7 +114,7 @@ VARIABLES
   hpc,      \* where the worker is in Socket#handle_open
   inbox     \* what the server transmitted and the client has still to read
 
-client == <<conn, sub, st, cb, guar, pu, ps>>
+client == <<conn, sub, st, cb, guar, pu, ps, hd>>
 boot == <<el, buf, processing, hpc>>
 server == <<queue, thr, srv, nch, active, unsubd, defer, inbox, wire, boot>>
 vars == <<client, server, retries, drops, rejecting>>
@@ -115,6 +123,11 @@ Live == {s \in Subs : sub[s] = "live"}
 Open == conn \in {"open", "ready"}  \* Connection#isOpen
 Idle(t) == thr[t].pc = "idle"
 Free == [pc |-> "idle", ch |-> 0]
+NoHandler == [k |-> "none", left |-> {}]
+\* no handler of the client is calling callbacks of the page
+NoHandlerRuns == hd.k = "none"
+\* the first of a set of subscriptions, in the order of this.subscriptions
+First(set) == CHOOSE s \in set : \A o \in set : s <= o
 
 NoCommand == [cmd |-> "none", saw |-> FALSE]
 \* what is left in @buffered_messages once handle_open has ended stays there
@@ -131,6 +144,7 @@ Init ==
   /\ guar = {}
   /\ pu = 0
   /\ ps = FALSE
+  /\ hd = NoHandler
   /\ retries = 0
   /\ drops = 0
   /\ queue = <<>>
@@ -152,7 +166,7 @@ Init ==
 (* The client. A handler is a function of the state it found: c is what it
    has done so far, and c.out the commands it sent. *)
 
-Start == [st |-> st, cb |-> cb, g |-> guar, pu |-> pu, ps |-> ps, out |-> <<>>]
+Start == [st |-> st, cb |-> cb, g |-> guar, pu |-> pu, ps |-> ps, hd |-> hd, out |-> <<>>]
 More(n) == IF n < 2 THEN n + 1 ELSE 2
 
 \* Subscriptions#subscribe(subscription), with `live` the subscriptions.
@@ -190,20 +204,23 @@ Apply(c) ==
   /\ guar' = c.g
   /\ pu' = c.pu
   /\ ps' = c.ps
+  /\ hd' = c.hd
   /\ IF Buffers THEN wire' = wire \o c.out /\ queue' = queue
      ELSE queue' = queue \o c.out /\ wire' = wire
 
 \* WebSocket onopen
 Opens ==
   /\ conn = "closed"
+  /\ NoHandlerRuns
   /\ conn' = "open"
   /\ hpc' = IF Buffers THEN "welcome" ELSE "off"
-  /\ UNCHANGED <<sub, st, cb, guar, pu, ps, queue, thr, srv, nch, active, unsubd, defer, inbox,
+  /\ UNCHANGED <<sub, st, cb, guar, pu, ps, hd, queue, thr, srv, nch, active, unsubd, defer, inbox,
                  wire, el, buf, processing, retries, drops, rejecting>>
 
 \* the welcome message: Subscriptions#reload
 Welcome ==
   /\ conn = "open"
+  /\ NoHandlerRuns
   /\ hpc # "welcome"
   /\ conn' = "ready"
   /\ Apply(SubscribeAll(Start, Live))
@@ -233,6 +250,7 @@ Forgotten == [s \in Subs |-> IF sub[s] = "live" THEN "gone" ELSE sub[s]]
 \* Connection.events.message
 Deliver ==
   /\ conn = "ready"
+  /\ NoHandlerRuns
   /\ inbox # <<>>
   /\ inbox' = Tail(inbox)
   /\ LET pending == {s \in Live : st[s] = "pending"} IN
@@ -245,12 +263,30 @@ Deliver ==
             /\ Apply(IF Live = {} THEN Unsubscribe(Start)
                      ELSE IF IdleConfirm = "unsubscribe" /\ \A s \in Live : st[s] = "idle" THEN
                        [Unsubscribe(Start) EXCEPT !.ps = Cooldown # "none"]
+                     ELSE IF pending = {} THEN [Start EXCEPT !.g = {}]
+                     \* confirmSubscription marks every pending one subscribed, and
+                     \* the handler then calls connected on each: on the first now
                      ELSE [Start EXCEPT !.g = {},
                                         !.st = [s \in Subs |-> IF s \in pending THEN "subscribed" ELSE st[s]],
-                                        !.cb = [s \in Subs |-> IF s \in pending THEN More(cb[s]) ELSE cb[s]]])
+                                        !.cb[First(pending)] = More(@),
+                                        !.hd = IF pending = {First(pending)} THEN NoHandler
+                                               ELSE [k |-> "conf", left |-> pending \ {First(pending)}]])
             /\ UNCHANGED sub
+       [] Head(inbox) = "rej" /\ TracksState /\ Live # {} ->
+            \* Subscriptions#reject: guarantor.forget, then, for each
+            \* subscription of the identifier, forget and notify "rejected".
+            \* Since #60633 every forget runs before the first notify. The
+            \* first is notified now
+            LET first == First(Live)
+                forgot == IF ForgetsFirst THEN Live ELSE {first} IN
+            /\ sub' = [s \in Subs |-> IF s \in forgot THEN "gone" ELSE sub[s]]
+            /\ Apply([Start EXCEPT !.g = {},
+                                   !.st = [s \in Subs |-> IF s \in forgot THEN "idle" ELSE st[s]],
+                                   !.cb = [s \in Subs |-> IF s \in forgot THEN 0 ELSE cb[s]],
+                                   !.hd = IF Live = {first} THEN NoHandler
+                                          ELSE [k |-> "rej", left |-> Live \ {first}]])
        [] Head(inbox) = "rej" ->
-            \* Subscriptions#reject
+            \* Subscriptions#reject before #58698, or with no subscription
             /\ sub' = Forgotten
             /\ Apply([Start EXCEPT !.g = IF ~TracksState THEN @ \ Live ELSE {},
                                    !.st = [s \in Subs |-> "idle"],
@@ -263,13 +299,40 @@ Deliver ==
             /\ UNCHANGED sub
   /\ UNCHANGED <<conn, thr, srv, nch, active, unsubd, defer, retries, drops, rejecting, boot>>
 
+(* The rest of a handler that calls callbacks of the page, one callback a
+   step. A callback may call create and unsubscribe: Create and Remove may
+   run between two of these steps, as calls of the callback notified last.
+   The handler walks the subscriptions it found when it started. *)
+
+\* reject: forget the next one, unless every one was forgotten first, and
+\* notify it "rejected", also when a callback removed it since
+RejectNext ==
+  /\ hd.k = "rej"
+  /\ LET s == First(hd.left)
+         left == hd.left \ {s} IN
+     /\ sub' = [sub EXCEPT ![s] = "gone"]
+     /\ st' = [st EXCEPT ![s] = "idle"]
+     /\ cb' = [cb EXCEPT ![s] = 0]
+     /\ hd' = IF left = {} THEN NoHandler ELSE [hd EXCEPT !.left = left]
+  /\ UNCHANGED <<conn, guar, pu, ps, server, retries, drops, rejecting>>
+
+\* the confirmation: notify the next confirmed one "connected"
+ConfNext ==
+  /\ hd.k = "conf"
+  /\ LET s == First(hd.left)
+         left == hd.left \ {s} IN
+     /\ cb' = [cb EXCEPT ![s] = More(@)]
+     /\ hd' = IF left = {} THEN NoHandler ELSE [hd EXCEPT !.left = left]
+  /\ UNCHANGED <<conn, sub, st, guar, pu, ps, server, retries, drops, rejecting>>
+
 \* the timer of resetUnsubscribeCooldownLater
 CooldownEnds ==
   /\ Cooldown = "timer"
   /\ pu > 0
+  /\ NoHandlerRuns
   /\ TimerMay
   /\ pu' = 0
-  /\ UNCHANGED <<conn, sub, st, cb, guar, ps, server, retries, drops, rejecting>>
+  /\ UNCHANGED <<conn, sub, st, cb, guar, ps, hd, server, retries, drops, rejecting>>
 
 \* the timer of postponedSubscribes. It was set after the one of the
 \* cooldown and for as long, so it fires after it; while pu is set again it
@@ -278,6 +341,7 @@ PostponedFires ==
   /\ Cooldown = "timer"
   /\ ps
   /\ pu = 0
+  /\ NoHandlerRuns
   /\ TimerMay
   /\ Apply(SubscribeAll([Start EXCEPT !.ps = FALSE], Live))
   /\ UNCHANGED <<conn, sub, thr, srv, nch, active, unsubd, defer, inbox, retries, drops, rejecting, boot>>
@@ -288,6 +352,7 @@ Retry ==
   /\ retries < MaxRetries
   /\ guar # {}
   /\ Open
+  /\ NoHandlerRuns
   /\ TimerMay
   /\ retries' = retries + 1
   /\ Apply(IF ~TracksState THEN SubscribeAll(Start, guar)
@@ -300,6 +365,7 @@ Retry ==
 Drop ==
   /\ drops < MaxDrops
   /\ Open
+  /\ NoHandlerRuns
   /\ drops' = drops + 1
   /\ conn' = "closed"
   /\ cb' = [s \in Subs |-> 0]
@@ -320,7 +386,7 @@ Drop ==
   /\ buf' = <<>>
   /\ processing' = FALSE
   /\ hpc' = "off"
-  /\ UNCHANGED <<sub, retries, rejecting>>
+  /\ UNCHANGED <<sub, hd, retries, rejecting>>
 
 -----------------------------------------------------------------------------
 (* The server: Subscriptions#execute_command on a thread of the worker pool *)
@@ -493,7 +559,7 @@ AckTx(t) ==
   /\ UNCHANGED <<client, queue, srv, nch, active, unsubd, defer, retries, drops, rejecting, wire, boot>>
 
 Next ==
-  \/ Opens \/ Welcome \/ Deliver \/ CooldownEnds \/ PostponedFires \/ Retry \/ Drop
+  \/ Opens \/ Welcome \/ Deliver \/ RejectNext \/ ConfNext \/ CooldownEnds \/ PostponedFires \/ Retry \/ Drop
   \/ \E s \in Subs : Create(s) \/ Remove(s)
   \/ \E t \in Threads : Take(t) \/ AddCheck(t) \/ AddSet(t) \/ AddRun(t) \/ AddConfirm(t)
                         \/ RejectDelete(t) \/ RejectTx(t)
@@ -518,10 +584,11 @@ TypeOK ==
   /\ unsubd \subseteq 1..nch
   /\ hpc \in {"off", "welcome", "process", "drain", "done"}
   /\ processing \in BOOLEAN
+  /\ hd \in [k : {"none", "rej", "conf"}, left : SUBSET Subs]
 
 \* Nothing is on its way and no timer of the cooldown runs: what the client
 \* and the server hold now is what they keep, but for the guarantor
-Settled == conn = "ready" /\ Delivered /\ pu = 0 /\ ~ps
+Settled == conn = "ready" /\ Delivered /\ pu = 0 /\ ~ps /\ NoHandlerRuns
 \* and the guarantor has nothing to send again
 Quiet == Settled /\ guar = {}
 
@@ -538,8 +605,13 @@ NoGhost == Quiet /\ (\E s \in Live : Believes(s)) => srv # 0
 NoServerOnly == Quiet /\ srv # 0 => Live # {}
 \* Every subscription the page keeps was told it is connected
 AllConnected == Quiet => \A s \in Live : Believes(s)
+\* A subscription left pending has a subscribe on its way, or the guarantor
+\* sending one again: settled, the guarantor watches the identifier
+PendingIsCovered == TracksState /\ Settled /\ (\E s \in Live : st[s] = "pending") => guar # {}
 \* `connected` is called once for each, for one socket
 ConnectedOnce == \A s \in Subs : cb[s] <= 1
+\* `connected` is not called on a subscription the page has unsubscribed
+NoConnectedAfterUnsubscribe == \A s \in Subs : sub[s] = "gone" => cb[s] = 0
 \* No command stays in @buffered_messages, which nothing reads once
 \* handle_open has ended
 NoStuckCommand == hpc = "done" /\ el = NoCommand => buf = <<>>

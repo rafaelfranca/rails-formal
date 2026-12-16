@@ -1,8 +1,8 @@
 # `action_cable/client`
 
-The subscriptions of the Action Cable JavaScript client against the commands of one connection on the server, as of rails/rails `6fa15bd5620`, the merge of [#60649](https://github.com/rails/rails/pull/60649): `Subscriptions`, `SubscriptionGuarantor` and `Connection` of the client, and `Connection::Subscriptions`, `Channel::Base`, `Server::Socket` and its `MessageBuffer` on the server. "Current main" below means that commit.
+The subscriptions of the Action Cable JavaScript client against the commands of one connection on the server, as of rails/rails `c656bf2570c`, the merge of [#60633](https://github.com/rails/rails/pull/60633): `Subscriptions`, `SubscriptionGuarantor` and `Connection` of the client, and `Connection::Subscriptions`, `Channel::Base`, `Server::Socket` and its `MessageBuffer` on the server. "Current main" below means that commit.
 
-A page creates up to three subscriptions to one identifier and removes any of them at any moment. The channel may confirm later, from `stream_from`, or reject; the socket may close and open again; the guarantor sends its subscribe again.
+A page creates up to three subscriptions to one identifier and removes any of them at any moment, also from inside a `rejected` or `connected` callback of another. The channel may confirm later, from `stream_from`, or reject; the socket may close and open again; the guarantor sends its subscribe again.
 
 The server is modelled twice. Main runs one connection's commands in order, since [#59371](https://github.com/rails/rails/pull/59371). That pull request is in no release and is not backported: every release up to 8.1 runs each command as a task of the worker pool, two at once on two threads. The `before_59371*` configurations are that server.
 
@@ -18,18 +18,22 @@ The server is modelled twice. Main runs one connection's commands in order, sinc
 | On that server, two subscribes that run at once make two channels, and the connection keeps one | `before_59371_duplicate` | [#59371](https://github.com/rails/rails/pull/59371) | `command_order_test.rb`, second test | `01cd56551da` |
 | A command that arrives while `Socket#handle_open` posts the buffered ones runs before commands the client sent earlier. An unsubscribe and a subscribe swap, and the client keeps a ghost, on main's server | `before_60649` | [#60649](https://github.com/rails/rails/pull/60649) | `open_buffer_test.rb`, first test | `8414acd9856` |
 | A command that arrives as `handle_open` ends is buffered once the buffer was emptied, and never runs | `before_60649_stuck` | [#60649](https://github.com/rails/rails/pull/60649) | `open_buffer_test.rb`, second test | `8414acd9856` |
+| A subscription made from a `rejected` callback while a sibling of the identifier is still to be rejected stays pending, with no subscribe sent and nothing retrying | `before_60633` | [#60633](https://github.com/rails/rails/pull/60633) | `rejected_callback_test.mjs` | `17e0ede56b1` |
 
-Each of these tests asserts the fixed behaviour: it passes on `6fa15bd5620` and fails on the commit in the last column, the first parent of the merge of its fix. The third test of `out_of_order_server_test.mjs` is the ghost with a server written in JavaScript: no client closes it, so it fails on every client.
+The model did not find the last one: rails/rails found it in review of #60633. Each handler of the client was one step that never called into the page, so a callback that creates or removes a subscription in the middle of `reject` was never explored; since #60633 the model lets every `rejected` and `connected` callback call `create` and `unsubscribe`, and a step is one callback.
 
-One finding is open:
+Each of these tests asserts the fixed behaviour: it passes on `c656bf2570c` and fails on the commit in the last column, the first parent of the merge of its fix. The third test of `out_of_order_server_test.mjs` is the ghost with a server written in JavaScript: no client closes it, so it fails on every client.
+
+Two findings are open:
 
 | Finding | Configurations | Design | Test |
 |---|---|---|---|
 | With `Subscriptions.subscribeCooldownInterval` set, on a server that runs commands out of order, a cooldown longer than the server takes turns #44652 back on: the confirmation finds a subscription that waits, and is ignored | `before_59371_cooldown_long` | `fix_idle_confirm` | `out_of_order_server_test.mjs`, second test |
+| A `connected` callback that unsubscribes a sibling the same confirmation connected: the sibling is told it is connected all the same | `connected_callback` | none checked | `connected_callback_test.mjs` |
 
-Its test asserts what should hold, and fails on `6fa15bd5620`.
+Their tests assert what should hold, and fail on `c656bf2570c`.
 
-For main, every property holds (`main`, `main_buffers` with the `MessageBuffer`, and `cooldown` with the cooldown). For a release up to 8.1, the ghost and the two channels stay whatever the client does: #59371 is what closes them, and it is not backported.
+For main, every other property holds (`main`, `main_buffers` with the `MessageBuffer`, and `cooldown` with the cooldown), with callbacks that create and remove subscriptions. For a release up to 8.1, the ghost and the two channels stay whatever the client does: #59371 is what closes them, and it is not backported.
 
 ## The model
 
@@ -106,7 +110,7 @@ stateDiagram-v2
 
 ### Steps
 
-A client step is one handler, whole: JavaScript runs one at a time. A server step is one read or write of `@subscriptions`, of `@processing` or of `@buffered_messages`, one callback of the channel, or one transmit; a thread may stop between two.
+A client step is one handler, whole, but for the callbacks it calls: JavaScript runs one at a time. A handler that calls a callback of the page for each of several subscriptions, `reject` and a confirmation, is one step a callback, and between two of them the callback may call `create` and `unsubscribe`, which are steps of their own. Nothing else of the client runs in between. A server step is one read or write of `@subscriptions`, of `@processing` or of `@buffered_messages`, one callback of the channel, or one transmit; a thread may stop between two.
 
 One client step is two handlers: a subscription that joins a subscribed one is told that it is connected from a timer of 0 ms, and the model calls `connected` in the step that marks it. A subscription removed in between is not told at all, which no property depends on.
 
@@ -117,6 +121,7 @@ One client step is two handlers: a subscription that joins a subscribed one is t
 | `TracksState` | [#58698](https://github.com/rails/rails/pull/58698) | each subscription has a state, one subscribe is sent for an identifier, the guarantor watches identifiers, and `reset` clears all of it when the socket closes | every subscription sends its subscribe, a confirmation calls `connected` on every subscription of the identifier, and the guarantor watches subscriptions |
 | `Ordered` | [#59371](https://github.com/rails/rails/pull/59371) | a thread takes a command once the one before has ended | any idle thread takes the next command |
 | `Joins` | [#60631](https://github.com/rails/rails/pull/60631) | with the cooldown, a subscribe that finds a postponed one for its identifier waits with it, also once the cooldown has ended | it is sent at once |
+| `ForgetsFirst` | [#60633](https://github.com/rails/rails/pull/60633) | `reject` forgets every subscription of the identifier, then notifies each `rejected` | it forgets one and notifies it, then the next |
 | `BufferLocked` | [#60649](https://github.com/rails/rails/pull/60649) | `MessageBuffer#append` and `#process!` each run under one lock | `append` reads `@processing` and then posts or buffers, and `process!` sets it and then posts the buffered commands, each a step of its own |
 
 `Cooldown` is `"none"` for the default, and `"timer"` for an application that sets `subscribeCooldownInterval`. `Timing` says when a timer of the client may fire, the two of the cooldown and the guarantor's: `"any"` is at any moment, so the interval may be shorter than the server takes, and `"executed"` is once the server has run every command the client sent.
@@ -136,7 +141,8 @@ Two designs, neither of them in rails/rails:
 |---|---|
 | `Opens`, `Welcome` | `Connection.events.open`; the welcome message, `Subscriptions#reload` |
 | `Create(s)`, `Remove(s)` | `Subscriptions#create`, `add` and `subscribe`; `Subscription#unsubscribe`, `Subscriptions#remove` and `unsubscribe` |
-| `Deliver` | `Connection.events.message`: `confirmSubscription` and `connected`, `reject`, and the answer of the `"ack"` design |
+| `Deliver` | `Connection.events.message`: `confirmSubscription` and the first `connected`, `reject` and its first `rejected`, and the answer of the `"ack"` design |
+| `ConfNext`, `RejectNext` | the next `connected` of the confirmation; the next `forget` and `rejected` of `reject` |
 | `CooldownEnds`, `PostponedFires` | the timer of `resetUnsubscribeCooldownLater`; the timer of `postponedSubscribes` |
 | `Retry` | the interval of `SubscriptionGuarantor#startGuaranteeing` |
 | `Drop` | the socket closes: `Connection.events.close` and `Subscriptions#reset`; the server's connection, its tasks and its subscriptions are gone |
@@ -152,7 +158,7 @@ Two designs, neither of them in rails/rails:
 
 ### Properties
 
-All are invariants. Two states are named in them. The connection is *settled* when nothing is on its way: no command buffered on its way, queued or running, no message unread, no confirmation deferred, no timer of the cooldown. It is *quiet* when it is settled and the guarantor has nothing to send again.
+All are invariants. Two states are named in them. The connection is *settled* when nothing is on its way: no command buffered on its way, queued or running, no message unread or being handled, no confirmation deferred, no timer of the cooldown. It is *quiet* when it is settled and the guarantor has nothing to send again.
 
 | Property | Meaning |
 |---|---|
@@ -161,7 +167,9 @@ All are invariants. Two states are named in them. The connection is *settled* wh
 | `NoServerOnly` | quiet, the server has no subscription that the client has let go of |
 | `AllConnected` | quiet, every subscription the page keeps was told it is connected |
 | `NoLostChannel` | settled, no channel whose `subscribed` ran is left that `@subscriptions` does not hold. Nothing unsubscribes such a channel until the socket closes |
+| `PendingIsCovered` | settled, a subscription left pending has the guarantor sending its subscribe again. Nothing else would: the next reconnect is the first thing that sends one |
 | `ConnectedOnce` | `connected` is called once on a subscription, for one socket |
+| `NoConnectedAfterUnsubscribe` | `connected` is not called on a subscription the page has unsubscribed |
 | `NoStuckCommand` | once `handle_open` has ended, no command is left in `@buffered_messages` |
 | `TypeOK` | the variables keep their types |
 
@@ -175,9 +183,11 @@ Every configuration has two threads in the pool. "Everything" is `Defers`, `Reje
 
 | Configuration | What it allows | Result |
 |---|---|---|
-| `main` | three subscriptions that may overlap, everything | holds, 59,622 states |
-| `cooldown` | the same with the cooldown | holds, 132,613 states |
-| `main_buffers` | `main` with `Buffers`, and `NoStuckCommand` | holds, 233,630 states |
+| `main` | three subscriptions that may overlap, everything | holds, 65,715 states |
+| `cooldown` | the same with the cooldown | holds, 140,475 states |
+| `main_buffers` | `main` with `Buffers`, and `NoStuckCommand` | holds, 248,513 states |
+
+Each checks `PendingIsCovered` and every property but `NoConnectedAfterUnsubscribe`, which `connected_callback` shows does not hold.
 
 `main` and `cooldown` are without `Buffers`: every command arrives once `handle_open` has ended.
 
@@ -186,11 +196,13 @@ Every configuration has two threads in the pool. "Everything" is `Defers`, `Reje
 | Configuration | What it allows | Result |
 |---|---|---|
 | `before_59371_cooldown_long` | the server before #59371, and a cooldown longer than the server takes | `NoEndlessRetry` violated in 18 states |
+| `connected_callback` | main, two subscriptions that may overlap, no deferred confirmation, rejection or reconnect; checks `NoConnectedAfterUnsubscribe` | violated in 13 states |
 
 ### Replays
 
 | Configuration | What it allows | Result |
 |---|---|---|
+| `before_60633` | three subscriptions that may overlap, rejections, one retry, without `ForgetsFirst`; checks `PendingIsCovered` | violated in 14 states |
 | `before_60649` | two subscriptions that may overlap, no cooldown, `Buffers` without the lock; checks `NoGhost` | violated in 24 states |
 | `before_60649_stuck` | the same; checks `NoStuckCommand` | violated in 8 states |
 | `before_60631` | the cooldown and three subscriptions that may overlap, without `Joins` | `NoEndlessRetry` violated in 18 states |
@@ -200,17 +212,17 @@ Every configuration has two threads in the pool. "Everything" is `Defers`, `Reje
 | `before_59371_and_58698` | both before, one subscription at a time; checks `NoEndlessRetry` | violated in 16 states |
 | `before_59371_duplicate` | the server before #59371, current client; checks `NoLostChannel` | violated in 16 states |
 | `before_59371_cooldown` | the server before #59371, and a cooldown of any length; checks `NoGhost` | violated in 17 states |
-| `before_59371_cooldown_long_no_ghost` | the server before #59371, a cooldown longer than the server takes, three subscriptions: every property but `NoEndlessRetry` and `NoLostChannel` | holds, 467,559 states |
+| `before_59371_cooldown_long_no_ghost` | the server before #59371, a cooldown longer than the server takes, three subscriptions: every property but `NoEndlessRetry` and `NoLostChannel` | holds, 507,031 states |
 
 ### Designs that are not in rails/rails
 
 | Configuration | What it allows | Result |
 |---|---|---|
-| `fix_idle_confirm` | `before_59371_cooldown_long` with `IdleConfirm = "unsubscribe"`, three subscriptions: every property but `NoLostChannel` | holds, 465,944 states |
-| `fix_ack` | the server before #59371 with the `"ack"` design and `IdleConfirm = "unsubscribe"`, timers at any moment, two subscriptions, deferred confirmations, rejections and a reconnect: every property but `NoLostChannel` | holds, 250,765 states |
-| `fix_ack_three` | the same with three subscriptions and two retries, and without deferred confirmations, rejections and reconnects | holds, 501,691 states |
+| `fix_idle_confirm` | `before_59371_cooldown_long` with `IdleConfirm = "unsubscribe"`, three subscriptions: every property but `NoLostChannel` | holds, 505,336 states |
+| `fix_ack` | the server before #59371 with the `"ack"` design and `IdleConfirm = "unsubscribe"`, timers at any moment, two subscriptions, deferred confirmations, rejections and a reconnect: every property but `NoLostChannel` | holds, 253,483 states |
+| `fix_ack_three` | the same with three subscriptions and two retries, and without deferred confirmations, rejections and reconnects | holds, 575,973 states |
 | `fix_ack_alone` | the `"ack"` design without `IdleConfirm` | `NoEndlessRetry` violated in 18 states |
-| `fix_ack_in_order` | the `"ack"` design on main's server, everything | holds, 42,709 states |
+| `fix_ack_in_order` | the `"ack"` design on main's server, everything | holds, 47,718 states |
 
 `fix_ack_alone`, `before_60631` and `before_60649` are what show these checks can fail: each is a design, or the code, with one part taken out.
 
@@ -307,7 +319,71 @@ sequenceDiagram
 
 It is a change of the protocol, in the server and the client, and it was not applied to Rails here. On main's server it changes nothing (`fix_ack_in_order` holds, as `main` does).
 
+### A `connected` callback that unsubscribes a sibling
+
+`connected_callback`, on main. Two subscriptions of an identifier wait for one subscribe. Its confirmation marks both subscribed, and the handler then calls `connected` on each, from the list `confirmSubscription` returned. The first one's callback unsubscribes the second: `forget` takes it out of `subscriptions` and makes it idle, and sends nothing, the first being still there. The handler goes on with the list, and calls `connected` on the second.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant P as page
+  participant C as client<br/>Connection, Subscriptions
+  participant W as worker pool
+  P->>C: create A: pending, subscribe
+  C->>W: subscribe
+  P->>C: create B: A is pending, so B is pending
+  W-->>C: confirm_subscription
+  C->>C: confirmSubscription: A and B are subscribed, [A, B] is returned
+  C->>P: A.connected
+  P->>C: B.unsubscribe: forget B, which is idle, nothing is sent
+  C->>P: B.connected
+  rect rgb(255, 225, 225)
+    Note over C,P: ✗ NoConnectedAfterUnsubscribe: B was unsubscribed, and is told it is connected
+  end
+```
+
+What the page sees: a subscription it let go of runs its `connected`, which commonly calls `perform` or starts work on the page. A `perform` goes out under the identifier, which the server still has for A, so it runs as A's. The subscription that joins a subscribed one gets its `connected` from a timer of 0 ms that checks first that it is still subscribed; the confirmation does not. `rejected` and `received`, and `disconnected` from `notifyAll`, walk a list taken before the first callback in the same way, so a callback that removes a sibling has the sibling notified all the same. Before #58698 the confirmation called `connected` through `notify(identifier)`, with the same list: the test fails on `17e0ede56b1` and `c656bf2570c` alike.
+
 ## Replays
+
+### #60633: a subscription made from a `rejected` callback
+
+`before_60633`, on main's server. Rails found it in review of #60633, which fixes it; the model had not, as each handler of the client was one step that did not call into the page. `reject` forgot the guarantor's identifier, then, for each subscription of the identifier, forgot it and called its `rejected`. A `rejected` that subscribes again, as an application that retries does, made a subscription while a sibling was still in `subscriptions` and pending.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant P as page
+  participant C as client<br/>Subscriptions
+  participant G as SubscriptionGuarantor
+  participant W as worker pool
+  P->>C: create A: pending, subscribe
+  C->>G: guarantee(identifier)
+  C->>W: subscribe
+  P->>C: create B: A is pending, so B is pending, nothing is sent
+  W-->>C: reject_subscription
+  C->>G: forget(identifier)
+  alt before #35;60633
+    C->>C: forget A
+    C->>P: A.rejected
+    P->>C: create C: B is pending, so C is pending, nothing is sent
+    C->>C: forget B
+    C->>P: B.rejected
+    rect rgb(255, 225, 225)
+      Note over C,G: ✗ PendingIsCovered: C is pending, no subscribe is on its way, and the guarantor watches nothing
+    end
+  else since #35;60633
+    C->>C: forget A, forget B
+    C->>P: A.rejected
+    P->>C: create C: no other subscription, so subscribe, guarantee
+    C->>W: subscribe
+    C->>P: B.rejected
+  end
+```
+
+C stays pending until the socket closes and the welcome of the next one sends the subscribe again; with a server that would confirm, it is never connected before that. `AllConnected` is broken by the same trace. #60633 is the shape `ForgetsFirst` models: every `forget`, then every `rejected`. `rejected_callback_test.mjs` passes on `c656bf2570c` and fails on `17e0ede56b1`, three runs each.
+
+#60633 also sets `reconnectAttempted = false` in the constructor of `Connection`, so that the first `connected` gets `{reconnected: false}` rather than `undefined`. That is deterministic, and not in the model.
 
 ### #60649: a command that arrived while `handle_open` ran
 
@@ -368,7 +444,7 @@ sequenceDiagram
 
 #60649 is the design the model had checked: one lock around the test and the act of `append`, and around `process!`. `receive` only posts to the executor, so the lock is held for no longer than that. `main_buffers` holds every property with it. `open_buffer_test.rb` puts the event loop's call at each of the two points: its two tests pass on `6fa15bd5620` and fail on `8414acd9856`, three runs each.
 
-The `MessageBuffer` of 8-1-stable, `ActionCable::Connection::MessageBuffer`, takes no lock either: 8.1 has both windows unless #60649 is backported.
+On 8-1-stable, `ActionCable::Connection::MessageBuffer` has the same lock since [#60653](https://github.com/rails/rails/pull/60653), the backport of #60649, merged as `3c8e70eb6f3`: the lost command is closed there. The first window is not a window of the buffer on 8.1: its `receive` posts each command to the worker pool, which runs two of a connection's commands at once in any order, so a subscribe posted after the unsubscribe it follows may still run before it. That is the ghost of `before_59371`, which #59371 closes on main only.
 
 ### #60631: with the cooldown, a subscribe sent while another waited
 
@@ -544,19 +620,21 @@ The JavaScript tests load the client from the source of a rails/rails checkout, 
 RAILS=<rails/rails checkout> node --test action_cable/client/
 ```
 
-| Test | `6fa15bd5620` | `13f677740e2`, before #60631 | `961e845a168`, before #58698 |
+| Test | `c656bf2570c` | `13f677740e2`, before #60631 | `961e845a168`, before #58698 |
 |---|---|---|---|
 | `in_order_server_test.mjs`, both | pass | pass | fail |
+| `rejected_callback_test.mjs` | passes | | |
+| `connected_callback_test.mjs`, open | fails | | |
 | `cooldown_test.mjs` | passes | fails | fails, on its second assertion, having no cooldown |
 | `out_of_order_server_test.mjs`, first: #44652 | passes | passes | fails |
 | `out_of_order_server_test.mjs`, second: the cooldown, open | fails | fails | passes, having no cooldown |
 | `out_of_order_server_test.mjs`, third: the ghost | fails | fails | fails |
 
-With the `IdleConfirm` design applied to `bf8b363f87f`, every test passes but the ghost. #60649 changed nothing of the client: on `6fa15bd5620` they give what they gave on `bf8b363f87f`.
+With the `IdleConfirm` design applied to `bf8b363f87f`, every test passes but the ghost. #60649 and #60633 changed nothing else the earlier tests reach: on `c656bf2570c` they give what they gave on `bf8b363f87f`. `rejected_callback_test.mjs` fails on `17e0ede56b1`, the first parent of the merge of #60633, and `connected_callback_test.mjs` fails there too.
 
 The Ruby tests run as the Action Cable tests of the top-level README do, three runs each:
 
-| Test | `6fa15bd5620` | Fails on |
+| Test | `c656bf2570c` | Fails on |
 |---|---|---|
 | `command_order_test.rb`, both | pass | `01cd56551da`, before #59371 |
 | `open_buffer_test.rb`, both | pass | `8414acd9856`, before #60649 |
@@ -571,6 +649,8 @@ The Ruby tests run as the Action Cable tests of the top-level README do, three r
 - **The connection monitor,** its reconnect delays and `Connection#reopen`. A close is one step, and the next socket starts with an empty server: commands of the old socket that still run on the server are not followed.
 - **Time.** A timer fires at any moment, or once the server has run every command; no two intervals are compared, so "the guarantor fires before the cooldown" is allowed everywhere.
 - **The timer of 0 ms** between a subscription that joins a subscribed one and its `connected`.
+- **Callbacks of the page** but `rejected` and `connected`: `initialized`, `received` and `disconnected` call nothing back. A callback calls `create` and `unsubscribe` only, and only from the callback notified last: one that calls them and then returns to a handler that goes on is the same steps.
+- **`perform`** from a callback, a subscription's `connected` with `{reconnected}`, and `unsubscribe` called on a subscription that is already gone, as a `rejected` callback may do for a sibling.
 - **The `MessageBuffer` together with the server before #59371, with the cooldown or with the designs of the client:** `Buffers` is on in `main_buffers`, `before_60649` and `before_60649_stuck` only.
 - **More than two threads** of the pool, and more than three subscriptions.
 - **The pub/sub** behind `stream_from`: [`action_cable/pubsub`](../pubsub/README.md) is that model. Here the deferred confirmation is one step, sent at any moment.
