@@ -91,7 +91,8 @@ ASSUME Cooldown = "ack" => Acks
 
 VARIABLES
   conn,     \* the client's WebSocket: "closed", "open", or "ready" once the welcome came
-  sub,      \* each subscription: "new", "live" (in Subscriptions#subscriptions) or "gone"
+  sub,      \* each subscription: "new", "live" (in Subscriptions#subscriptions), "rejected"
+            \* (forgotten by reject, and the page may still call unsubscribe on it) or "gone"
   st,       \* the state of each, since #58698: "idle", "pending", "subscribed"
   cb,       \* how often `connected` was called on each since the socket opened, at most 2
   guar,     \* the guarantor: {"id"} for pendingIdentifiers, or the pendingSubscriptions before #58698
@@ -235,17 +236,19 @@ Create(s) ==
   /\ Apply(SubscribeOne(Start, s, Live \cup {s}))
   /\ UNCHANGED <<conn, thr, srv, nch, active, unsubd, defer, inbox, retries, drops, rejecting, boot>>
 
-\* Subscription#unsubscribe: Subscriptions#remove
+\* Subscription#unsubscribe: Subscriptions#remove, which forgets it and sends
+\* an unsubscribe when no subscription of the identifier is left. The page
+\* may call it on a subscription that was rejected, once
 Remove(s) ==
-  /\ sub[s] = "live"
+  /\ sub[s] \in {"live", "rejected"}
   /\ sub' = [sub EXCEPT ![s] = "gone"]
   /\ LET c == [Start EXCEPT !.st[s] = "idle", !.cb[s] = 0, !.g = IF ~TracksState THEN @ \ {s} ELSE @] IN
-     Apply(IF Live # {s} THEN c
+     Apply(IF Live \ {s} # {} THEN c
            ELSE IF ~TracksState THEN [c EXCEPT !.out = IF Open THEN <<"unsub">> ELSE <<>>]
            ELSE Unsubscribe(c))
   /\ UNCHANGED <<conn, thr, srv, nch, active, unsubd, defer, inbox, retries, drops, rejecting, boot>>
 
-Forgotten == [s \in Subs |-> IF sub[s] = "live" THEN "gone" ELSE sub[s]]
+Forgotten == [s \in Subs |-> IF sub[s] = "live" THEN "rejected" ELSE sub[s]]
 
 \* Connection.events.message
 Deliver ==
@@ -279,13 +282,13 @@ Deliver ==
             \* first is notified now
             LET first == First(Live)
                 forgot == IF ForgetsFirst THEN Live ELSE {first} IN
-            /\ sub' = [s \in Subs |-> IF s \in forgot THEN "gone" ELSE sub[s]]
+            /\ sub' = [s \in Subs |-> IF s \in forgot THEN "rejected" ELSE sub[s]]
             /\ Apply([Start EXCEPT !.g = {},
                                    !.st = [s \in Subs |-> IF s \in forgot THEN "idle" ELSE st[s]],
                                    !.cb = [s \in Subs |-> IF s \in forgot THEN 0 ELSE cb[s]],
                                    !.hd = IF Live = {first} THEN NoHandler
                                           ELSE [k |-> "rej", left |-> Live \ {first}]])
-       [] Head(inbox) = "rej" ->
+       [] Head(inbox) = "rej" /\ (~TracksState \/ Live = {}) ->
             \* Subscriptions#reject before #58698, or with no subscription
             /\ sub' = Forgotten
             /\ Apply([Start EXCEPT !.g = IF ~TracksState THEN @ \ Live ELSE {},
@@ -310,7 +313,7 @@ RejectNext ==
   /\ hd.k = "rej"
   /\ LET s == First(hd.left)
          left == hd.left \ {s} IN
-     /\ sub' = [sub EXCEPT ![s] = "gone"]
+     /\ sub' = [sub EXCEPT ![s] = IF @ = "live" THEN "rejected" ELSE @]
      /\ st' = [st EXCEPT ![s] = "idle"]
      /\ cb' = [cb EXCEPT ![s] = 0]
      /\ hd' = IF left = {} THEN NoHandler ELSE [hd EXCEPT !.left = left]
@@ -572,7 +575,7 @@ Spec == Init /\ [][Next]_vars
 -----------------------------------------------------------------------------
 TypeOK ==
   /\ conn \in {"closed", "open", "ready"}
-  /\ sub \in [Subs -> {"new", "live", "gone"}]
+  /\ sub \in [Subs -> {"new", "live", "rejected", "gone"}]
   /\ st \in [Subs -> {"idle", "pending", "subscribed"}]
   /\ cb \in [Subs -> 0..2]
   /\ guar \subseteq (IF ~TracksState THEN Live ELSE {"id"})
@@ -606,8 +609,12 @@ NoServerOnly == Quiet /\ srv # 0 => Live # {}
 \* Every subscription the page keeps was told it is connected
 AllConnected == Quiet => \A s \in Live : Believes(s)
 \* A subscription left pending has a subscribe on its way, or the guarantor
-\* sending one again: settled, the guarantor watches the identifier
-PendingIsCovered == TracksState /\ Settled /\ (\E s \in Live : st[s] = "pending") => guar # {}
+\* sending one again. The client calls guarantee with every subscribe it
+\* sends, and forgets the identifier once it is answered, so the guarantor
+\* watches the identifier whenever a subscription is pending, but inside a
+\* handler that has still to notify
+PendingIsCovered ==
+  TracksState /\ NoHandlerRuns /\ (\E s \in Live : st[s] = "pending") => guar # {}
 \* `connected` is called once for each, for one socket
 ConnectedOnce == \A s \in Subs : cb[s] <= 1
 \* `connected` is not called on a subscription the page has unsubscribed

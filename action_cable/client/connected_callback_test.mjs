@@ -1,6 +1,6 @@
 // A subscription removed from the `connected` callback of a sibling that the
 // same confirmation connected: the open finding of
-// connected_after_unsubscribe.cfg.
+// connected_callback.cfg.
 //
 //   RAILS=<rails/rails checkout> node --test action_cable/client/connected_callback_test.mjs
 //
