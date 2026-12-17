@@ -180,7 +180,7 @@ check active_record/adapter Adapter deadlock_60608_restores         violation No
 check active_record/adapter Adapter deadlock_60608_restores_aborted violation AbortedIsRolledBack
 
 # checked once for their size, not here (see active_record/interrupt/README.md): main_four_interrupts, pool_main, pool_stalled_fixed, stalled_main, main_three_interrupts, main_four_interrupts_clean
-# rails/rails cdd145228daa: the masks around a connection's lock and the work inside it
+# rails/rails 7e7389cdaaad: the masks around a connection's lock and the work inside it
 check active_record/interrupt Masks masks                                       pass
 check active_record/interrupt Masks monitor_wait                                pass
 # replays: before rails/rails#60644 on the owner's check, and #60654 on ThreadMonitor
@@ -198,6 +198,15 @@ check active_record/interrupt Masks monitor_blocking                            
 # open: an application's own :never around reconnect! or the cache's pool
 check active_record/interrupt Masks guarded_reconnect                           violation MaskNotWeakened
 check active_record/interrupt Masks guarded_cache                               violation MaskNotWeakened
+# inherit the caller's mask; omit the fallback, move a flag, or mask the whole block
+check active_record/interrupt Masks inherit_reconnect                           pass
+check active_record/interrupt Masks inherit_cache                               pass
+check active_record/interrupt Masks reconnect_bare                              violation TransactionsRestored
+check active_record/interrupt Masks reconnect_slow                              violation Prompt
+check active_record/interrupt Masks cache_bare                                  violation CacheReturned
+check active_record/interrupt Masks cache_late                                  violation CacheReturned
+check active_record/interrupt Masks cache_double                                violation CacheReturned
+check active_record/interrupt Masks cache_slow                                  violation Prompt
 # where an interrupt can abandon a query: the code as it is
 check active_record/interrupt Interrupt main                                    pass
 check active_record/interrupt Interrupt main_lost_connection                    pass

@@ -1,11 +1,11 @@
 ------------------------------- MODULE Masks --------------------------------
 (* The interrupt model at the granularity of Thread.handle_interrupt, rails/rails
-   cdd145228daa. Refine the calls of Interrupt.tla without crossing every step
+   7e7389cdaaad. Refine the calls of Interrupt.tla without crossing every step
    of the server with every instruction of synchronize. Start with a live
-   socket. No server failure or synchronous error. Each thread can receive
+   socket. A block may fail synchronously. Each thread can receive
    one Thread#raise; the sender and the delivery are separate steps. *)
 EXTENDS Naturals, Sequences
-CONSTANTS Paths, Locks, Fix60644, Fix60654
+CONSTANTS Paths, Locks, Fix60644, Fix60654, FixKeep, FixWith
 VARIABLES path, lock, th, inside, mutex, owner, count, removed, connected
 vars == <<path, lock, th, inside, mutex, owner, count, removed, connected>>
 db == <<removed, connected>>
@@ -21,12 +21,15 @@ Guard(todo) == [Frame("guard", todo) EXCEPT !.mask = "caller"]
 Start(p) == CASE p = "bulk" -> Frame("request", <<"throw">>)
               [] p = "wait" -> Frame("request", <<"query">>)
               [] p = "guardedWait" -> Guard(<<"query">>)
+              [] p = "plain" -> Frame("request", <<"noRestore">>)
+              [] p = "with" -> Frame("request", <<"cache">>)
               [] p = "connect" -> Frame("request", <<"reconnect">>)
               [] p \in {"throw", "transaction", "query"} -> Frame("request", <<p>>)
               [] OTHER -> Guard(<<p>>)
 Init == /\ path \in Paths /\ lock \in Locks
         /\ th = [t \in Threads |-> [stk |-> <<Frame("return", <<>>), Start(path)>>, sent |-> FALSE, pending |-> FALSE,
-                                    raised |-> FALSE, weakened |-> FALSE, interruptedWait |-> FALSE]]
+                                    raised |-> FALSE, weakened |-> FALSE, interruptedWait |-> FALSE,
+                                    original |-> TRUE, needs |-> FALSE, failed |-> FALSE, borrowed |-> 0]]
         /\ inside = <<0, 0>> /\ mutex = 0 /\ owner = 0 /\ count = 0
         /\ removed = FALSE /\ connected = TRUE
 
@@ -53,9 +56,18 @@ Send(t) == /\ ~th[t].sent
 \* synchronize still runs, including when :never ends with an exception.
 \* A raise in cleanup itself takes the rescue Exception path. Its first
 \* statement installs the fallback mask; re-raise after finishing cleanup.
+
+Repair(t) == Mask(t, "repair", IF FixKeep = "old" THEN "never" ELSE "inherit")
+ReturnCache(t) == Mask(t, "checkin", IF FixWith = "old" THEN "never" ELSE "inherit")
 Raise(t) ==
   LET f == Top(t)
-      unwind == CASE f.pc \in {"test", "clear"} ->
+      unwind == CASE f.m = "keep" /\ f.pc = "body" -> Repair(t)
+                  [] f.pc = "repair" -> IF FixKeep = "bare" THEN Pop(t) ELSE Mask(t, "putBack", "never")
+                  [] f.m = "keep" /\ f.pc = "returned" /\ FixKeep = "inherit" -> Mask(t, "putBack", "never")
+                  [] f.m = "cache" /\ f.pc = "body" -> ReturnCache(t)
+                  [] f.pc = "checkin" -> IF FixWith = "bare" THEN Pop(t) ELSE Mask(t, "ifHeld", "never")
+                  [] f.m = "cache" /\ f.pc = "returned" -> Mask(t, "ifHeld", "never")
+                  [] f.pc \in {"test", "clear"} ->
                        IF Fix60644 = "bare" THEN Pop(t) ELSE Mask(t, "test", "never")
                   [] f.pc = "exit" -> IF Fix60654 = "bare" THEN Pop(t) ELSE Mask(t, "exitIf", "never")
                   [] f.m = "monitor" /\ f.pc = "returned" -> Mask(t, "exitIf", "never")
@@ -63,6 +75,7 @@ Raise(t) ==
                   [] f.m \in {"check", "replacement"} -> Go(t, "test")
                   [] OTHER -> Pop(t)
   IN /\ th' = [th EXCEPT ![t].pending = FALSE, ![t].raised = TRUE, ![t].stk = unwind,
+                         ![t].failed = (@ \/ (f.m = "keep" /\ f.pc = "body")),
                          ![t].weakened = (\E i \in Active(t) : S(t)[i].mask = "caller"),
                          ![t].interruptedWait = Waiting(t)]
      /\ UNCHANGED <<locks, db>>
@@ -88,10 +101,13 @@ Call(t, op) ==
     [] op = "super" -> Sync(t, "check", <<"reset">>)
     [] op \in {"checkin", "replacement"} -> Sync(t, IF op = "replacement" THEN op ELSE "check", <<"expire">>)
     [] op = "query" -> Sync(t, "check", <<"work">>)
+    [] op = "noRestore" -> Sync(t, "check", <<"reopen", "configure">>)
     [] op = "reconnect" -> Sync(t, "check", <<"keep">>)
-    [] op = "keep" -> [Frame("keep", <<"immediate">>) EXCEPT !.mask = "never"]
-    [] op = "cache" -> [Frame("cache", <<"checkout", "immediate">>) EXCEPT !.mask = "never"]
-    [] op = "immediate" -> [Frame("yield", <<"work">>) EXCEPT !.mask = "immediate"]
+    [] op = "keep" -> [Frame("keep", <<"reopen", "resetManager", "configure", "restoreManager", "subscriber">>)
+                       EXCEPT !.pc = "save"]
+    [] op = "subscriber" -> Frame("subscriber", <<"query">>)
+    [] op = "cache" -> [Frame("cache", IF Frames(t, "cache") = {} THEN <<"work", "cache">> ELSE <<"work">>)
+                        EXCEPT !.pc = "enterCache"]
     [] OTHER -> Frame(op, <<>>)
 
 Body(t, f) ==
@@ -99,15 +115,62 @@ Body(t, f) ==
        THEN LET done == CASE f.m = "monitor" -> IF Fix60654 = "old" THEN Mask(t, "exitIf", "never") ELSE Go(t, "exit")
                           [] f.m \in {"check", "replacement"} ->
                                IF Fix60644 = "old" THEN Mask(t, "test", "never") ELSE Go(t, "test")
-                          [] f.m = "keep" /\ th[t].raised -> Go(t, "restore")
-                          [] f.m = "cache" -> Go(t, "checkinCache")
+                          [] f.m = "keep" -> IF th[t].raised THEN Repair(t) ELSE Mask(t, "completed", "inherit")
+                          [] f.m = "cache" -> ReturnCache(t)
                           [] OTHER -> Pop(t)
-            IN /\ Stack(t, done)
+            IN /\ th' = [th EXCEPT ![t].stk = done,
+                                   ![t].failed = (@ \/ (f.m = "keep" /\ th[t].raised)),
+                                   ![t].original = IF th[t].raised THEN @
+                                                  ELSE CASE f.m = "resetManager" -> FALSE
+                                                         [] f.m = "restoreManager" -> TRUE
+                                                         [] OTHER -> @]
                /\ removed' = (removed \/ (~th[t].raised /\ f.m = "remove"))
                /\ connected' = (connected /\ (th[t].raised \/ f.m # "close"))
        ELSE /\ Stack(t, Append(Set(t, [f EXCEPT !.todo = Tail(@)]), Call(t, Head(f.todo))))
             /\ UNCHANGED db
   /\ UNCHANGED locks
+
+\* A synchronous exception leaves a Thread#raise available for cleanup.
+\* disconnect! can replace the manager even if configure had not done so.
+Fail(t, f) == /\ f.m \in {"reopen", "configure", "subscriber", "work"}
+              /\ Frames(t, "keep") \cup Frames(t, "cache") # {}
+              /\ ~th[t].raised
+              /\ th' = [th EXCEPT ![t].raised = TRUE, ![t].stk = Pop(t),
+                                   ![t].original = IF Frames(t, "keep") # {} THEN FALSE ELSE @]
+              /\ UNCHANGED <<locks, db>>
+
+BlockMask(fix) == CASE fix = "old" -> "immediate"
+                    [] fix = "slow" -> "never"
+                    [] OTHER -> "inherit"
+
+\* keep_transactions_on_failure: take the snapshot before the begin.
+\* An interrupt after completed = true no longer makes the yield a failure.
+Keep(t, f) ==
+  /\ CASE f.pc = "save" -> Stack(t, Mask(t, "begin", IF FixKeep = "old" THEN "never" ELSE "inherit"))
+       [] f.pc = "begin" -> Stack(t, Mask(t, "body", BlockMask(FixKeep)))
+       [] f.pc = "completed" -> Stack(t, Pop(t))
+       [] f.pc = "repair" -> Stack(t, Mask(t, "putBack", "never"))
+       [] f.pc = "putBack" -> th' = [th EXCEPT ![t].original = TRUE, ![t].stk = Go(t, "flag")]
+       [] f.pc = "flag" -> th' = [th EXCEPT ![t].needs = TRUE, ![t].stk = Mask(t, "returned", "inherit")]
+       [] f.pc = "returned" -> Stack(t, Pop(t))
+  /\ UNCHANGED <<locks, db>>
+
+\* with (also then): one nested checkout of the same thread-local lease.
+\* Disarm before checkin: neither an exception on mask exit nor an error
+\* from checkin itself should call it a second time.
+Cache(t, f) ==
+  /\ CASE f.pc = "enterCache" -> Stack(t, Mask(t, "checkout", "never"))
+       [] f.pc = "checkout" ->
+            \/ th' = [th EXCEPT ![t].borrowed = @ + 1,
+                                ![t].stk = Mask(t, "acquired", IF FixWith = "late" THEN "inherit" ELSE "never")]
+            \/ th' = [th EXCEPT ![t].raised = TRUE, ![t].stk = IF FixWith = "old" THEN Pop(t) ELSE ReturnCache(t)]
+       [] f.pc = "acquired" -> Stack(t, Set(t, [f EXCEPT !.entered = TRUE, !.pc = "body", !.mask = BlockMask(FixWith)]))
+       [] f.pc = "checkin" -> Stack(t, Mask(t, "ifHeld", "never"))
+       [] f.pc = "ifHeld" -> Stack(t, IF f.entered THEN Go(t, "disarm") ELSE Pop(t))
+       [] f.pc = "disarm" -> Stack(t, Set(t, [f EXCEPT !.entered = (FixWith = "double"), !.pc = "release"]))
+       [] f.pc = "release" -> th' = [th EXCEPT ![t].borrowed = @ - 1, ![t].stk = Mask(t, "returned", "inherit")]
+       [] f.pc = "returned" -> Stack(t, Pop(t))
+  /\ UNCHANGED <<locks, db>>
 
 \* ConcurrentUseCheck#synchronize: no mutex. Separate the equal? call from
 \* the assignment, so a raise in the ensure can strand the marker.
@@ -156,12 +219,21 @@ Next == /\ UNCHANGED <<path, lock>>
              /\ \/ Send(t)
                 \/ IF th[t].pending /\ Deliverable(t) THEN Raise(t)
                    ELSE LET f == Top(t)
-                        IN CASE f.pc = "body" -> Body(t, f)
-                             [] f.pc \in {"restore", "checkinCache"} -> Stack(t, Pop(t)) /\ UNCHANGED <<locks, db>>
+                        IN CASE f.pc = "body" -> Body(t, f) \/ Fail(t, f)
+                             [] f.m = "keep" -> Keep(t, f)
+                             [] f.m = "cache" -> Cache(t, f)
                              [] f.m = "monitor" -> Monitor(t, f)
                              [] OTHER -> Check(t, f)
 Spec == Init /\ [][Next]_vars
-Delivered == \A t \in Threads : S(t) = <<>> /\ th[t].sent => th[t].raised
+Delivered == \A t \in Threads : S(t) = <<>> /\ th[t].sent => th[t].raised /\ ~th[t].pending
+TransactionsRestored == \A t \in Threads :
+  Frames(t, "keep") = {} => th[t].original /\ (th[t].failed => th[t].needs)
+CacheReturned == \A t \in Threads :
+  /\ th[t].borrowed \in 0..2
+  /\ Frames(t, "cache") = {} => th[t].borrowed = 0
+Prompt == \A t \in Threads :
+  path \in {"connect", "plain", "with"} /\ S(t) # <<>> /\ Top(t).m \in {"reopen", "configure", "subscriber", "work"}
+    => Deliverable(t)
 MaskNotWeakened == \A t \in Threads : ~th[t].weakened
 InsideCleared == \A t \in Threads, m \in {"check", "replacement"} :
                    Frames(t, m) = {} => inside[Conn(m)] # t
