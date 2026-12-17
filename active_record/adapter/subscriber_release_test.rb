@@ -1,12 +1,12 @@
 # frozen_string_literal: true
 
-# subscriber_release.cfg, ReleaseReachesSavepoint. Run as in subscriber_restore_test.rb.
-# On 0f7a4a12049b the subscriber fails on the last SAVEPOINT of a restore.
-# verify! marks the connection verified despite @needs_reconnect. Rolling
-# back the unmaterialized inner block takes the only dirty transaction off
-# the stack. The next commit skips verification and pops before reconnecting.
-# SQLite rejects RELEASE SAVEPOINT on the new connection. Passes with
-# designs/verify.diff (verify_restore.cfg).
+# before_60673.cfg, ReleaseReachesSavepoint. Run as in subscriber_restore_test.rb.
+# A subscriber loses the connection during restore. verify! marks the
+# connection verified despite @needs_reconnect. After the only dirty block
+# rolls back, the next commit skips verification and pops before reconnecting.
+# Passes on #60673 (8fc27e1a5a2); fails on its first parent ca1c06298ac.
+# SQLite reports a missing savepoint; the rollback after the failed release
+# reports the same error.
 require "cases/helper"
 
 class SubscriberReleaseTest < ActiveRecord::TestCase

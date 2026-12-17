@@ -3,8 +3,8 @@
 # restart_double_begin.cfg, TxAgreement. Run on SQLite as in restart_reconnect_test.rb.
 # The ROLLBACK reconnects and neither attempt at restoring the BEGIN
 # succeeds. A restart must not send a BEGIN of its own as well as the
-# one the next reconnect resumes. Fails on 0f7a4a12049b and on
-# 6107535d87e (#60655), passes on c845dd035ab.
+# one the next reconnect resumes. Passes on #60655 (d3b65de9600); fails
+# on its first parent 8fc27e1a5a2 with InstrumentationNotStartedError.
 require "cases/helper"
 
 class RestartPendingTest < ActiveRecord::TestCase

@@ -1,14 +1,11 @@
 # frozen_string_literal: true
 
-# Replays on the real adapter the trace TLC finds for NoAutocommit
-# (subscriber_eager_autocommits.cfg). Copy into activerecord/test/cases/ of a
-# rails/rails checkout and run:
+# Replays NoAutocommit (before_60655_eager.cfg). Copy into
+# activerecord/test/cases/ of a rails/rails checkout and run:
 #
 #   cd activerecord && bin/test test/cases/subscriber_eager_test.rb
 #
-# The assertions describe the behaviour a fix would give. The finding is
-# open: the test fails on bdc5ca54357d, the merge of
-# https://github.com/rails/rails/pull/60625, and on the commits before it.
+# Passes on #60655 (d3b65de9600); fails on its first parent 8fc27e1a5a2.
 require "cases/helper"
 
 class SubscriberEagerTest < ActiveRecord::TestCase

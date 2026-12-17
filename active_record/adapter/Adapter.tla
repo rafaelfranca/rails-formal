@@ -143,27 +143,23 @@
    Closed              the adapter may know a lost connection is closed
    RollbackRetries     ROLLBACK with allow_retry and without materializing,
                        as on SQLite, instead of the PostgreSQL and MySQL path
-   VerifyResult        "mark": verify! sets @verified and @last_activity.
-                       "keep": preserve a subscriber's connection failure.
-                       "recent": preserve only @verified (mutation)
+   VerifyResult        #60673 ("keep"): preserve a subscriber's connection failure.
+                       "mark" sets @verified and @last_activity as before;
+                       "recent" preserves only @verified (mutation)
    Records             follow a successful write of a restart subscriber
 
-   Designs, off on main. rails/rails#60655 at 6107535d87e uses "guard",
-   "real", "incomplete" and RestoreRaises. With 3e5d61db762: "guard",
-   "ensure", "resume" and no RestoreRaises.
+   #60655, with "none" (or FALSE) for replays and other values for mutations.
    EagerOnStack        "guard": push before materializing, under the guard;
                        "double" omits the second materialized? test
-   RestartEvents       "real": finish a real restart after the pop. "ensure":
-                       also a savepoint's, and let finish subscribers raise.
+   RestartEvents       "ensure": finish a real or savepoint restart after the
+                       pop; start the next event even if the subscriber raised.
                        "no_ensure" omits the start on that exception
-   RestartBegin        "pr": unmaterialize for the replacement BEGIN;
-                       "incomplete": invalidate on failure and finish the
-                       event; "resume": also defer to a pending restore
+   RestartBegin        "resume": defer to a pending restore, or unmaterialize
+                       for the replacement BEGIN. On failure, invalidate and
+                       finish incomplete. "incomplete" omits the pending
+                       restore check; "pr" also omits invalidation and finish
    RecordsEnsure       rollback_records in an ensure after finish_rollback,
                        so a raising restart subscriber does not skip it
-   RestoreRaises       raise_if_aborted at the end of restore_transactions;
-                       keep the manager without setting @needs_reconnect on
-                       TransactionAborted in keep_transactions_on_failure
 
    The others choose the environment. With Rescues the application may
    rescue the connection error of a call inside the transaction blocks it is in,
@@ -186,7 +182,7 @@ CONSTANTS Retries, MaxFaults, MaxTx, Fix59567, RestoreResumes, KeepTxOnRetry,
           AbortsTransaction, AbortedNotRestorable, Subscribers, RestartSupport,
           FinishesAfterChain, RaisesAfterBegins, RaisesBeforeSend,
           RetryChecksRestorable, RaisesWithoutConnection, Closed, RollbackRetries,
-          VerifyResult, Records, RecordsEnsure, EagerOnStack, RestartEvents, RestartBegin, RestoreRaises,
+          VerifyResult, Records, RecordsEnsure, EagerOnStack, RestartEvents, RestartBegin,
           Rescues, CommitQueries, Eager, Timed, Deadline, MaxClock, DepthBound, ConnectBound, DeadlineBound
 
 VARIABLES stack,    \* the call stack, the running method last
@@ -230,7 +226,7 @@ ASSUME RaisesBeforeSend => AbortsTransaction
 ASSUME EagerOnStack \in {"none", "guard", "double"}
 ASSUME RestartBegin \in {"none", "pr", "incomplete", "resume"}
 ASSUME VerifyResult \in {"mark", "keep", "recent"}
-ASSUME RestartEvents \in {"none", "real", "ensure", "no_ensure"}
+ASSUME RestartEvents \in {"none", "ensure", "no_ensure"}
 
 srv == <<srvTx, srvSp>>
 app == <<appTx, appSp>>
@@ -707,9 +703,7 @@ RLoop ==
          skip == SetTop([Top EXCEPT !.i = i + 1]) /\ UNCHANGED <<exc, tms>>
      IN IF i > Len(Txs(m))
           THEN /\ tms' = Unguarded(Top)
-               /\ IF RestoreRaises /\ Aborted(m)
-                    THEN exc' = "aborted" /\ UNCHANGED stack
-                    ELSE SetTop([Top EXCEPT !.pc = "finish"]) /\ UNCHANGED exc
+               /\ SetTop([Top EXCEPT !.pc = "finish"]) /\ UNCHANGED exc
         ELSE IF t.kind = "restart"
           \* #60312 makes its restore! a no-op. Before, materialized? was its
           \* parent's, its own instrumenter never started, and incomplete! raised
@@ -769,7 +763,7 @@ RRescue ==
             /\ tms' = Unguarded(Top)
             /\ UNCHANGED <<result, ad, srv>>
        ELSE /\ LET keeps == KeepTxOnFailure /\ Top.restore
-               IN /\ ad' = [ad EXCEPT !.raw = "nil", !.verified = FALSE, !.needs = keeps /\ ~(RestoreRaises /\ exc = "aborted"),
+               IN /\ ad' = [ad EXCEPT !.raw = "nil", !.verified = FALSE, !.needs = keeps,
                                       !.recent = FALSE, !.configuring = Top.saved]
                   /\ tms' = IF keeps THEN Unguarded(Top) ELSE Append(Unguarded(Top), EmptyTm)
                   /\ cur' = IF keeps THEN Top.keep ELSE Len(tms) + 1
@@ -859,19 +853,18 @@ AppBeginAborted ==
   /\ UNCHANGED <<stack, exc, ad, tms, cur, srv, app, env, history>>
 
 \* begin_transaction(_lazy: false): materialize! at once, and push when it
-\* did not raise. Left out on main: an eager transaction that restarts a parent which
-\* is not materialized. Its materialize! is the parent's. For a real
-\* transaction that sends BEGIN. For a savepoint, begin_savepoint_transaction
-\* materializes that same savepoint first, and it raises as in
-\* before_60330, unless BareSavepoint. Nothing in rails/rails begins one.
+\* did not raise. Before #60655, an eager child that restarts a lazy parent
+\* is left out: materialize! delegates to the parent. For a savepoint parent,
+\* begin_savepoint_transaction then materializes that same savepoint first
+\* and raises as in before_60330, unless BareSavepoint.
 AppBeginEager ==
   /\ Eager /\ Idle /\ Len(Txs(cur)) < MaxTx /\ appTx = Len(Txs(cur))
   /\ \E j \in BOOLEAN :
        LET ts == Txs(cur)  n == Len(ts)
            kind == IF n = 0 THEN "real"
                    ELSE IF Restartable(ts[n]) THEN "restart" ELSE "savepoint"
-       \* Left out with the designs: a parent whose restore is still pending
-       \* (@restoring), whose BEGIN the eager restart's own BEGIN would resume.
+       \* Left out: a parent whose restore is still pending (@restoring),
+       \* whose BEGIN the eager restart's own BEGIN would resume.
        IN /\ (kind = "restart" /\ EagerOnStack = "none") => Mat(cur, n)
           /\ kind = "restart" => ~Txs(cur)[Owner(cur, n)].pending
           /\ StartCall([Blank EXCEPT !.m = "eager", !.kind = kind, !.j = j])
@@ -1165,17 +1158,16 @@ XStart ==
 \* - without it: the :restart event, rollback_db_transaction, which rescues
 \*   a connection error (XRollbackRescued), and materialize!, a BEGIN and the
 \*   start event.
-\* #60655 returns true from RealTransaction#restart, not SavepointTransaction's
-\* (query_command returns nil). Only the former gets finish_restart after
-\* rollback_transaction's pop. The follow-up returns true for both.
-Pops(level) == RestartEvents \in {"ensure", "no_ensure"} \/ (RestartEvents = "real" /\ level = 1)
-Events(level) == IF Pops(level) THEN <<"pop", "fin", "st">> ELSE <<"fin", "st">>
+\* #60655 returns true after a successful restart of either kind of parent,
+\* and finishes its events after rollback_transaction's pop.
+Pops == RestartEvents # "none"
+Events == IF Pops THEN <<"pop", "fin", "st">> ELSE <<"fin", "st">>
 RestartSteps(level) ==
-  IF level > 1 THEN IF Pops(level) THEN <<"rstx">> \o Events(level) ELSE <<"fin", "st", "rstx">>
+  IF level > 1 THEN IF Pops THEN <<"rstx">> \o Events ELSE <<"fin", "st", "rstx">>
   ELSE IF ~RestartSupport THEN
-    IF RestartBegin # "none" THEN <<"rollback", "unmat", "begin", "mat">> \o Events(level)
+    IF RestartBegin # "none" THEN <<"rollback", "unmat", "begin", "mat">> \o Events
     ELSE <<"fin", "rollback", "begin", "st">>
-  ELSE IF FinishesAfterChain THEN <<"chain">> \o Events(level)
+  ELSE IF FinishesAfterChain THEN <<"chain">> \o Events
   ELSE <<"fin", "st", "chain">>
 Level(m) == Len(SelectSeq(Txs(m), LAMBDA x : x.kind # "restart"))
 Popped(m) == [tms EXCEPT ![m].txs = SubSeq(@, 1, Len(@) - 1)]
