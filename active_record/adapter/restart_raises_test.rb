@@ -2,8 +2,8 @@
 
 # RestartPaired: a raising finish subscriber must not leave a parent
 # without its next event. restart_unpaired.cfg is the mutation. Run as in
-# restart_subscriber_test.rb. Fails on 0f7a4a12049b and 6107535d87e with
-# InstrumentationNotStartedError, passes on 3e5d61db762 and c845dd035ab.
+# restart_subscriber_test.rb. Passes on #60655 (d3b65de9600); fails on its
+# first parent 8fc27e1a5a2 with InstrumentationNotStartedError.
 require "cases/helper"
 
 class RestartRaisesTest < ActiveRecord::TestCase

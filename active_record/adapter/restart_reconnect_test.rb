@@ -1,15 +1,13 @@
 # frozen_string_literal: true
 
-# Replays on the real adapter the traces TLC finds for InstrumenterStarted
-# (restart_unstarted.cfg and subscriber_restart_unstarted.cfg). Copy into activerecord/test/cases/ of a
-# rails/rails checkout and run:
+# Replays InstrumenterStarted (before_60655_unstarted.cfg) and the same
+# error on an adapter without ROLLBACK AND CHAIN, such as SQLite. Copy
+# into activerecord/test/cases/ of a rails/rails checkout and run:
 #
 #   cd activerecord && bin/test test/cases/restart_reconnect_test.rb
 #
-# The first needs an adapter without ROLLBACK AND CHAIN, as SQLite is. The
-# assertions describe the behaviour a fix would give. Both findings are open:
-# the tests fail on bdc5ca54357d, the merge of
-# https://github.com/rails/rails/pull/60625, and on the commits before it.
+# Both cases pass on #60655 (d3b65de9600) and fail on its first parent
+# 8fc27e1a5a2 with InstrumentationNotStartedError.
 require "cases/helper"
 
 class RestartReconnectTest < ActiveRecord::TestCase

@@ -170,36 +170,29 @@ check active_record/adapter Adapter before_60658_autocommits      violation NoAu
 check active_record/adapter Adapter before_60658_drops            violation TxKept
 check active_record/adapter Adapter subscribers_restore             pass
 check active_record/adapter Adapter subscribers_restore_nil         violation NoInternalError
-# open: a RELEASE after a restore, an eager start, and restarts
-check active_record/adapter Adapter subscriber_release              violation ReleaseReachesSavepoint
-check active_record/adapter Adapter verify_recent                   violation ReleaseReachesSavepoint
-check active_record/adapter Adapter verify_restore                  pass
-check active_record/adapter Adapter subscriber_restart_write        violation RestartKeepsWrite
-check active_record/adapter Adapter subscriber_restart_record       violation RecordOnParent
-check active_record/adapter Adapter subscriber_eager_autocommits   violation NoAutocommit
-check active_record/adapter Adapter subscriber_restart_unstarted   violation InstrumenterStarted
-check active_record/adapter Adapter restart_unstarted              violation InstrumenterStarted
-# as rails/rails#60625 leaves it: without ROLLBACK AND CHAIN the :restart event is before the ROLLBACK
-check active_record/adapter Adapter subscriber_restart_no_restart  violation NoAutocommit
-# rails/rails#60655 at 6107535d87e, alone, then with #60658
-check active_record/adapter Adapter pr_60655                       violation TxKept
-check active_record/adapter Adapter pr_60655_restore               pass
-check active_record/adapter Adapter pr_60655_savepoint             violation RestartKeepsWrite
-# eager begin and restart designs, and mutations of their guards
-check active_record/adapter Adapter eager_double_begin             violation NoInternalError
-check active_record/adapter Adapter restart_double_begin           violation TxAgreement
-check active_record/adapter Adapter restart_unpaired               violation RestartPaired
-check active_record/adapter Adapter restart_records_skipped        violation RecordsRolledBack
-check active_record/adapter Adapter restart_unmaterialized         violation Materializes
-check active_record/adapter Adapter restart_failed_begin           violation NoAutocommit
-check active_record/adapter Adapter eager_on_stack                 pass
+# #60673 and #60655 on main: restore, eager begin and restart variants
+check active_record/adapter Adapter restore_subscriber_three_levels pass
 check active_record/adapter Adapter restart_chain                  pass
 check active_record/adapter Adapter restart_split                  pass
 check active_record/adapter Adapter restart_sqlite                 pass
 check active_record/adapter Adapter restart_chain_three_levels     pass
 check active_record/adapter Adapter restart_split_three_levels     pass
 check active_record/adapter Adapter restart_no_subscribers         pass
-# rails/rails#60608 at 464fefac0d6, before restorable? looked at aborted?: a reconnect restores an aborted transaction
+# fixed subscriber and restart bugs, replayed
+check active_record/adapter Adapter before_60673                    violation ReleaseReachesSavepoint
+check active_record/adapter Adapter before_60655_eager              violation NoAutocommit
+check active_record/adapter Adapter before_60655_unstarted          violation InstrumenterStarted
+check active_record/adapter Adapter before_60655_write              violation RestartKeepsWrite
+check active_record/adapter Adapter before_60655_record             violation RecordOnParent
+# mutations of the merged fixes
+check active_record/adapter Adapter verify_recent                   violation ReleaseReachesSavepoint
+check active_record/adapter Adapter eager_double_begin             violation NoInternalError
+check active_record/adapter Adapter restart_failed_begin           violation NoAutocommit
+check active_record/adapter Adapter restart_double_begin           violation TxAgreement
+check active_record/adapter Adapter restart_unpaired               violation RestartPaired
+check active_record/adapter Adapter restart_records_skipped        violation RecordsRolledBack
+check active_record/adapter Adapter restart_unmaterialized         violation Materializes
+# the first version of #60608
 check active_record/adapter Adapter deadlock_60608_restores         violation NoTransactionLeft
 check active_record/adapter Adapter deadlock_60608_restores_aborted violation AbortedIsRolledBack
 
