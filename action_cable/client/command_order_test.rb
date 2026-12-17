@@ -2,7 +2,8 @@
 
 # Replays on the real Server::Socket and Connection::Subscriptions the traces
 # TLC finds for NoGhost in before_59371.cfg and for NoLostChannel in
-# before_59371_duplicate.cfg. Copy this file into
+# before_59371_duplicate.cfg, and the response order behind NoServerOnly
+# in before_59371_rejection.cfg. Copy this file into
 # actioncable/test/server/ of a rails/rails checkout and run:
 #
 #   cd actioncable && bin/test test/server/command_order_test.rb
@@ -62,6 +63,28 @@ class CommandOrderTest < ActionCable::TestCase
     end
   end
 
+  class RejectOnceChannel < ActionCable::Channel::Base
+    cattr_accessor :rejecting, :release, :responses
+
+    def subscribed
+      reject unless rejecting.set?
+    end
+
+    private
+      def transmit_subscription_rejection
+        # remove_subscription has deleted us. A retry can now get in.
+        rejecting.set
+        release.wait(5)
+        super
+        responses << :rejection
+      end
+
+      def transmit_subscription_confirmation
+        super
+        responses << :confirmation
+      end
+  end
+
   setup do
     @server = TestServer.new
     @server.config.allowed_request_origins = %w( http://rubyonrails.com )
@@ -117,6 +140,27 @@ class CommandOrderTest < ActionCable::TestCase
 
     assert_equal [ identifier ], socket.connection.send(:subscriptions).identifiers
     assert_equal 1, SlowToBuildChannel.subscribes.value, "two channels ran `subscribed`, and the connection has one"
+  end
+
+  test "a rejection is sent before the confirmation of a retry" do
+    RejectOnceChannel.rejecting = Concurrent::Event.new
+    RejectOnceChannel.release = Concurrent::Event.new
+    RejectOnceChannel.responses = Concurrent::Array.new
+    identifier = { channel: RejectOnceChannel.name }.to_json
+    subscribe = { command: "subscribe", identifier: identifier }.to_json
+    socket = open_socket
+    socket.process
+    wait_until_idle
+
+    socket.receive(subscribe)
+    assert RejectOnceChannel.rejecting.wait(5), "the first subscribe did not reject"
+    socket.receive(subscribe)
+    sleep 0.3 # before #59371 the retry can confirm now
+    RejectOnceChannel.release.set
+    wait_until_idle
+
+    assert_equal [ identifier ], socket.connection.send(:subscriptions).identifiers
+    assert_equal [:rejection, :confirmation], RejectOnceChannel.responses
   end
 
   private
