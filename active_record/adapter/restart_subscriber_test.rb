@@ -6,8 +6,11 @@
 #
 #   cd activerecord && bin/test test/cases/restart_subscriber_test.rb
 #
-# The assertions describe what a fix would give. On 0f7a4a12049b, the merge
-# of #60658, the subscriber runs while the rolled-back child is still current.
+# subscriber_restart_write.cfg (RestartKeepsWrite), subscriber_restart_record.cfg
+# (RecordOnParent) and pr_60655_savepoint.cfg. All three fail on 0f7a4a12049b,
+# the merge of #60658, where the subscriber runs while the rolled-back child is
+# still current. On 6107535d87e the savepoint case still fails. All pass on
+# c845dd035ab.
 require "cases/helper"
 require "minitest/mock"
 

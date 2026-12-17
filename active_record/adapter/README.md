@@ -6,7 +6,7 @@ This model has no concurrency. One thread runs one call at a time, and what TLC 
 
 ## Findings
 
-Twelve findings of this model are fixed, and six are open on current main: each needs a subscriber of the transaction notifications that runs a statement, or a restart on an adapter without `ROLLBACK AND CHAIN`. See [Open findings](#open-findings). It also replays #59567, which a user reported, three fixes for findings of the interrupt model, where they show without an interrupt, and [#60608](https://github.com/rails/rails/pull/60608) with [#60625](https://github.com/rails/rails/pull/60625), the fix of a bug a user reported and its follow-up, which were checked here while they were open.
+Twelve findings of this model are fixed, and seven are open on current main: each needs a subscriber of the transaction notifications that runs a statement or raises, or a restart on an adapter without `ROLLBACK AND CHAIN`. See [Open findings](#open-findings). It also replays #59567, which a user reported, three fixes for findings of the interrupt model, where they show without an interrupt, and [#60608](https://github.com/rails/rails/pull/60608) with [#60625](https://github.com/rails/rails/pull/60625), the fix of a bug a user reported and its follow-up, which were checked here while they were open.
 
 | Finding | Configuration | Fix | Ruby test | Fails on |
 |---|---|---|---|---|
@@ -374,7 +374,7 @@ With three nested transactions, run with manyan on `0f7a4a12049b`:
 | `before_60625_start` | #60625, `deadlock` with a subscriber of `"start"` and `raise_if_aborted` only before the `BEGIN`s, `NoAutocommit` only | violated in 31 states |
 | `before_60658_autocommits` | #60658: `deadlock` with one transaction, which keeps `before_60658_drops` out of it, and a subscriber of `"restore"`, `NoAutocommit` only | violated in 50 states |
 | `before_60658_drops` | #60658: `rescues`, with no deadlock, and a subscriber of `"restore"`, `TxKept` only | violated in 68 states |
-| `before_60658_nil` | #60658 with just the nil guard removed: `subscribers_restore` without `Closed`, `NoInternalError` only | violated in 70 states |
+| `subscribers_restore_nil` | #60658 with just the nil guard removed: `subscribers_restore` without `Closed`, `NoInternalError` only | violated in 70 states |
 | `deadlock_60608_restores` | the first version of #60608, `464fefac0d6`, where `restorable?` does not look at `aborted?`: `NoTransactionLeft` only | violated in 57 states |
 | `deadlock_60608_restores_aborted` | the same, `AbortedIsRolledBack` only | violated in 49 states |
 
@@ -391,18 +391,18 @@ With three nested transactions, run with manyan on `0f7a4a12049b`:
 | `verify_restore` | `subscriber_release` with `VerifyResult = "keep"`, properties of `subscribers` | holds, 294,726 states |
 | `verify_recent` | the same with `"recent"`, `ReleaseReachesSavepoint` only | violated in 100 states |
 | `pr_60655` | [#60655](https://github.com/rails/rails/pull/60655) at `6107535d87e` without #60658: `TxKept` | violated in 63 states |
-| `pr_60655_restore` | the same on #60658: `EagerOnStack = "guard"`, `RestartEvents = "real"`, `RestartBegin = "incomplete"`, `RestoreRaises` | holds, 163,765 states |
+| `pr_60655_restore` | the same on #60658: `EagerOnStack = "guard"`, `RestartEvents = "real"`, `RestartBegin = "incomplete"`, `RestoreRaises` | holds, 181,777 states |
 | `pr_60655_savepoint` | the same with a third level and no dropped round trips: `RestartKeepsWrite` | violated in 74 states |
 | `eager_on_stack` | only the eager change, `subscribers_restore` with `Eager` | holds, 160,131 states |
-| `restart_chain`, `restart_split` | #60655 as pushed, `c845dd035ab`: the eager change, `RestartEvents = "ensure"`, `RestartBegin = "resume"`, `RecordsEnsure`, without `RestoreRaises`, with and without a chain | hold, 165,490 and 179,377 states |
-| `restart_no_subscribers` | `restart_split` with no subscriber | holds, 110,200 states |
-| `restart_sqlite` | `restart_split` with `RollbackRetries` | holds, 170,719 states |
-| `restart_chain_three_levels`, `restart_split_three_levels` | the same as `restart_chain` and `restart_split` with three levels and two drops, with `VerifyResult = "keep"` and, without a chain, `MaterializesOrInvalid` for `Materializes` | hold, 514,947 and 517,690 states |
+| `restart_chain`, `restart_split` | #60655 as pushed, `c845dd035ab`: the eager change, `RestartEvents = "ensure"`, `RestartBegin = "resume"`, `RecordsEnsure`, without `RestoreRaises`, with and without a chain | hold, 183,762 and 197,775 states |
+| `restart_no_subscribers` | `restart_split` with no subscriber | holds, 116,336 states |
+| `restart_sqlite` | `restart_split` with `RollbackRetries` | holds, 178,554 states |
+| `restart_chain_three_levels`, `restart_split_three_levels` | the same as `restart_chain` and `restart_split` with three levels and two drops, with `VerifyResult = "keep"` and, without a chain, `MaterializesOrInvalid` for `Materializes` | hold, 734,151 and 737,291 states |
 | `eager_double_begin` | `restart_split` with `EagerOnStack = "double"`, `NoInternalError` only | violated in 28 states |
 | `restart_failed_begin` | `restart_split` without invalidation on a failed BEGIN (`"pr"`), `NoAutocommit` only | violated in 54 states |
 | `restart_double_begin` | `restart_sqlite` without the test of `restoring?` (`"incomplete"`), `TxAgreement` only | violated in 78 states |
 | `restart_unpaired` | `restart_chain` without the `ensure` of `finish_restart`, `RestartPaired` only | violated in 36 states |
-| `restart_records_skipped` | `restart_chain` without `RecordsEnsure`, as at `3e5d61db762`, `RecordsRolledBack` only | violated in 39 states |
+| `restart_records_skipped` | `restart_chain` without `RecordsEnsure`, as at `3e5d61db762`, `RecordsRolledBack` only | violated in 45 states |
 | `restart_unmaterialized` | `restart_split_three_levels` with `VerifyResult = "mark"` and `Materializes` itself: a failed replacement `BEGIN` leaves the parent unmaterialized | violated in 43 states |
 
 Unless noted, the restart checks use `subscribers_restore` with `Eager` and `Records`, and check its properties, `InstrumenterStarted`, `RestartKeepsWrite`, `RecordOnParent`, `RestartPaired` and `RecordsRolledBack`. An eager restart of a parent whose restore is still pending is left out. They allow nine frames for the eager begin and nested notifications. With `RollbackRetries` the two statements of a restart can **each** reconnect on entry and on retry, with two attempts per reconnect. `AttemptsBounded` holds with eight, not the usual six: the model reaches seven connects with six dropped round trips.
@@ -628,7 +628,7 @@ sequenceDiagram
   end
 ```
 
-**Without a chain.** Keep the old event open through both round trips. Clear `@materialized` only for the replacement BEGIN, so that a reconnect does not restore the transaction behind its back. If that BEGIN fails, invalidate the parent and restore `@materialized` in ensure: a rescued error must not leave the block free to write without a transaction. If ROLLBACK itself left a restore pending, do not try a replacement BEGIN at all. `restart_pending_test.rb` makes the ROLLBACK and both attempts to restore the parent's BEGIN fail. Without the guard on `restoring?`, SQLite gets two successful BEGINs and raises `cannot start a transaction within a transaction`.
+**Without a chain.** Keep the old event open through both round trips. Clear `@materialized` only for the replacement BEGIN, so that a reconnect does not restore the transaction behind its back. If that BEGIN fails, invalidate the parent, finish its event as `:incomplete` and leave it unmaterialized: a rescued error must not leave the block free to write without a transaction, and nothing may send its BEGIN again. If ROLLBACK itself left a restore pending, do not try a replacement BEGIN at all. `restart_pending_test.rb` makes the ROLLBACK and both attempts to restore the parent's BEGIN fail. Without the guard on `restoring?`, SQLite gets two successful BEGINs and raises `cannot start a transaction within a transaction`.
 
 ```mermaid
 sequenceDiagram
@@ -648,10 +648,10 @@ sequenceDiagram
       T->>T: clear materialized
       T->>S: BEGIN
       alt failed
-        T->>T: invalidate, restore flag, raise
+        T->>T: invalidate, finish incomplete, raise
         M->>M: no more statements or commit
       else succeeded
-        T->>T: restore flag
+        T->>T: materialized again
         M->>M: pop, finish(:restart), start
       end
     end
@@ -660,7 +660,17 @@ sequenceDiagram
 
 The two restart changes belong together: finishing after the pop needs a successful restart to report, including on the two-statement path. At `6107535d87e` #60655 covers eager begin and the real parent's pop. It invalidates after a failed BEGIN and finishes incomplete, but does not guard the pending restore or move the savepoint notifications. Its extra check at the end of `restore_transactions` does not replace #60658: it does nothing for a subscriber that **wrote** before the next SAVEPOINT failed.
 
-The SQLite tests of this directory on `0f7a4a12049b` had six failures and two errors in 29 tests, before the two tests of a raising subscriber. With #60655 alone the savepoint write, pending restore, release and the dropped transactions of a restore still fail. With #60655 and #60658 only the first three fail. With the eager and restart designs on #60658 only `subscriber_release_test.rb` fails. With `designs/verify.diff` too all 29 pass. On its own that change fixes just the release test. With the library diff of `c845dd035ab` on `734da2e653b`, which has #60658, and `designs/verify.diff`, all 33 pass, and so do Rails' `transactions_test.rb` (113), `adapter_test.rb` (108, 19 skipped) and `transaction_instrumentation_test.rb` (23). On MariaDB with trilogy, an eager start (outer and nested) and a restart with a rescued deadlock all leave no row and raise `TransactionAborted` on the next statement. On SQLite with the eager and restart designs, Rails' `transactions_test.rb` (113 tests) and `adapter_test.rb` (108, 19 skipped) pass with Rails' test helper and the local gems, not through `bin/test`.
+The SQLite tests of this directory, 33 in 17 files, on each revision:
+
+| Revision | Files with a failing test |
+|---|---|
+| `0f7a4a12049b`, main with #60658 | `restart_pending`, `restart_raises`, `restart_reconnect`, `restart_records`, `restart_subscriber`, `subscriber_eager`, `subscriber_release` |
+| #60655 at `6107535d87e` | `restart_pending`, `restart_raises`, `restart_records`, `restart_subscriber`, `subscriber_release`, `subscriber_restore` |
+| the same on `0f7a4a12049b` | `restart_pending`, `restart_raises`, `restart_records`, `restart_subscriber`, `subscriber_release` |
+| #60655 at `c845dd035ab` | `subscriber_release`, `subscriber_restore` (the branch does not have #60658) |
+| its library diff on `734da2e653b`, with `designs/verify.diff` | none |
+
+On the last row Rails' `transactions_test.rb` (113), `adapter_test.rb` (108, 19 skipped) and `transaction_instrumentation_test.rb` (23) pass too, run with Rails' test helper on SQLite. On MariaDB with trilogy, an eager start (outer and nested) and a restart with a rescued deadlock all leave no row and raise `TransactionAborted` on the next statement. On SQLite with the eager and restart designs, Rails' `transactions_test.rb` (113 tests) and `adapter_test.rb` (108, 19 skipped) pass with Rails' test helper and the local gems, not through `bin/test`.
 
 ## Replays
 
@@ -1568,7 +1578,7 @@ On MariaDB the same happens with a subscriber that writes and a connection that 
 
 `subscribers_restore` checks both fixes together, with all three notifications. [#60658](https://github.com/rails/rails/pull/60658) checks for an abort after `ensure_connection_ready` in `execute_intent` and `with_raw_connection` (also on retry), and after the `verify` of `commit_transaction`. It retries `reconnect!` only while the transactions can still be restored. `subscriber_restore_test.rb` failed both tests on `17cfd147d6d`, the first parent, and passed both on the merge, three runs each.
 
-There is a third guard. When an aborted restore raises, `disconnect!` leaves no raw connection, and `keep_transactions_on_failure` puts back the aborted transactions. A statement with `materialize_transactions: false` does not raise `TransactionAborted`. It cannot reconnect either. With only the first two changes, it tries to use nil (`before_60658_nil`); with all three, `NoInternalError` holds too.
+There is a third guard. When an aborted restore raises, `disconnect!` leaves no raw connection, and `keep_transactions_on_failure` puts back the aborted transactions. A statement with `materialize_transactions: false` does not raise `TransactionAborted`. It cannot reconnect either. With only the first two changes, it tries to use nil (`subscribers_restore_nil`); with all three, `NoInternalError` holds too.
 
 ```mermaid
 sequenceDiagram
@@ -1607,8 +1617,8 @@ This is a guard on nil, not on every false `connected?`. MySQL, SQLite and Postg
 - a query that is retried after a deadlock or a lock timeout without reconnecting: with `Deadlocks` a deadlock is always raised, as it is inside a transaction that is invalidated;
 - a deadlock in a statement the adapter sends itself, a `BEGIN`, `SAVEPOINT`, `RELEASE SAVEPOINT` or a rollback, and a `SerializationFailure`, which goes the same way as `Deadlocked`;
 - except for the rollback variant above, an adapter without `savepoint_errors_invalidate_transactions?`, where a deadlock leaves the transaction to the application; with `Deadlocks` the server takes a `SAVEPOINT` outside any transaction, as MySQL does;
-- `after_all_transactions_commit`, `ActiveRecord.all_open_transactions`, records other than those of restart subscribers, what a callback does, and what #60608 changes for them;
-- a subscriber that runs more than one statement, begins a transaction or raises, a subscriber of the `:commit`, `:rollback` or `:incomplete` outcome, and one of the events of a savepoint's restart on PostgreSQL, where a failed statement aborts the transaction in another way;
+- `after_all_transactions_commit`, `ActiveRecord.all_open_transactions`, records other than those of the application's own statements and of restart subscribers, the records of a rollback whose own query raises, what a callback does, and what #60608 changes for them;
+- a subscriber that runs more than one statement or begins a transaction, one that raises other than in the `:restart` outcome, a subscriber of the `:commit`, `:rollback` or `:incomplete` outcome, and one of the events of a savepoint's restart on PostgreSQL, where a failed statement aborts the transaction in another way;
 - an `after_rollback` callback whose query deadlocks, which invalidates the transaction that was just popped through its parent's state, so that `throw_away!` runs;
 - an interrupt while a transaction is aborted, and `@stack.slice!` after one: the interrupt model has neither #60608 nor #60625;
 - exceptions that are not `StandardError`, such as a timeout, with what #60105, #60545 and #60561 do about a query one abandoned, and the interrupt masks of #60562 and #60564 (see [`active_record/interrupt`](../interrupt/README.md));

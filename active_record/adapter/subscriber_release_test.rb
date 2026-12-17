@@ -5,7 +5,8 @@
 # verify! marks the connection verified despite @needs_reconnect. Rolling
 # back the unmaterialized inner block takes the only dirty transaction off
 # the stack. The next commit skips verification and pops before reconnecting.
-# SQLite rejects RELEASE SAVEPOINT on the new connection.
+# SQLite rejects RELEASE SAVEPOINT on the new connection. Passes with
+# designs/verify.diff (verify_restore.cfg).
 require "cases/helper"
 
 class SubscriberReleaseTest < ActiveRecord::TestCase

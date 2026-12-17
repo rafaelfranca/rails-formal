@@ -168,8 +168,8 @@ check active_record/adapter Adapter subscribers_no_restart      pass
 # #60658: check the transactions again after a reconnect
 check active_record/adapter Adapter before_60658_autocommits      violation NoAutocommit
 check active_record/adapter Adapter before_60658_drops            violation TxKept
-check active_record/adapter Adapter before_60658_nil               violation NoInternalError
 check active_record/adapter Adapter subscribers_restore             pass
+check active_record/adapter Adapter subscribers_restore_nil         violation NoInternalError
 # open: a RELEASE after a restore, an eager start, and restarts
 check active_record/adapter Adapter subscriber_release              violation ReleaseReachesSavepoint
 check active_record/adapter Adapter verify_recent                   violation ReleaseReachesSavepoint

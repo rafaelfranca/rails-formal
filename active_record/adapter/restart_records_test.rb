@@ -2,7 +2,9 @@
 
 # RecordsRolledBack. A record saved in a nested block that restarts its
 # parent, and a :restart subscriber that raises. Run as in
-# restart_subscriber_test.rb.
+# restart_subscriber_test.rb. restart_records_skipped.cfg is the mutation.
+# Fails on 0f7a4a12049b with InstrumentationNotStartedError, on 3e5d61db762
+# with the record still persisted?, passes on c845dd035ab.
 require "cases/helper"
 require "minitest/mock"
 
@@ -58,7 +60,7 @@ class RestartRecordsTest < ActiveRecord::TestCase
       rescue ActiveRecord::ActiveRecordError => error
       end
 
-      assert_not_kind_of ActiveRecord::ConnectionAdapters::TransactionInstrumenter::InstrumentationNotStartedError, error
+      assert_equal "subscriber", error&.message
       assert_not @model.exists?(n: 1)
       assert_not_predicate record, :persisted?
       assert_equal [:rollback], @callbacks

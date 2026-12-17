@@ -210,7 +210,9 @@ VARIABLES stack,    \* the call stack, the running method last
           sent, connects, resentAfter, allowed, \* history of the last call
           lost,     \* a query of it reached the server outside any transaction,
                     \* from inside a block
-          stale,    \* a popped restart child wrote, and its after_rollback has not run
+          rec,      \* with Records, the deepest level of cur where a statement of the
+                    \* application enrolled a record, 0 for none
+          stale,    \* a popped restart child had such a record, and its after_rollback has not run
           write,    \* a returned write: enclosing block and server level
           misplaced \* its COMMIT, of a transaction that sent queries, reached
                     \* a connection that has no transaction
@@ -235,7 +237,7 @@ app == <<appTx, appSp>>
 env == <<clock, faults>>
 hist == <<sent, connects, resentAfter, allowed, lost, misplaced>>
 history == <<hist, write>>
-vars == <<stale, write, stack, exc, result, ad, tms, cur, srv, app, env, hist>>
+vars == <<rec, stale, write, stack, exc, result, ad, tms, cur, srv, app, env, hist>>
 SrvGone == srvTx' = 0 /\ srvSp' = 0   \* the server lost the connection
 
 \* committing is @committing_dirty
@@ -351,7 +353,7 @@ Expired(dl, c) == Timed /\ dl < c
 Max(a, b) == IF a > b THEN a ELSE b
 
 NoWrite == [block |-> 0, level |-> 0]
-Init == /\ write = NoWrite /\ stale = FALSE
+Init == /\ write = NoWrite /\ stale = FALSE /\ rec = 0
         /\ stack = <<>> /\ exc = "none" /\ result = "none"
         /\ ad = [raw |-> "nil", verified |-> FALSE, needs |-> FALSE,
                  recent |-> FALSE, configuring |-> FALSE, thrown |-> FALSE]
@@ -1353,15 +1355,24 @@ Run == QStart \/ QReady \/ QReady2 \/ QSend \/ MStart \/ MLoop \/ MDone \/ MResc
        \/ RDone \/ RSavepoint \/ RFinish \/ RRescue \/ Unwind \/ EStart \/ ENotify \/ EPush \/ EOnStack \/ EDone \/ ERescue
        \/ UStart \/ UDone \/ CVerify \/ CStart \/ CDone \/ CRescue
        \/ XStart \/ XRestart \/ XRollbackRescued \/ XPop \/ XEnsure \/ XRecords \/ XRescue \/ SubStart \/ SubDone
-\* stale: the popped child of a restart was dirty (its records are the
-\* application's writes in the nested block, whose rows the restart erased)
-\* and rollback_records has not run on it yet.
+\* rec follows the records of the application's own statements: a successful
+\* statement enrolls one in the current transaction, a commit hands them to
+\* the parent, a rollback ends them. stale: a restart popped the child that
+\* holds them, its rows are gone, and rollback_records has not run yet. A
+\* restart whose query raises skips rollback_records, as any failed
+\* rollback does on main: the block raises, and that case is left out.
 StaleStep ==
-  stale' = IF Records /\ stack # <<>> /\ At("rollback", "restart")
-              /\ exc = "none" /\ Len(tms'[Top.tm].txs) < Len(Txs(Top.tm))
-             THEN Txs(Top.tm)[Len(Txs(Top.tm))].dirty
-           ELSE IF stack # <<>> /\ At("rollback", "records") /\ Notified THEN FALSE
-           ELSE stale
+  LET n == Len(Txs(cur))  n2 == Len(tms'[cur'].txs)
+  IN /\ stale' = IF Records /\ stack # <<>> /\ At("rollback", "restart") /\ n2 < n
+                   THEN rec = n
+                 ELSE IF stack # <<>> /\ At("rollback", "records") /\ Notified THEN FALSE
+                 ELSE stale
+     /\ rec' = IF Records /\ stack # <<>> /\ Top.m = "query" /\ Top.kind = "app" /\ exc = "none"
+                   /\ exc' = "none" /\ Len(stack') < Len(stack) /\ n > 0
+                 THEN n
+               ELSE IF cur' # cur THEN 0
+               ELSE IF n2 < n /\ stack # <<>> /\ Top.m = "rollback" /\ rec >= n THEN 0
+               ELSE IF rec > n2 THEN n2 ELSE rec
 
 Next0 == Run \/ AppCommit \/ AppLeave \/ AppQuery \/ AppVerify \/ AppBegin \/ AppBeginEager \/ AppSavepoint
         \/ AppClose \/ AppBeginAborted \/ AppRollback \/ Rest
