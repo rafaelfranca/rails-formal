@@ -171,7 +171,7 @@ One step is one critical section or one unlocked access. `execute_intent`, `pump
 | `SettledByOwner`, `RetriedByOwner` | two of those kinds on their own: `settle_failure`, which marks the connection's transaction dirty under its lock, and `attempt_retry` |
 | `AdapterNotNil` | nothing calls the intent's adapter while `@adapter` is `nil`, as it is from `async_schedule!` until somebody runs the query |
 | `RetriesSpent` | a failure that can be retried, with budget left, is not given up |
-| `CanceledNeverSent` | a query that `cancel` cancelled was not sent, and nobody sends it later. With design 5 the same of a query that the end of its session cancelled |
+| `CanceledNeverSent` | a query that `cancel` cancelled was not sent, and nobody sends it later. With design 5 the same of a query that `execute_or_wait` cancels under the mutex, not every read that raises `Canceled` |
 | `NoLockCycle` | the executor does not wait for the connection's lock with the mutex, in `execute_intent` or in a `settle_failure` that has something to settle, while the reader waits for the mutex with that lock |
 | `NotInTransaction` | the executor sends nothing on the reader's connection inside the reader's transaction block |
 | `SessionQuiet` | once `finalize(true)` has returned, the executor is not running the query |
@@ -686,14 +686,14 @@ The line in the `rescue` is for an error that did not go through the `rescue Exc
 
 `finish_log` itself does not raise in the model. In Ruby `finish_intent_log` clears the handle before it reads `exception.message` and calls `handle.finish`; an error there, in the new call inside the `begin`, would go to the `rescue`, whose own `finish_log` finds the intent finalized, and the event would be lost as it is today when the same error is raised in the executor's checkin.
 
-### 5. A session that ended before anybody ran the query cancels it
+### 5. Reading a skipped query raises `Canceled`
 
 For `session_ends_elsewhere`. Rails already says what a query is whose session ended: `canceled?`, and `FutureResult#result` raises `FutureResult::Canceled` for it. That is what the request's own thread gets after an exception ended its request (`connection_management_test.rb`, "cancel asynchronous queries if an exception is raised"), and what the reader of the finding gets today when it reads a second time. In the two races the intent is no longer pending, but no thread has picked up a connection. The design makes both give the same answer as everywhere else:
 
 ```ruby
 def future_result
-  # A scheduled intent has no adapter until somebody runs it, and nobody
-  # does once its session is over: the future then says it was canceled.
+  # A scheduled intent can still be waiting for an adapter when its
+  # session ends. Let the future report the cancellation.
   if @session
     FutureResult.new(self)
   else
@@ -753,7 +753,9 @@ sequenceDiagram
   end
 ```
 
-**What the caller sees.** Before: `NoMethodError`, undefined method `async_enabled?` for nil, out of `select_all(async: true)` and so out of `Relation#load_async`; or undefined method `handle_warnings` for nil out of the first read, and `Canceled` out of the second. After: `select_all` and `load_async` return, the future is `canceled?`, and every read raises `FutureResult::Canceled`. The query is never sent.
+**What the caller sees.** Before: `NoMethodError`, undefined method `async_enabled?` for nil, out of `select_all(async: true)` and so out of `Relation#load_async`; or undefined method `handle_warnings` for nil out of the first read, and `Canceled` out of the second. After: `select_all` and `load_async` return, the future is `canceled?`, and every read raises `FutureResult::Canceled`. In both tests the executor has not started the query and never sends it.
+
+A cancelled read does not stop a running executor. It can pass its last `pending?` with the mutex, then another thread can end the session before `@adapter = connection`. The reader can already get `Canceled` from `FutureResult#result` when the executor sends the query. Only the second branch of the fix, inside `execute_or_wait`, holds the mutex and knows nobody will send it.
 
 **Why `@session`.** `select_all` calls `execute!` before `future_result`. Only `async_schedule!` sets `@session`, so it records the decision `execute!` already made. An unscheduled query still returns `FutureResult.wrap(cast_result)`. A scheduled one returns a future even if the executor has finished or the session has ended. There is no second check of `async_enabled?` on a possibly different connection.
 
