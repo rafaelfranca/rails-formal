@@ -1,7 +1,7 @@
 ------------------------------- MODULE Client -------------------------------
 (* The subscriptions of the Action Cable JavaScript client against the
-   commands of one connection on the server, as of rails/rails 7e7389cdaaa,
-   the merge of #60671: subscriptions.js, subscription_guarantor.js and
+   commands of one connection on the server, as of rails/rails bf2834b342d,
+   the merge of #60688: subscriptions.js, subscription_guarantor.js and
    connection.js of the client, and connection/subscriptions.rb,
    channel/base.rb, channel/streams.rb, server/socket.rb,
    server/socket/message_buffer.rb and server/worker.rb of the server.
@@ -20,8 +20,8 @@
    subscriptions is one step a callback. A callback may call create and
    unsubscribe in between.
 
-   These are the pull requests merged since. TRUE is the code as it is, and
-   FALSE replays the code before the pull request:
+   These are the merged fixes. For a boolean switch, TRUE is the code as
+   it is, and FALSE replays the code before the pull request:
    TracksState  #58698: the client keeps a state for each subscription,
                 idle, pending or subscribed, sends one subscribe for an
                 identifier, and its guarantor watches identifiers. FALSE is
@@ -64,17 +64,15 @@
    "executed"  once the pool has run every command the client sent: the
                interval is longer than the server takes
 
-   IdleConfirm  what the client does with a confirmation that finds
-                subscriptions which all wait for the cooldown: "ignore" is
-                the code, and "unsubscribe" the design, which is what the
-                code does when it finds no subscription
-
+   The three switches of #60688:
+   IdleConfirm  "unsubscribe" sends cleanup when all matches are idle;
+                before the fix ("ignore"), only when there are no matches
    FilterIdle   leave idle subscriptions out of reject, and do not forget
                 the guarantee if there is nothing to reject
-
    Reschedules  on unsubscribe, cancel any postponed timer and set it
-                again just after the cooldown timer if anyone still waits;
-                flush it instead if the interval is now zero
+                again after setting the cooldown timer, for the same
+                deadline, if anyone still waits; flush it instead if the
+                interval is now zero
 
    Fanout also delivers data and disconnects one callback at a time, and
    lets a connected callback replace the socket before the next callback.

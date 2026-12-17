@@ -492,22 +492,15 @@ check action_cable/pubsub PubSub fix_close_crash                 violation NoCra
 check action_cable/client Client main                                 pass
 check action_cable/client Client cooldown                             pass
 check action_cable/client Client main_buffers                         pass
-# open, with subscribeCooldownInterval set: a rejection while the next subscribe waits;
-# on an out-of-order server, a confirmation while it waits
-check action_cable/client Client stale_rejection                      violation RejectedOnlyAfterOwnSubscribe
-check action_cable/client Client before_59371_cooldown_long           violation NoEndlessRetry
-# #60670: filter, cleanup and rescheduling, with and without the cooldown
-check action_cable/client Client idle_confirm_alone                   violation RejectedOnlyAfterOwnSubscribe
-check action_cable/client Client fix_idle_reject                      pass
-check action_cable/client Client fix_idle_confirm                     pass
-check action_cable/client Client fix_postponed                        pass
-check action_cable/client Client fix_postponed_lower                  pass
-check action_cable/client Client fix_postponed_safety                 pass
-check action_cable/client Client without_reschedule                   violation PostponedWithinCooldown
-check action_cable/client Client fix_postponed_default                pass
-check action_cable/client Client fix_postponed_buffers                pass
-check action_cable/client Client fix_postponed_unordered              pass
-check action_cable/client Client fix_postponed_mixed                  pass
+check action_cable/client Client cooldown_lower                       pass
+check action_cable/client Client cooldown_buffers                     pass
+# the current client with a long cooldown on the server before #59371
+check action_cable/client Client cooldown_unordered                   pass
+check action_cable/client Client cooldown_unordered_mixed             pass
+# parts of #60688 in isolation
+check action_cable/client Client idle_filter_only                      pass
+check action_cable/client Client idle_cleanup_only                     pass
+check action_cable/client Client cooldown_without_reschedule           pass
 # design: the server answers every unsubscribe
 check action_cable/client Client fix_ack                              pass
 check action_cable/client Client fix_ack_three                        pass
@@ -515,6 +508,10 @@ check action_cable/client Client fix_ack_alone                        violation 
 check action_cable/client Client fix_ack_in_order                     pass
 # fixed bugs, replayed: the callback loops before rails/rails#60671 and #60633,
 # the MessageBuffer without its lock, the earlier client and the out-of-order server
+# stale replies and the renewed cooldown before rails/rails#60688
+check action_cable/client Client before_60688_rejection                violation RejectedOnlyAfterOwnSubscribe
+check action_cable/client Client before_60688_confirmation             violation NoEndlessRetry
+check action_cable/client Client before_60688_timer                    violation PostponedWithinCooldown
 check action_cable/client Client before_60671                         violation NoConnectedAfterUnsubscribe
 check action_cable/client Client before_60671_rejected                violation NoRejectedAfterUnsubscribe
 check action_cable/client Client before_60671_received                violation NoReceivedAfterUnsubscribe

@@ -1,5 +1,5 @@
-// stale_rejection.cfg. A's rejection reaches B before its subscribe was sent.
-// Fails on 7e7389cdaaa, passes with the idle filter of rails/rails#60670.
+// before_60688_rejection.cfg: A's rejection reaches B before B sends a subscribe.
+// Passes on bf2834b342d, the merge of rails/rails#60688, and fails on ababcb46789, its first parent.
 import test from "node:test"
 import assert from "node:assert/strict"
 import { connect, retrying } from "./harness.mjs"

@@ -36,11 +36,10 @@ test("an unsubscribe that runs before the subscribe it follows", async () => {
   assert.notEqual(server.subscription, 0)
 })
 
-// before_59371_cooldown_long.cfg: the same, with the cooldown, and a server
-// that is done long before the cooldown ends. Fails on bf8b363f87f: the second
-// subscription waits for the cooldown, the confirmation finds it idle and is
-// ignored, and the postponed subscribe is a duplicate. (961e845a168 has no
-// cooldown, and no second subscribe is sent before the server is done.)
+// before_60688_confirmation.cfg: with a long cooldown, the confirmation finds
+// an idle subscription and, before rails/rails#60688, sends no cleanup. The
+// postponed subscribe is then a duplicate. Passes on bf2834b342d and fails on
+// ababcb46789, its first parent. (961e845a168 has no cooldown.)
 test("with the cooldown, an unsubscribe that runs before the subscribe it follows", async () => {
   const { consumer, server, stop } = connect({ cooldown: 50 })
   let connected = 0
