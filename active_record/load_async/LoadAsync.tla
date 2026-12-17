@@ -1,6 +1,6 @@
 ----------------------------- MODULE LoadAsync -----------------------------
 (* A query scheduled with load_async: ActiveRecord::ConnectionAdapters::QueryIntent
-   at rails/rails fee38901ff7, with what it calls in
+   at rails/rails fa97e1c4ddc, with what it calls in
      AbstractAdapter#execute_intent, #start_intent_log, #finish_intent_log,
        #finalize_remaining_intents                    (database_statements.rb)
      AbstractAdapter#lease, #expire                   (abstract_adapter.rb)
@@ -21,11 +21,15 @@
    of the rescue an exception unwinds to.
 
    Pinned = TRUE is a transactional test: one connection, pinned by the reader
-   with lock_thread, so that its @lock is a monitor rather than NullLock, every
+   with lock_thread, so that its @lock is a monitor, every
    checkout returns it and checkin does nothing.
    CastBeforeRelease = FALSE is the code before rails/rails#60600.
 
-   SettleEscaped, CancelSettles, LockBeforeMutex and FinishFailedLog are four
+   CancelSettles = FALSE is the code before rails/rails#60648.
+   The model treats the nonblocking ConcurrentUseCheck of #60621 as NullLock;
+   it marks non-owner uses, but does not model the check raising.
+
+   SettleEscaped, LockBeforeMutex, FinishFailedLog and EndedCancels are four
    fix designs, FALSE on main; their Rails diffs are in designs/. In a
    transactional test "o" is another thread of the test, which checks the
    pinned connection out (co_ steps: its lock, then the pool's monitor) and
@@ -47,11 +51,12 @@ CONSTANTS Conns, None,
           EndsEarly,         \* a thread other than the reader may end the session
           RaisesEarlyOn,     \* threads on which execute_intent may raise before its begin
           RetryRaisesEarlyOn, \* what if: threads on which a retry may, with an error that can be retried
+          CancelSettles,     \* rails/rails#60648
           \* fix designs, FALSE on main
           SettleEscaped,     \* 1: an exception out of run_query! makes the result available
-          CancelSettles,     \* 2: cancel settles the intent, with the mutex
           LockBeforeMutex,   \* 3: execute_or_skip takes the connection's lock before the mutex
-          FinishFailedLog    \* 4: execute_or_skip finishes the log of a failure before it unlocks
+          FinishFailedLog,   \* 4: execute_or_skip finishes the log of a failure before it unlocks
+          EndedCancels       \* 5: a session that ended before anybody ran the query cancels it
 
 VARIABLES pc, stk, L,      \* per thread: label, return labels, locals
           I,               \* the QueryIntent
@@ -411,8 +416,11 @@ RSchedule ==  \* async_schedule!: @mutex = Mutex.new, @session, @adapter = nil, 
 RFuture ==  \* future_result: pending? || can_run_async?, which is adapter.async_enabled?
   \* A session that has ended already makes the intent not pending while
   \* @adapter is still nil: select_all raises, and there is no future to read.
+  \* Design 5: a future whenever @session is set, and the adapter is not asked.
   /\ pc["r"] = "r_future"
-  /\ IF ~Pending /\ I.adapter = None
+  /\ IF EndedCancels
+       THEN Goto("r", "r_choose") /\ UNCHANGED W
+     ELSE IF ~Pending /\ I.adapter = None
        THEN Goto("r", "r_fin") /\ W' = [W EXCEPT !.nil = TRUE]
        ELSE /\ Goto("r", "r_choose")
             /\ W' = [W EXCEPT !.bad = IF Pending THEN @ ELSE Use("r", I.adapter, "config")]
@@ -422,12 +430,12 @@ RChoose ==
   /\ pc["r"] = "r_choose"
   /\ \/ /\ Cancels /\ ~L["r"].cdone /\ ~W.read  \* FutureResult#cancel
         /\ L' = [L EXCEPT !["r"].cdone = TRUE] /\ Goto("r", "c_chk") /\ UNCHANGED K
-     \/ /\ ReadsInTx /\ ~K.tx /\ ~W.read /\ lease["r"] # None /\ CanLock("r")
+     \/ /\ ReadsInTx /\ ~K.tx /\ ~W.read /\ ~W.over /\ lease["r"] # None /\ CanLock("r")
         \* transaction do: within_new_transaction holds @lock to the end of the block
         /\ K' = [Locked("r") EXCEPT !.tx = TRUE] /\ Goto("r", "r_choose") /\ UNCHANGED L
      \/ /\ ~W.read /\ ~W.over /\ Goto("r", IF EndsEarly THEN "r_res" ELSE "r_fast")  \* FutureResult#result
         /\ UNCHANGED <<L, K>>
-     \/ /\ K.tx /\ W.read
+     \/ /\ K.tx /\ (W.read \/ W.over)  \* the end of the block, after the read or its Canceled
         /\ K' = [Unlocked EXCEPT !.tx = FALSE] /\ Goto("r", "r_choose") /\ UNCHANGED L
      \/ /\ ~K.tx /\ Goto("r", "r_fin") /\ UNCHANGED <<L, K>>  \* the request ends
   /\ UNCHANGED <<I, owner, lease, unfin, S, W>>
@@ -444,30 +452,30 @@ CancelCheck ==  \* return unless pending?
   /\ Goto("r", IF ~Pending THEN "r_choose" ELSE IF CancelSettles THEN "c_try" ELSE "c_set")
   /\ UNCHANGED <<L, I, owner, lease, unfin, K, S, W>>
 
-CancelTry ==  \* design 2: return unless @mutex.try_lock
+CancelTry ==  \* #60648: return unless @mutex.try_lock
   /\ pc["r"] = "c_try"
   /\ IF I.mutex = None THEN I' = [I EXCEPT !.mutex = "r"] /\ Goto("r", "c_p")
      ELSE UNCHANGED I /\ Goto("r", "r_choose")
   /\ UNCHANGED <<L, owner, lease, unfin, K, S, W>>
 
-CancelPending ==  \* design 2: pending? again, with the mutex
+CancelPending ==  \* #60648: pending? again, with the mutex
   /\ pc["r"] = "c_p" /\ Goto("r", IF Pending THEN "c_set" ELSE "c_unlock")
   /\ UNCHANGED <<L, I, owner, lease, unfin, K, S, W>>
 
-CancelSet ==  \* @error = FutureResult::Canceled.new; on main unlocked, and all of cancel
+CancelSet ==  \* @error = FutureResult::Canceled.new; before #60648 unlocked, and all of cancel
   /\ pc["r"] = "c_set" /\ I' = [I EXCEPT !.err = "canceled"]
   /\ W' = [W EXCEPT !.cancelled = TRUE] /\ Goto("r", IF CancelSettles THEN "c_final" ELSE "r_choose")
   /\ UNCHANGED <<L, owner, lease, unfin, K, S>>
 
-CancelFinal ==  \* design 2: @finalized = true
+CancelFinal ==  \* #60648: @finalized = true
   /\ pc["r"] = "c_final" /\ I' = [I EXCEPT !.finalized = TRUE] /\ Goto("r", "c_avail")
   /\ UNCHANGED <<L, owner, lease, unfin, K, S, W>>
 
-CancelAvail ==  \* design 2: @raw_result_available = true
+CancelAvail ==  \* #60648: @raw_result_available = true
   /\ pc["r"] = "c_avail" /\ I' = [I EXCEPT !.avail = TRUE] /\ Goto("r", "c_unlock")
   /\ UNCHANGED <<L, owner, lease, unfin, K, S, W>>
 
-CancelUnlock ==  \* design 2: ensure @mutex.unlock
+CancelUnlock ==  \* #60648: ensure @mutex.unlock
   /\ pc["r"] = "c_unlock" /\ I' = [I EXCEPT !.mutex = None] /\ Goto("r", "r_choose")
   /\ UNCHANGED <<L, owner, lease, unfin, K, S, W>>
 
@@ -481,8 +489,19 @@ RMutex ==  \* @mutex.synchronize
   /\ UNCHANGED <<L, owner, lease, unfin, K, S, W>>
 
 RPending ==
-  /\ pc["r"] = "r_p" /\ Goto("r", IF Pending THEN "r_co" ELSE "r_unlock")
+  /\ pc["r"] = "r_p"
+  /\ Goto("r", IF Pending THEN "r_co" ELSE IF EndedCancels THEN "r_ended" ELSE "r_unlock")
   /\ UNCHANGED <<L, I, owner, lease, unfin, K, S, W>>
+
+REnded ==  \* design 5: raise FutureResult::Canceled unless @raw_result_available || @adapter
+  \* Nobody ran the query and the session is over. The raise goes to the rescue
+  \* of execute_or_wait, which settles a failure that has no adapter.
+  /\ pc["r"] = "r_ended"
+  /\ IF ~I.avail /\ I.adapter = None
+       THEN /\ L' = [L EXCEPT !["r"].exc = "canceled"] /\ Goto("r", "r_resc2")
+            /\ W' = [W EXCEPT !.cancelled = TRUE]
+       ELSE UNCHANGED <<L, W>> /\ Goto("r", "r_unlock")
+  /\ UNCHANGED <<I, owner, lease, unfin, K, S>>
 
 RCheckout ==  \* the foreground fallback: @pool.with_connection, @adapter = connection
   /\ pc["r"] = "r_co"
@@ -592,7 +611,7 @@ RWriteLock ==  \* @lock.with_write_lock { }
   /\ pc["r"] = "r_wl" /\ S.rd = {} /\ Goto("r", "done")
   /\ UNCHANGED <<L, I, owner, lease, unfin, K, S, W>>
 
-Reader == \/ RSchedule \/ RFuture \/ RWarn \/ RChoose \/ RResult \/ RFast \/ RMutex \/ RPending
+Reader == \/ RSchedule \/ RFuture \/ RWarn \/ RChoose \/ RResult \/ RFast \/ RMutex \/ RPending \/ REnded
           \/ CancelCheck \/ CancelTry \/ CancelPending \/ CancelSet \/ CancelAvail \/ CancelFinal \/ CancelUnlock
           \/ RCheckout \/ RCheckedOut \/ RPump \/ RFallbackCast \/ RCheckin \/ RRescue \/ RRescueSettle \/ RRescueFinal \/ RUnlock
           \/ RFlush1 \/ RFlush2 \/ RFlush3 \/ RCast \/ RRaise \/ RFinalize \/ RWriteLock
@@ -662,7 +681,8 @@ OneEvent == W.buffer + W.published <= 1
 EventReachesSubscribers ==
   (W.read /\ pc["e"] = "done" /\ pc["r"] \in {"r_choose", "r_fin", "r_wl", "done"} /\ W.opened > 0)
     => W.published >= 1 /\ W.buffer = 0
-\* A query that cancel has cancelled was not sent, and is not sent later.
+\* A query that cancel has cancelled, or with design 5 the end of its session,
+\* was not sent, and is not sent later.
 CanceledNeverSent == ~(W.cancelled /\ W.sent > 0)
 \* Nothing calls the intent's adapter while @adapter is nil, as it is from
 \* async_schedule! until somebody runs the query.

@@ -34,7 +34,7 @@ Twelve findings of this model are fixed, and seven are open on current main: eac
 | A write from a restart notification is erased by a later restart, or by the same restart of a savepoint ([#60655](https://github.com/rails/rails/pull/60655)) | `subscriber_restart_write`, `pr_60655_savepoint` | open | `restart_subscriber_test.rb` | `0f7a4a12049b` |
 | The record gets `after_rollback` even when the row commits (#60655) | `subscriber_restart_record` | open | `restart_subscriber_test.rb` | `0f7a4a12049b` |
 | A raising `:restart` subscriber leaves the parent without an event, or a record of the nested block `persisted?` without its row and its `after_rollback` (#60655) | `restart_unpaired`, `restart_records_skipped` | open | `restart_raises_test.rb`, `restart_records_test.rb` | `0f7a4a12049b` |
-| After a restore subscriber loses the connection, a commit sends RELEASE without its SAVEPOINT | `subscriber_release` | open | `subscriber_release_test.rb` | `0f7a4a12049b` |
+| After a restore subscriber loses the connection, a commit sends RELEASE without its SAVEPOINT | `subscriber_release` | open, [#60673](https://github.com/rails/rails/pull/60673) | `subscriber_release_test.rb` | `0f7a4a12049b` |
 
 Each test asserts the fixed behaviour. The first eleven and `subscriber_restore_test.rb` pass on `0f7a4a12049b`, and each fails on the parent of its fix, the commit in the last column; `rescued_reconnect_test.rb` was run three times on `bc6dccadaa84` and on its parent, and `savepoint_release_test.rb` three times on `a42d5fc731f7` and on its parent. The tests of the three replays from the interrupt model need PostgreSQL and are described in its README. All were run with a stand-in for `cases/helper`, not through `bin/test`, and those of this directory on SQLite, with `savepoint_release_test.rb` also on PostgreSQL.
 
@@ -543,7 +543,7 @@ sequenceDiagram
 
 `subscriber_release`, `ReleaseReachesSavepoint`. The only dirty transaction is a third, unmaterialized one. Its rollback makes the stack restorable again. The `verify` of #60597 returns on **either** of the marks that `verify!` sets on return from the restore. The commit pops the savepoint and only then reconnects. `subscriber_release_test.rb` gets `SQLite3::SQLException: no such savepoint: active_record_1` on `0f7a4a12049b`.
 
-The design in [`designs/verify.diff`](designs/verify.diff) returns from `verify!` if `@needs_reconnect` is set after `reconnect!`. A successful reconnect has already set both marks, before the restore. Leave the downgrade of a subscriber's error alone. No retry inside restore, and no change to `SavepointTransaction#commit`, where the pop has already happened.
+[#60673](https://github.com/rails/rails/pull/60673), at `dc8053ae599`, makes this change. The design in [`designs/verify.diff`](designs/verify.diff) returns from `verify!` if `@needs_reconnect` is set after `reconnect!`. A successful reconnect has already set both marks, before the restore. Leave the downgrade of a subscriber's error alone. No retry inside restore, and no change to `SavepointTransaction#commit`, where the pop has already happened.
 
 ```mermaid
 sequenceDiagram
