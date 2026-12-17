@@ -491,22 +491,25 @@ check action_cable/pubsub PubSub fix_close_crash                 violation NoCra
 # the JavaScript client and the commands of one connection, as they are
 check action_cable/client Client main                                 pass
 check action_cable/client Client cooldown                             pass
+check action_cable/client Client main_buffers                         pass
 # open, with subscribeCooldownInterval set, on a server that runs commands out of order: a
 # confirmation that finds a subscription that waits
 check action_cable/client Client before_59371_cooldown_long           violation NoEndlessRetry
-# open: the commands that arrive while Socket#handle_open runs
-check action_cable/client Client open_buffer                          violation NoGhost
-check action_cable/client Client open_buffer_stuck                    violation NoStuckCommand
 # designs: a confirmation that finds only subscriptions that wait sends an unsubscribe; the
-# server answers every unsubscribe; MessageBuffer takes a lock
+# server answers every unsubscribe
+# open: connected is called on a subscription that a connected callback before it unsubscribed
+check action_cable/client Client connected_callback                   violation NoConnectedAfterUnsubscribe
 check action_cable/client Client fix_idle_confirm                     pass
 check action_cable/client Client fix_ack                              pass
 check action_cable/client Client fix_ack_three                        pass
 check action_cable/client Client fix_ack_alone                        violation NoEndlessRetry
 check action_cable/client Client fix_ack_in_order                     pass
-check action_cable/client Client fix_buffer_locked                    pass
-# fixed bugs, replayed: the client before rails/rails#60631 and before rails/rails#58698, and
-# the server before rails/rails#59371, which every release up to 8.1 is
+# fixed bugs, replayed: the client before rails/rails#60631 and before rails/rails#58698, the
+# server before rails/rails#59371, which every release up to 8.1 is, and the MessageBuffer
+# before rails/rails#60649, which takes no lock
+check action_cable/client Client before_60633                         violation PendingIsCovered
+check action_cable/client Client before_60649                         violation NoGhost
+check action_cable/client Client before_60649_stuck                   violation NoStuckCommand
 check action_cable/client Client before_60631                         violation NoEndlessRetry
 check action_cable/client Client before_58698                         violation ConnectedOnce
 check action_cable/client Client before_58698_overlap                 violation NoEndlessRetry
