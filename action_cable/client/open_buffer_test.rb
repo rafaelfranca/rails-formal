@@ -1,30 +1,33 @@
 # frozen_string_literal: true
 
 # Replays on the real Server::Socket and its MessageBuffer the traces TLC
-# finds for NoGhost in open_buffer.cfg and for NoStuckCommand in
-# open_buffer_stuck.cfg. Copy this file into actioncable/test/server/ of a
+# finds for NoGhost in before_60649.cfg and for NoStuckCommand in
+# before_60649_stuck.cfg. Copy this file into actioncable/test/server/ of a
 # rails/rails checkout and run:
 #
 #   cd actioncable && bin/test test/server/open_buffer_test.rb
 #
 # The event loop thread gives each command to MessageBuffer#append, which
 # buffers it until Socket#handle_open, on a thread of the worker pool, calls
-# process!. Neither takes a lock. process! sets @processing and then posts
+# process!. Before rails/rails#60649 neither took a lock: process! sets @processing and then posts
 # the buffered commands one by one; append reads @processing and then posts
 # or buffers.
 #
-# - A command that arrives while process! posts the buffered ones is posted
-#   before those that are left, so it runs before commands the client sent
-#   earlier. An unsubscribe and then a subscribe for one identifier run as
-#   subscribe, unsubscribe: the client is confirmed, and the server has no
+# - A command that arrived while process! posts the buffered ones is posted
+#   before those that were left, so it ran before commands the client sent
+#   earlier. An unsubscribe and then a subscribe for one identifier ran as
+#   subscribe, unsubscribe: the client was confirmed, and the server had no
 #   subscription.
-# - A command whose append read @processing before process! set it is
-#   buffered after process! has emptied the buffer, and nothing reads it.
+# - A command whose append read @processing before process! set it was
+#   buffered after process! had emptied the buffer, and nothing read it.
+#
+# #60649 runs append and process! each under one lock.
 #
 # Each test puts the event loop's call at that point of the worker's, from
 # another thread, as the event loop is.
 #
-# The assertions describe what should hold: both tests fail on bf8b363f87f.
+# The assertions describe the fixed behaviour: both tests pass on 6fa15bd5620,
+# the merge of #60649, and fail on 8414acd9856, its first parent.
 require "test_helper"
 require "stubs/test_server"
 require "active_support/core_ext/object/json"

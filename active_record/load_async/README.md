@@ -1,6 +1,6 @@
 # `active_record/load_async`
 
-A query scheduled with `load_async`: `ActiveRecord::ConnectionAdapters::QueryIntent` as of rails/rails `fee38901ff7`, with the parts of `AbstractAdapter`, `ConnectionPool`, `AsynchronousQueriesTracker::Session` and `FutureResult` it calls. One thread schedules the query and reads it, a thread of the pool's executor runs it on a connection of its own, and a third thread may check that connection out once the executor is done with it. In a transactional test the third thread is another thread of the test, which checks the pinned connection out and sends a query on it.
+A query scheduled with `load_async`: `ActiveRecord::ConnectionAdapters::QueryIntent` as of rails/rails `fa97e1c4ddc`, with the parts of `AbstractAdapter`, `ConnectionPool`, `AsynchronousQueriesTracker::Session` and `FutureResult` it calls. One thread schedules the query and reads it, a thread of the pool's executor runs it on a connection of its own, and a third thread may check that connection out once the executor is done with it. In a transactional test the third thread is another thread of the test, which checks the pinned connection out and sends a query on it.
 
 The checkout queue and the reaper are in [`active_record/pool`](../pool/README.md), and what a query does to a transaction and to its retries in [`active_record/adapter`](../adapter/README.md).
 
@@ -9,22 +9,22 @@ The checkout queue and the reaper are in [`active_record/pool`](../pool/README.m
 | Finding | Configuration | Status | Ruby test |
 |---|---|---|---|
 | The reader cast the result on the executor's connection after its checkin, while another thread could hold it | `before_60600` | fixed by [#60600](https://github.com/rails/rails/pull/60600) | `cast_before_release_test.rb` |
-| A reader that arrives during the executor's checkin loses the `sql.active_record` event of a failed query | `lost_event` | open | `failed_query_event_test.rb` |
-| A reader and the executor's checkin that finish the log of a failed query together publish its event twice | `double_event` | open | `failed_query_event_test.rb` |
-| The reader still handles the warnings and finishes the log of a query on the executor's connection, which another thread may hold | `reader_touches` | open. The owner check of [#60621](https://github.com/rails/rails/pull/60621), which merged after the pin, does not see these calls: they do not take the connection's lock | `reader_touches_test.rb` |
-| In a transactional test, a scheduled query read inside a transaction block deadlocks with the executor | `pinned_deadlock`, `pinned_reader_hangs` | open | `pinned_deadlock_test.rb` |
-| The reader's fallback fails before it sends the query, the executor runs the intent before the reader settles the failure, and the reader gets `FinalizedError` | `reader_fails_first` | open | `failed_before_send_test.rb` |
-| The reader's fallback raises before the `begin` of `execute_intent`, the executor runs the intent, and the reader casts the result on the executor's connection | `reader_raises_early` | open | `failed_before_send_test.rb` |
-| A session that another thread ends while the reader is inside `FutureResult#result` leaves it with an intent that has no adapter: `NoMethodError` | `session_ends_elsewhere` | open | `session_ends_test.rb` |
+| A reader that arrives during the executor's checkin loses the `sql.active_record` event of a failed query | `lost_event` | [#60652](https://github.com/rails/rails/pull/60652) merged as `2aec7ea9288`, replay pending | `failed_query_event_test.rb` |
+| A reader and the executor's checkin that finish the log of a failed query together publish its event twice | `double_event` | [#60652](https://github.com/rails/rails/pull/60652) merged as `2aec7ea9288`, replay pending | `failed_query_event_test.rb` |
+| The reader still handles the warnings and finishes the log of a query on the executor's connection, which another thread may hold | `reader_touches` | open. The owner check of [#60621](https://github.com/rails/rails/pull/60621), which the pin has, does not see these calls: they do not take the connection's lock | `reader_touches_test.rb` |
+| In a transactional test, a scheduled query read inside a transaction block deadlocks with the executor | `pinned_deadlock`, `pinned_reader_hangs` | [#60650](https://github.com/rails/rails/pull/60650) merged as `5f68f62bd6e`, replay pending | `pinned_deadlock_test.rb` |
+| The reader's fallback fails before it sends the query, the executor runs the intent before the reader settles the failure, and the reader gets `FinalizedError` | `reader_fails_first` | [#60652](https://github.com/rails/rails/pull/60652) merged as `2aec7ea9288`, replay pending | `failed_before_send_test.rb` |
+| The reader's fallback raises before the `begin` of `execute_intent`, the executor runs the intent, and the reader casts the result on the executor's connection | `reader_raises_early` | [#60652](https://github.com/rails/rails/pull/60652) merged as `2aec7ea9288`, replay pending | `failed_before_send_test.rb` |
+| A session that another thread ends while the reader is inside `FutureResult#result` leaves it with an intent that has no adapter: `NoMethodError` | `session_ends_elsewhere` | open, with a checked design | `session_ends_test.rb` |
 
-[Fix designs](#fix-designs) has a checked design for each of four of them: the `FinalizedError`, `cancel`, the deadlock and the event.
+[Fix designs](#fix-designs) has a checked design for each of four of them: the `FinalizedError`, the deadlock, the event and the session that ends.
 
-Two more are bugs of main that need no interleaving. The model has a configuration for each, which says what the code does, and they are not counted as its findings:
+Two more are bugs that need no interleaving. The model has a configuration for each, which says what the code does, and they are not counted as its findings:
 
-| Bug | Configuration | Ruby test |
-|---|---|---|
-| The executor's connection is not ready: the reader sends the query itself and gets `FinalizedError`, not the connection's error | `executor_fails_first` | `failed_before_send_test.rb` |
-| `FutureResult#cancel` cancels nothing: the executor still sends the query, and the reader gets its rows | `cancel_still_sent` | `cancel_test.rb` |
+| Bug | Configuration | Status | Ruby test |
+|---|---|---|---|
+| The executor's connection is not ready: the reader sends the query itself and gets `FinalizedError`, not the connection's error | `executor_fails_first` | [#60652](https://github.com/rails/rails/pull/60652) merged as `2aec7ea9288`, replay pending | `failed_before_send_test.rb` |
+| `FutureResult#cancel` cancelled nothing: the executor still sent the query, and the reader got its rows | `before_60648` | fixed by [#60648](https://github.com/rails/rails/pull/60648), formerly design 2 | `cancel_test.rb` |
 
 ## The model
 
@@ -39,16 +39,16 @@ flowchart LR
   R["reader<br/>select_all(async: true), FutureResult#cancel,<br/>FutureResult#result, Session#finalize"]
   E["executor thread<br/>QueryIntent#execute_or_skip"]
   O["third thread<br/>checkout, checkin"]
-  mutex[["QueryIntent @mutex<br/>try_lock by the executor,<br/>synchronize by the reader"]]
+  mutex[["QueryIntent @mutex<br/>try_lock by the executor and cancel,<br/>synchronize by the reader"]]
   session[["Session @lock<br/>a read-write lock"]]
-  clock[["connection @lock<br/>NullLock, or a monitor<br/>when the connection is pinned"]]
+  clock[["connection @lock<br/>ConcurrentUseCheck, or a monitor<br/>when the connection is pinned"]]
   pool[["ConnectionPool<br/>each connection's @owner"]]
   E -- "first: read lock,<br/>for all of execute_or_skip" --> session
   E -- "second: with_connection" --> pool
   E -- "third" --> mutex
   E -- "last: execute_intent" --> clock
   R -- "transaction do, to the<br/>end of the block" --> clock
-  R -- "execute_or_wait" --> mutex
+  R -- "execute_or_wait, or try_lock in cancel" --> mutex
   R -- "the fallback: with_connection,<br/>holding the mutex" --> pool
   R -- "finalize(true): write lock" --> session
   O -- "the executor's connection,<br/>after its checkin" --> pool
@@ -102,6 +102,7 @@ stateDiagram-v2
   pending --> pending_finalized: finish_log in the rescue<br/>of execute_intent
   pending_finalized --> available_finalized: settle_failure
   pending_finalized --> pending_finalized: run_query! raises<br/>FinalizedError
+  pending --> available_finalized: cancel, with the mutex
   pending --> skipped: Session#finalize
 ```
 
@@ -124,7 +125,8 @@ stateDiagram-v2
 | `EndsEarly` | a thread that is not the reader may end the session, at any point |
 | `RaisesEarlyOn` | the threads on which a first attempt may raise before the `begin` of `execute_intent`, in `type_casted_binds` or `materialize_transactions`: nothing finalizes the intent then |
 | `RetryRaisesEarlyOn` | a what-if: the threads on which a retry may raise there too, with an error that can be retried. Nothing found in the Ruby does |
-| `SettleEscaped`, `CancelSettles`, `LockBeforeMutex`, `FinishFailedLog` | the four fix designs, `FALSE` on main: see [Fix designs](#fix-designs) |
+| `CancelSettles` | #60648: `cancel` settles the intent, with the mutex. `FALSE` is the code before it, where `cancel` only set `@error` |
+| `SettleEscaped`, `LockBeforeMutex`, `FinishFailedLog`, `EndedCancels` | the four fix designs, 1, 3, 4 and 5, `FALSE` on main: see [Fix designs](#fix-designs) |
 
 ### Actions
 
@@ -132,29 +134,29 @@ One step is one critical section or one unlocked access. `execute_intent`, `pump
 
 | Model action | Ruby (`query_intent.rb` unless said) |
 |---|---|
-| `RSchedule`, `RFuture` | `async_schedule!` (423) and `ConnectionPool#schedule_query`; with `QueueFull`, `caller_runs`. Then `future_result` (237), which calls `adapter.async_enabled?` when the query is no longer pending |
+| `RSchedule`, `RFuture` | `async_schedule!` (434) and `ConnectionPool#schedule_query`; with `QueueFull`, `caller_runs`. Then `future_result` (249), which calls `adapter.async_enabled?` when the query is no longer pending |
 | `ExP1`, `ExRd`, `ExP2` | `execute_or_skip` (153): `pending?`, `@session.synchronize`, `pending?` |
 | `ExCheckout`, `RCheckout` | `ConnectionPool#with_connection`, `#checkout`, `AbstractAdapter#lease` |
-| `CoLock`, `CoMon`, `CoRet` | `#checkout` of a pinned connection (`connection_pool.rb` 718): `connection.lock.synchronize`, the pool's `synchronize` inside it, and the return out of both. The executor, the reader's fallback and the third thread all go through them |
+| `CoLock`, `CoMon`, `CoRet` | `#checkout` of a pinned connection (`connection_pool.rb` 723): `connection.lock.synchronize`, the pool's `synchronize` inside it, and the return out of both. The executor, the reader's fallback and the third thread all go through them |
 | `ExTry`, `ExP3`, `ExSet` | `@mutex.try_lock`; the third `pending?`; then `@event_buffer` and `@adapter = connection` |
 | `RqLog` | `AbstractAdapter#start_intent_log` (`database_statements.rb` 844), before the connection's lock |
 | `RqLock`, `RqReady`, `RqSend`, `RqDeliver`, `RqRel` | `execute_intent` (745): `@lock.synchronize`, `ensure_connection_ready`, `perform_query`, `deliver_result` or `deliver_failure`, and its `rescue Exception` (773) |
-| `FlCheck`, `FlSet`, `FlFinal`, `FlRead`, `FlFin`, `FlAdd` | `finish_log` (371): `return if @finalized`; `settle_failure`, which sets `@raw_result_available` under the connection's lock; `@finalized = true`, outside it; then `finish_intent_log` (868), which reads the handle, clears it and takes the intent off `@unfinalized_intents`, and last calls `handle.finish`, which adds the event |
-| `PrCheck`, `PrReset`, `PrSettle` | `pump_retries` (383): `adapter.attempt_retry` for any error of an intent that is not finalized, `reset_for_retry` and `run_query!`, `settle_failure` |
-| `ExCast`, `RFallbackCast` | `cast_before_release` (406) |
+| `FlCheck`, `FlSet`, `FlFinal`, `FlRead`, `FlFin`, `FlAdd` | `finish_log` (382): `return if @finalized`; `settle_failure`, which sets `@raw_result_available` under the connection's lock; `@finalized = true`, outside it; then `finish_intent_log` (868), which reads the handle, clears it and takes the intent off `@unfinalized_intents`, and last calls `handle.finish`, which adds the event |
+| `PrCheck`, `PrReset`, `PrSettle` | `pump_retries` (394): `adapter.attempt_retry` for any error of an intent that is not finalized, `reset_for_retry` and `run_query!`, `settle_failure` |
+| `ExCast`, `RFallbackCast` | `cast_before_release` (417) |
 | `ExRescue`, `ExUnlock`, `ExRdRel` | `rescue => error` (175), `@mutex.unlock`, the end of `@session.synchronize` |
 | `CiTake`, `CiExpire` | `ConnectionPool#release_connection` and `#checkin`: the lease is released, then, in the pool's monitor, `AbstractAdapter#expire` runs `finalize_remaining_intents` (884) and `@owner = nil`. No checkout or checkin of another thread runs in between |
-| `CancelCheck`, `CancelSet` | `cancel` (195): `pending?`, then `@error = Canceled` |
+| `CancelCheck`, `CancelTry`, `CancelPending`, `CancelSet`, `CancelFinal`, `CancelAvail`, `CancelUnlock` | `cancel` (195): `pending?`, `@mutex.try_lock`, `pending?` again, the three writes `@error = Canceled`, `@finalized = true` and `@raw_result_available = true`, and `@mutex.unlock`. Before #60648, `pending?` and `@error = Canceled` only |
 | `RResult` | `FutureResult#result`: `raise Canceled if canceled?`, a step of its own when another thread may end the session |
-| `RRescue`, `RRescueSettle`, `RRescueFinal` | the three writes of the `rescue` of `execute_or_wait` (500) |
-| `RFast`, `RMutex`, `RPending`, `RUnlock` | `execute_or_wait` (482): the unlocked fast path, `@mutex.synchronize`, `pending?`, and the end of the block |
-| `RFlush1`, `RFlush2`, `RWarn`, `RFlush3`, `RCast` | `ensure_result` (312), outside every lock: `flush` and `pump_retries`; the second `flush`; `handle_warnings` and `finish_log(exception: @error)`; the last `flush`; `cast_result` |
+| `RRescue`, `RRescueSettle`, `RRescueFinal` | the three writes of the `rescue` of `execute_or_wait` (511) |
+| `RFast`, `RMutex`, `RPending`, `RUnlock` | `execute_or_wait` (493): the unlocked fast path, `@mutex.synchronize`, `pending?`, and the end of the block |
+| `RFlush1`, `RFlush2`, `RWarn`, `RFlush3`, `RCast` | `ensure_result` (323), outside every lock: `flush` and `pump_retries`; the second `flush`; `handle_warnings` and `finish_log(exception: @error)`; the last `flush`; `cast_result` |
 | `RChoose` | the reader's next call; `transaction do` is `TransactionManager#within_new_transaction`, which holds the connection's `@lock` to the end of the block |
 | `RFinalize`, `RWriteLock` | `Session#finalize`: `@active.make_false`, and with `wait` the write lock |
 | `OCheckout`, `OCheckin` | another thread's `checkout` and `checkin` of the connection the query ran on |
 | `OPinned`, `OQuery`, `OQueryRel` | in a transactional test, another thread's `with_connection`, through `CoLock`, `CoMon` and `CoRet`, and a query of its own under the connection's `@lock` |
 | `SessionEnds` | `Session#finalize` on a thread that is not the reader |
-| `ExLock`, `ExLockRel`, `ExRescueSettle`, `ExFinishLog`, `CancelTry`, `CancelPending`, `CancelFinal`, `CancelAvail`, `CancelUnlock` | the lines the fix designs add, one step each |
+| `ExLock`, `ExLockRel`, `ExRescueSettle`, `ExFinishLog`, `REnded` | the lines the fix designs add, one step each |
 
 ### Properties
 
@@ -169,7 +171,7 @@ One step is one critical section or one unlocked access. `execute_intent`, `pump
 | `SettledByOwner`, `RetriedByOwner` | two of those kinds on their own: `settle_failure`, which marks the connection's transaction dirty under its lock, and `attempt_retry` |
 | `AdapterNotNil` | nothing calls the intent's adapter while `@adapter` is `nil`, as it is from `async_schedule!` until somebody runs the query |
 | `RetriesSpent` | a failure that can be retried, with budget left, is not given up |
-| `CanceledNeverSent` | a query that `cancel` cancelled was not sent, and nobody sends it later |
+| `CanceledNeverSent` | a query that `cancel` cancelled was not sent, and nobody sends it later. With design 5 the same of a query that `execute_or_wait` cancels under the mutex, not every read that raises `Canceled` |
 | `NoLockCycle` | the executor does not wait for the connection's lock with the mutex, in `execute_intent` or in a `settle_failure` that has something to settle, while the reader waits for the mutex with that lock |
 | `NotInTransaction` | the executor sends nothing on the reader's connection inside the reader's transaction block |
 | `SessionQuiet` | once `finalize(true)` has returned, the executor is not running the query |
@@ -195,15 +197,15 @@ Each checks `UsedByOwner`, `NoFinalizedError`, `DeliveredOnce`, `AdapterNotNil`,
 | `main_caller_runs_fallback` | the same without a lease | holds, 271 states |
 | `main_retries` | failures that can be retried, a budget of two | holds, 7,390 states |
 | `main_retries_fallback` | the same with a budget of one and no lease | holds, 14,099 states |
-| `main_cancel` | `cancel` at any point before the read, a retry | holds, 14,498 states |
+| `main_cancel` | `cancel` at any point before the read, a retry | holds, 9,098 states |
 | `main_session_waits` | `finalize(true)`, a retry | holds, 5,111 states |
 | `main_in_transaction` | the reader reads inside a transaction block on its own connection | holds, 4,379 states |
 | `pinned` | a transactional test, a retry, `finalize(true)`, and another thread of the test that checks the connection out and queries | holds, 12,952 states |
 | `pinned_in_transaction` | a transactional test that reads inside a transaction block: the safety properties but `NoLockCycle`, without the liveness | holds, 5,244 states |
 
-`main_cancel` holds because `cancel` changes nothing those properties see: see `cancel_still_sent`.
+`main_cancel` checks `CanceledNeverSent` too, since #60648.
 
-### Open on main
+### Open at the pin
 
 | Configuration | Differs from `main` in | Result |
 |---|---|---|
@@ -217,7 +219,6 @@ Each checks `UsedByOwner`, `NoFinalizedError`, `DeliveredOnce`, `AdapterNotNil`,
 | `reader_raises_early` | the reader's first attempt may raise before the `begin` of `execute_intent` | `UsedByOwner` violated in 34 states |
 | `session_ends_elsewhere` | another thread may end the session | `AdapterNotNil` violated in 4 states |
 | `executor_fails_first` | the executor's connection may not be ready | `NoFinalizedError` violated in 32 states |
-| `cancel_still_sent` | the reader may cancel | `CanceledNeverSent` violated in 15 states |
 
 ### Fix designs
 
@@ -230,28 +231,46 @@ Each checks every property above but `TouchedByOwner`, with both liveness proper
 | `settle_escaped_raises_early` | 1 | a first attempt that raises early, a retry; without the same three | holds, 5,527 states |
 | `settle_escaped_caller_runs` | 1 | not ready, `caller_runs` | holds, 98 states |
 | `settle_escaped_pinned` | 1 | pinned, no lease, not ready, a retry | holds, 18,378 states |
-| `cancel_settles` | 2 | `cancel`, a retry; without the same three | holds, 9,098 states |
 | `lock_before_mutex` | 3 | pinned, a read inside a transaction block, a retry, `finalize(true)` | holds, 17,015 states |
 | `lock_before_mutex_caller_runs` | 3 | pinned, `caller_runs`, a transaction block | holds, 553 states |
 | `finish_failed_log` | 4 | a retry budget of two | holds, 4,624 states |
 | `finish_failed_log_fallback` | 4 | a retry, no lease | holds, 10,411 states |
 | `finish_failed_log_session_waits` | 4 | a retry, `finalize(true)` | holds, 3,183 states |
+| `ended_cancels` | 5 | another thread may end the session, a retry; without the two event properties, `SettledByOwner` and `RetriedByOwner`, as in the seven below | holds, 7,030 states |
+| `ended_cancels_fallback` | 5 | the same, no lease | holds, 11,439 states |
+| `ended_cancels_caller_runs` | 5 | the same, `caller_runs` | holds, 158 states |
+| `ended_cancels_cancel` | 5 | the same, `cancel`, a retry | holds, 12,395 states |
+| `ended_cancels_session_waits` | 5 | the same, and the reader ends it with `finalize(true)`, a retry | holds, 7,150 states |
+| `ended_cancels_in_transaction` | 5 | the same, a read inside a transaction block | holds, 6,592 states |
+| `ended_cancels_pinned` | 5 | the same, pinned, a retry, `finalize(true)` | holds, 29,102 states |
+| `ended_cancels_session_stays` | 5 | as `ended_cancels`, but only the reader ends the session | holds, 3,275 states |
 
-The four together, one configuration for each shape:
+The four together with #60648, one configuration for each shape. In these the session ends only when the reader ends it:
 
 | Configuration | Result | Configuration | Result |
 |---|---|---|---|
-| `fixed_main` | holds, 1,758 states | `fixed_pinned_in_transaction` | holds, 17,029 states |
-| `fixed_fallback` | holds, 6,143 states | `fixed_pinned_caller_runs` | holds, 530 states |
-| `fixed_caller_runs` | holds, 77 states | `fixed_pinned_cancel` | holds, 18,371 states |
-| `fixed_caller_runs_fallback` | holds, 281 states | `fixed_pinned_fallback` | holds, 18,903 states |
-| `fixed_retries` | holds, 5,173 states | `fixed_not_ready` | holds, 4,872 states |
-| `fixed_retries_fallback` | holds, 11,933 states | `fixed_not_ready_fallback` | holds, 8,921 states |
-| `fixed_cancel` | holds, 5,963 states | `fixed_not_ready_caller_runs` | holds, 107 states |
-| `fixed_session_waits` | holds, 3,552 states | `fixed_not_ready_cancel` | holds, 4,417 states |
-| `fixed_in_transaction` | holds, 3,113 states | `fixed_raises_early` | holds, 4,132 states |
-| `fixed_pinned` | holds, 13,333 states | `fixed_raises_early_caller_runs` | holds, 103 states |
-| `fixed_session_ends` | another thread ends the session, without `AdapterNotNil`: holds, 10,271 states | `fixed_raises_early_fallback` | without `RetriedByOwner`: holds, 9,111 states |
+| `fixed_main` | holds, 1,340 states | `fixed_pinned_in_transaction` | holds, 17,129 states |
+| `fixed_fallback` | holds, 5,307 states | `fixed_pinned_caller_runs` | holds, 530 states |
+| `fixed_caller_runs` | holds, 77 states | `fixed_pinned_cancel` | holds, 18,546 states |
+| `fixed_caller_runs_fallback` | holds, 281 states | `fixed_pinned_fallback` | holds, 19,053 states |
+| `fixed_retries` | holds, 3,939 states | `fixed_not_ready` | holds, 3,728 states |
+| `fixed_retries_fallback` | holds, 10,281 states | `fixed_not_ready_fallback` | holds, 7,767 states |
+| `fixed_cancel` | holds, 4,230 states | `fixed_not_ready_caller_runs` | holds, 107 states |
+| `fixed_session_waits` | holds, 2,702 states | `fixed_not_ready_cancel` | holds, 3,176 states |
+| `fixed_in_transaction` | holds, 2,401 states | `fixed_raises_early` | holds, 3,132 states |
+| `fixed_pinned` | holds, 13,433 states | `fixed_raises_early_caller_runs` | holds, 103 states |
+| | | `fixed_raises_early_fallback` | without `RetriedByOwner`: holds, 7,927 states |
+
+The four together when another thread may end the session at any point, with `AdapterNotNil`:
+
+| Configuration | Shape | Result |
+|---|---|---|
+| `fixed_session_ends` | not ready on the executor, a retry | holds, 7,082 states |
+| `fixed_session_ends_fallback` | not ready on either thread, no lease | holds, 16,229 states |
+| `fixed_session_ends_cancel` | not ready, `cancel` | holds, 7,499 states |
+| `fixed_session_ends_caller_runs` | not ready, `caller_runs` | holds, 234 states |
+| `fixed_session_ends_pinned` | pinned, a read inside a transaction block, a retry, `finalize(true)` | holds, 38,204 states |
+| `fixed_session_ends_raises_early` | a first attempt that raises early, a retry | holds, 6,980 states |
 
 What the four leave, and the what-if of a retry that raises early:
 
@@ -262,16 +281,17 @@ What the four leave, and the what-if of a retry that raises early:
 | `retry_raises_early` | main, the what-if on the executor, another thread may end the session | `UsedByOwner` violated in 35 states |
 | `retry_raises_early_settled` | design 1 alone, the what-if on the executor | `UsedByOwner` violated in 32 states |
 | `fixed_retry_given_up` | the four designs, the what-if on the executor, a budget of two | `RetriesSpent` violated in 26 states |
-| `fixed_retry_raises_early` | the four designs, the same what-if with a session that may end, a budget of two; without `RetriesSpent` and `AdapterNotNil` | holds, 14,143 states |
-| `fixed_retry_raises_early_reader` | the four designs, the what-if on either thread, no lease, a budget of two; without the same two | holds, 22,901 states |
+| `fixed_retry_raises_early` | the four designs, the same what-if with a session that may end, a budget of two; without `RetriesSpent` | holds, 9,780 states |
+| `fixed_retry_raises_early_reader` | the four designs, the what-if on either thread, no lease, a budget of two; without `RetriesSpent` | holds, 19,697 states |
 
 ### Replay
 
 | Configuration | Differs from `main` in | Result |
 |---|---|---|
-| `before_60600` | `CastBeforeRelease = FALSE` | `UsedByOwner` violated in 24 states |
+| `before_60600` | `CastBeforeRelease = FALSE`, and `CancelSettles = FALSE` as the code was then | `UsedByOwner` violated in 24 states |
+| `before_60648` | `CancelSettles = FALSE`, and the reader may cancel | `CanceledNeverSent` violated in 15 states |
 
-## Open findings
+## Findings at the pin
 
 ### A failed query's event is lost, or published twice
 
@@ -353,7 +373,7 @@ sequenceDiagram
   end
 ```
 
-`handle_warnings` reads `ActiveRecord.db_warnings_action` and calls it for each warning; it sends nothing itself. What the property is for is the owner check of [#60621](https://github.com/rails/rails/pull/60621), which merged after this pin (`0d690b5060c6`). As merged, the check is the lock of a connection that is not pinned, `ConcurrentUseCheck#synchronize` (`abstract_adapter.rb` 320 at `14f787fbfe3`): it sees a use that takes the connection's `@lock`, and raises when the owner is inside that lock. Of the kinds below, `query` and `dirty` take the lock, and so does a `cast` that sends a query. `log`, `warnings`, `retry` and `config` do not, so the check does not see the reader's calls of those four: `reader_touches_test.rb` passes on `14f787fbfe3` as it does on the pin. The model marks each use of a connection with its kind, so that the check can be added as a switch over the same steps:
+`handle_warnings` reads `ActiveRecord.db_warnings_action` and calls it for each warning; it sends nothing itself. What the property is for is the owner check of [#60621](https://github.com/rails/rails/pull/60621) (`0d690b5060c6`), which this pin has and the model does not. As merged, the check is the lock of a connection that is not pinned, `ConcurrentUseCheck#synchronize` (`abstract_adapter.rb` 325): it sees a use that takes the connection's `@lock`, and raises when the owner is inside that lock. Of the kinds below, `query` and `dirty` take the lock, and so does a `cast` that sends a query. `log`, `warnings`, `retry` and `config` do not, so the check does not see the reader's calls of those four: `reader_touches_test.rb` passes on the pin as it did before the check. The model marks each use of a connection with its kind, so that the check can be added as a switch over the same steps:
 
 | Kind | Ruby | By a thread that does not own the connection, on main |
 |---|---|---|
@@ -391,7 +411,7 @@ sequenceDiagram
   end
 ```
 
-Outside a transaction block the same test is safe: the reader holds the lock only for the length of a query. So is the application, where the executor has a connection of its own and its lock never waits: `NullLock` at this pin, and a `ConcurrentUseCheck` since #60621 (`main_in_transaction`).
+Outside a transaction block the same test is safe: the reader holds the lock only for the length of a query. So is the application, where the executor has a connection of its own and its lock never waits: a `ConcurrentUseCheck` since #60621, which the model has as the `NullLock` it was (`main_in_transaction`).
 
 `pinned_deadlock_test.rb` gets out of it with a `Timeout` of one second around the read; a test suite waits for ever.
 
@@ -428,10 +448,6 @@ sequenceDiagram
 ```
 
 The log the executor started for that query is never finished either: `log_handle` stays set. In `failed_before_send_test.rb` the reader gives its lease back first, as in the configuration, so that its fallback checks a connection out and in.
-
-### `cancel` cancels nothing
-
-`cancel_still_sent`. `QueryIntent#cancel` sets `@error` to a `Canceled` and nothing else. `pending?` does not look at `@error`, so the executor sends the query, `deliver_result` clears `@error`, and `FutureResult#result` returns the rows. A reader that gets there before the executor sends it itself, which is the trace TLC reports. `canceled?` is true only once the session is over. It needs no interleaving, and `cancel_test.rb` shows it. `Relation#reset` calls it for a relation that was scheduled and not read.
 
 ### A fallback that raises before it sends lets the reader cast on the executor's connection
 
@@ -486,20 +502,20 @@ sequenceDiagram
 
 The second is one call later. `FutureResult#result` tests `canceled?`, and `execute_or_wait` tests `pending?` with the mutex. A session that ends between the two makes the intent neither, nobody runs the query, and `ensure_result` calls `adapter.handle_warnings`: `NoMethodError` again.
 
-A session belongs to the thread that scheduled the query, and that thread ends it. So the reader here is another thread that was handed the future, or the request's thread when something else ends its session. `session_ends_test.rb` has a test for each of the two, with the session ended from another thread at that point; in the second, reading the future again raises `Canceled`. None of the four designs changes either.
+A session belongs to the thread that scheduled the query, and that thread ends it. So the reader here is another thread that was handed the future, or the request's thread when something else ends its session. `session_ends_test.rb` has a test for each of the two, with the session ended from another thread at that point; in the second, reading the future again raises `Canceled`. Design 5 is for both.
 
 ## Fix designs
 
-Four designs, one for each of four bugs above, each a switch that is `FALSE` on main. Each was checked alone and with the other three, in 21 shapes: the eleven of main, and ten more with a connection that is not ready, a first attempt that raises early, and a pinned connection with `caller_runs`, `cancel` or a reader without a lease. The Rails diff of each is in `designs/`, against `fee38901ff7`; all apply to `50c28776423` too, where none of the files the model covers has changed.
+Four designs, numbered 1, 3, 4 and 5, each a switch that is `FALSE` on main. Design 2, for `cancel`, merged as [#60648](https://github.com/rails/rails/pull/60648) and is under [the replays](#replay-60648-cancel-settles-the-intent). Each design was checked alone and with the others, on a main that has #60648, in 21 shapes: the eleven of main, and ten more with a connection that is not ready, a first attempt that raises early, and a pinned connection with `caller_runs`, `cancel` or a reader without a lease. Design 5 was checked in the same 21 shapes with another thread that may end the session at any point, alone and on top of design 1, of 3, of 4, of 1 with 4, and of the three. The Rails diff of each is in `designs/`, against `fa97e1c4ddc`; all apply to `6fa15bd5620` too, where none of the files the model covers has changed.
 
 | Design | Switch | Diff | Fixes, alone | In how many of the 21 shapes |
 |---|---|---|---|---|
 | 1 | `SettleEscaped` | `designs/1_settle_escaped.diff` | `NoFinalizedError`, and with it `NothingLeased`; `SettledByOwner`; `UsedByOwner` after an early raise | 8, 5 and 2 |
-| 2 | `CancelSettles` | `designs/2_cancel_settles.diff` | `CanceledNeverSent` | 3 |
 | 3 | `LockBeforeMutex` | `designs/3_lock_before_mutex.diff` | `NoLockCycle`, and the two liveness properties | 2 |
 | 4 | `FinishFailedLog` | `designs/4_finish_failed_log.diff` | `OneEvent`, `EventReachesSubscribers`, `RetriedByOwner` | 10 |
+| 5 | `EndedCancels` | `designs/5_ended_cancels.diff` | `AdapterNotNil` | 21, when another thread may end the session |
 
-No design alone makes a property fail that holds on main, in any shape. With the four, every property but `TouchedByOwner` holds in every shape, with one exception: `RetriedByOwner` in `fixed_raises_early_fallback`, which is described under design 1. `TouchedByOwner` stays violated, by `handle_warnings` and `async_enabled?`: that is `reader_touches`, for #60621. `designs/1_and_4.diff` and `designs/all.diff` are the combinations.
+No design alone makes a property fail that holds on main, in any shape. With the four, every property but `TouchedByOwner` holds in every shape, with one exception: `RetriedByOwner` in `fixed_raises_early_fallback`, which is described under design 1. `TouchedByOwner` stays violated by `handle_warnings` (`reader_touches`). Design 5 removes the call of `async_enabled?` on the executor's connection. Designs 1 and 4 have since merged together as [#60652](https://github.com/rails/rails/pull/60652) (`2aec7ea9288`), after this pin: their replay is pending, and they are designs here until it is done. `designs/1_and_4.diff` and `designs/all.diff` are the combinations; `all.diff` is the four. Design 5 touches different lines of `query_intent.rb` from the others and applies independently.
 
 ### 1. An exception out of `run_query!` makes the result available
 
@@ -549,59 +565,9 @@ The reader's side is the same line. Its fallback that failed is settled inside t
 
 What it leaves: a fallback without a lease that raised before its `begin` still calls `attempt_retry` on the connection it checked in, from the `pump_retries` of `ensure_result` (`fixed_retry_asked_after_checkin`, 18 states). The intent is not finalized there, since nothing started its log. `attempt_retry` returns false for a query with no retry budget, so nothing follows from it; it is one more call for the owner check of #60621.
 
-### 2. `cancel` settles the intent, with the mutex
-
-For `cancel_still_sent`.
-
-```ruby
-def cancel
-  return unless pending?
-  # Whoever holds the mutex is running the query: too late to cancel it.
-  return unless @mutex.try_lock
-
-  begin
-    if pending?
-      @error = FutureResult::Canceled.new
-      @finalized = true
-      @raw_result_available = true
-    end
-  ensure
-    @mutex.unlock
-  end
-end
-```
-
-```mermaid
-sequenceDiagram
-  autonumber
-  participant R as reader
-  participant I as QueryIntent
-  participant E as executor thread
-  participant S as server
-  alt on main
-    R->>I: cancel: pending?, @error = Canceled
-    E->>I: execute_or_skip: pending? is still true, @mutex.try_lock
-    rect rgb(255, 225, 225)
-      E->>S: perform_query
-      Note over R,S: ✗ CanceledNeverSent
-    end
-    E->>I: deliver_result: @error = nil
-    R->>I: result: the rows
-  else design 2
-    R->>I: cancel: pending?, @mutex.try_lock
-    Note over R: holds the intent's mutex
-    R->>I: pending? again: @error = Canceled,<br/>@finalized = true, @raw_result_available = true
-    R->>I: @mutex.unlock
-    E->>I: execute_or_skip: not pending?, so it returns
-    R->>I: result: raise Canceled
-  end
-```
-
-`cancel` does not wait: when the executor holds the mutex the query is running, and `cancel` returns, as it does today for a query that is no longer pending. `@finalized` keeps `ensure_result` from calling an adapter the intent does not have. `FutureResult#result` then raises `Canceled`, since `ensure_result` raises `@error`. On main it does so once the session is over, and in one race: `cancel` tests `pending?`, the executor delivers the rows, and the unlocked `@error = Canceled` lands after `deliver_result` cleared it. The design takes that race away with the second `pending?`.
-
 ### 3. The connection's lock before the intent's mutex
 
-For `pinned_deadlock` and `pinned_reader_hangs`. `execute_or_skip` takes the connection's lock around the `try_lock` and everything the mutex guards. Outside a transactional test that lock is `NullLock` at this pin, and nothing changes. Since #60621 it is a `ConcurrentUseCheck`, which has its paragraph below.
+For `pinned_deadlock` and `pinned_reader_hangs`. `execute_or_skip` takes the connection's lock around the `try_lock` and everything the mutex guards. Outside a transactional test that lock was `NullLock`, as it is in the model, and nothing changes. Since #60621 it is a `ConcurrentUseCheck`, which has its paragraph below.
 
 ```ruby
 @pool.with_connection do |connection|
@@ -662,11 +628,11 @@ sequenceDiagram
 
 The one place where a thread takes the connection's lock while it holds the mutex is the reader's fallback. The executor that holds the lock then does not wait for the mutex: its `try_lock` fails and it lets the lock go. `fixed_pinned_fallback` and `lock_before_mutex` hold `NoLockCycle`, `ReaderReturns` and `AllReturn` with the third thread checking out and querying at any point. `unpin_connection!` takes the two in the same order; it is not in the model.
 
-**With the owner check of #60621.** It merged after the pin and the model does not have it, so this is from reading `14f787fbfe3` and from the Ruby runs on it. Outside a transactional test the connection's lock is now a `ConcurrentUseCheck` (`abstract_adapter.rb` 298). Its `synchronize` (320) never waits. For the connection's `@owner` it marks the owner as inside for the length of the block (324 to 334), and yields at once when the owner is inside already (325). For any other thread it raises when the owner is inside (335). The executor takes the lock of design 3 inside `with_connection`, which has leased the connection to it (`lease`, 438). It is the owner, so the check cannot raise for it, and the locks it takes inside that block, in `execute_intent` (`database_statements.rb` 755), `deliver_result` and `settle_failure`, are the reentrant case. A connection pinned with a lock keeps its `ThreadMonitor` (`connection_pool.rb` 437), so the deadlock and its fix are as above.
+**With the owner check of #60621.** The model does not have it, so this is from reading the pin and from the Ruby runs on it. Outside a transactional test the connection's lock is now a `ConcurrentUseCheck` (`abstract_adapter.rb` 315). Its `synchronize` (325) never waits. For the connection's `@owner` it marks the owner as inside for the length of the block, and yields at once when the owner is inside already. For any other thread it raises when the owner is inside. The executor takes the lock of design 3 inside `with_connection`, which has leased the connection to it (`lease`, 431). It is the owner, so the check cannot raise for it, and the locks it takes inside that block, in `execute_intent` (`database_statements.rb` 755), `deliver_result` and `settle_failure`, are the reentrant case. A connection pinned with a lock keeps its `ThreadMonitor` (`connection_pool.rb` 437, `abstract_adapter.rb` 297), so the deadlock and its fix are as above.
 
-What the design changes there is how long the executor counts as inside: the whole of its section, where today it is each query and the checkin (`connection_pool.rb` 760). The mutex keeps the reader out of that section, but for the moment between `@mutex.unlock` and the end of the lock's block. The one call of the reader that takes the lock of the executor's connection is `settle_failure` (`query_intent.rb` 396), for a failure nobody settled. With design 1 the executor leaves none: `SettledByOwner` holds in every shape. Without it, by reading, the same call can already raise on `14f787fbfe3` when it lands inside the executor's checkin; no test here reaches that.
+What the design changes there is how long the executor counts as inside: the whole of its section, where today it is each query and the checkin (`connection_pool.rb` 760). The mutex keeps the reader out of that section, but for the moment between `@mutex.unlock` and the end of the lock's block. The one call of the reader that takes the lock of the executor's connection is `settle_failure` (`query_intent.rb` 407), for a failure nobody settled. With design 1 the executor leaves none: `SettledByOwner` holds in every shape. Without it, by reading, the same call can already raise on the pin when it lands inside the executor's checkin; no test here reaches that.
 
-**It changes one test of Rails.** `test_load_async_instrumentation_is_thread_safe` in `load_async_test.rb` holds the executor inside `start_intent_log` until the test's thread has run `Post.count`. With design 3 the executor is inside the pinned connection's lock there, `Post.count` waits for that lock, and the test hangs: on SQLite and on PostgreSQL, with design 3 alone and with the four. Nothing outside a test parks the executor on the test's thread. The same test with the executor let go after half a second passes on `fee38901ff7`, with design 3 and with the four, so a PR for design 3 has to change how that test holds the executor. It is also the cost of the design: in a transactional test, a query of the test's thread now waits for the executor's `start_intent_log` as well as for its query.
+**It changes one test of Rails.** `test_load_async_instrumentation_is_thread_safe` in `load_async_test.rb` holds the executor inside `start_intent_log` until the test's thread has run `Post.count`. With design 3 the executor is inside the pinned connection's lock there, `Post.count` waits for that lock, and the test hangs: on SQLite and on PostgreSQL, with design 3 alone and with the designs together. Nothing outside a test parks the executor on the test's thread. The same test with the executor let go after half a second passes with design 3 and with the designs together (run on `fee38901ff7`), so a PR for design 3 has to change how that test holds the executor. It is also the cost of the design: in a transactional test, a query of the test's thread now waits for the executor's `start_intent_log` as well as for its query.
 
 ### 4. The executor finishes the log of a failure before it unlocks the mutex
 
@@ -720,6 +686,83 @@ The line in the `rescue` is for an error that did not go through the `rescue Exc
 
 `finish_log` itself does not raise in the model. In Ruby `finish_intent_log` clears the handle before it reads `exception.message` and calls `handle.finish`; an error there, in the new call inside the `begin`, would go to the `rescue`, whose own `finish_log` finds the intent finalized, and the event would be lost as it is today when the same error is raised in the executor's checkin.
 
+### 5. Reading a skipped query raises `Canceled`
+
+For `session_ends_elsewhere`. Rails already says what a query is whose session ended: `canceled?`, and `FutureResult#result` raises `FutureResult::Canceled` for it. That is what the request's own thread gets after an exception ended its request (`connection_management_test.rb`, "cancel asynchronous queries if an exception is raised"), and what the reader of the finding gets today when it reads a second time. In the two races the intent is no longer pending, but no thread has picked up a connection. The design makes both give the same answer as everywhere else:
+
+```ruby
+def future_result
+  # A scheduled intent can still be waiting for an adapter when its
+  # session ends. Let the future report the cancellation.
+  if @session
+    FutureResult.new(self)
+  else
+    FutureResult.wrap(cast_result)
+  end
+end
+
+# execute_or_wait, with the mutex
+if pending?
+  # the fallback, as today
+elsif @raw_result_available || @adapter
+  # Result was computed by background thread while we waited for mutex
+  @lock_wait = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond) - start
+else
+  # The session ended before anybody ran the query, and nobody will.
+  raise FutureResult::Canceled
+end
+```
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant R as reader
+  participant I as QueryIntent
+  participant S as Session
+  participant O as another thread
+  R->>I: select_all(async: true): async_schedule!, @adapter = nil
+  alt on main, the session ends before select_all returns
+    O->>S: finalize: @active.make_false
+    R->>I: future_result: pending? is false
+    rect rgb(255, 225, 225)
+      R->>I: can_run_async?: adapter.async_enabled?
+      Note over R,O: ✗ AdapterNotNil: NoMethodError out of select_all
+    end
+  else design 5, the same
+    O->>S: finalize: @active.make_false
+    R->>I: future_result: @session is set, so a FutureResult
+    R->>I: result: canceled?, so raise Canceled
+  else on main, the session ends inside FutureResult#result
+    R->>I: result: canceled? is false
+    O->>S: finalize: @active.make_false
+    Note over R: holds the intent's mutex
+    R->>I: execute_or_wait: pending? is false, so nothing to do
+    Note over R: holds no lock
+    rect rgb(255, 225, 225)
+      R->>I: ensure_result: adapter.handle_warnings
+      Note over R,O: ✗ AdapterNotNil: NoMethodError out of result
+    end
+  else design 5, the same
+    R->>I: result: canceled? is false
+    O->>S: finalize: @active.make_false
+    Note over R: holds the intent's mutex
+    R->>I: execute_or_wait: not pending?, no result and no @adapter:<br/>raise Canceled
+    R->>I: rescue: @error = Canceled,<br/>@raw_result_available = true, @finalized = true
+    Note over R: holds no lock
+    R->>I: ensure_result: no adapter is asked, raise @error
+  end
+```
+
+**What the caller sees.** Before: `NoMethodError`, undefined method `async_enabled?` for nil, out of `select_all(async: true)` and so out of `Relation#load_async`; or undefined method `handle_warnings` for nil out of the first read, and `Canceled` out of the second. After: `select_all` and `load_async` return, the future is `canceled?`, and every read raises `FutureResult::Canceled`. In both tests the executor has not started the query and never sends it.
+
+A cancelled read does not stop a running executor. It can pass its last `pending?` with the mutex, then another thread can end the session before `@adapter = connection`. The reader can already get `Canceled` from `FutureResult#result` when the executor sends the query. Only the second branch of the fix, inside `execute_or_wait`, holds the mutex and knows nobody will send it.
+
+**Why `@session`.** `select_all` calls `execute!` before `future_result`. Only `async_schedule!` sets `@session`, so it records the decision `execute!` already made. An unscheduled query still returns `FutureResult.wrap(cast_result)`. A scheduled one returns a future even if the executor has finished or the session has ended. There is no second check of `async_enabled?` on a possibly different connection.
+
+**Why check under the mutex.** A reader already past `canceled?` can find a result, or an adapter with a failure that nobody has settled yet. It still handles either as before. Only if neither is there and `pending?` is false has the session ended before anybody ran the query. The existing `rescue` of `execute_or_wait` settles it: it sets `@raw_result_available` and `@finalized` for an error without an adapter, on main and with design 1, and `ensure_result` asks an adapter nothing for an intent like that.
+
+Skipping warnings with `adapter&.` would still leave `cast_result` with nothing to cast. Running the fallback on the reader's connection instead would start a query for a session that is over.
+
 ### 1 and 4 belong in one pull request
 
 They change the same `rescue` of `execute_or_skip`, and design 1 without design 4 leaves an intent that is available and not finalized, which is what the reader's `pump_retries` acts on.
@@ -765,27 +808,19 @@ sequenceDiagram
   end
 ```
 
-`fixed_retry_raises_early` and `fixed_retry_raises_early_reader` hold, with a budget of two. What the two designs give up is the retry: the executor finalizes a failure that could have been retried with the budget that is left (`fixed_retry_given_up`, `RetriesSpent` in 26 states), where main lets the reader retry it, on a connection it does not hold. Those two configurations therefore leave `RetriesSpent` out, and `AdapterNotNil`, which a session that ends elsewhere violates on its own.
+`fixed_retry_raises_early` and `fixed_retry_raises_early_reader` hold, with a budget of two. What the two designs give up is the retry: the executor finalizes a failure that could have been retried with the budget that is left (`fixed_retry_given_up`, `RetriesSpent` in 26 states), where main lets the reader retry it, on a connection it does not hold. Those two configurations leave out `RetriesSpent`, but check `AdapterNotNil` with design 5.
 
 It is a what-if because nothing found in the Ruby raises there on a retry. What `execute_intent` runs before its `begin` is `processed_sql`, which is memoized, `type_casted_binds` and `materialize_transactions`, and none was found to raise an error that `retryable_failure?` accepts on a retry of a scheduled query. Outside a transactional test the executor's connection has no transaction to materialize. On a first attempt the same three can raise, which is `reader_raises_early`, and there design 4's line is what keeps the reader from asking the executor's connection for a retry: without it `RetriedByOwner` fails (mutation 4c below).
 
 ### The checks have teeth
 
-Each line of a design was removed or moved, one at a time, with the four designs on. "Holds" is said where a mutation changes nothing the model can see.
+The mutations of 1, 3 and 4 were checked before #60648 merged, with its switch on. Those of 5 were checked after it, with another thread that can end the session. The mutations of what #60648 merged are under its replay. "Holds" is said where a mutation changes nothing the model can see.
 
 | | Mutation | Shape | Breaks |
 |---|---|---|---|
 | 1a | the executor's rescue does not set `@raw_result_available` | not ready | `NoFinalizedError`, `NothingLeased` |
 | 1b | the reader's rescue sets it only `unless @adapter`, as on main | not ready, no lease | `SettledByOwner`, `NoFinalizedError`, `NothingLeased` |
 | 1b | the same | a first attempt that raises early | also `UsedByOwner`, `RetriesSpent`, the two event properties |
-| 2a | `cancel` does not set `@raw_result_available` | `cancel` | `CanceledNeverSent`, `NoFinalizedError`, `EventReachesSubscribers`, `NothingLeased` |
-| 2b | `cancel` does not set `@finalized` | `cancel` | `AdapterNotNil` |
-| 2c | `cancel` without the mutex | `cancel` | `CanceledNeverSent`, `NoFinalizedError`, `RetriesSpent`, `EventReachesSubscribers`, `NothingLeased` |
-| 2d | no second `pending?`, with the mutex | `cancel` | `CanceledNeverSent` |
-| 2e | no `@mutex.unlock` | `cancel` | `NothingLeased`, the liveness |
-| 2f | `@raw_result_available` before `@error` and `@finalized` | `cancel` | holds: the three writes are inside the mutex |
-| 2g | `@mutex.synchronize` in place of `try_lock`, without design 3 | pinned, `cancel` | `NoLockCycle`, the liveness: a `cancel` inside a transaction block is the deadlock again |
-| 2g | the same, with design 3 | pinned, `cancel` | holds |
 | 3a | the connection's lock after the `try_lock` | pinned, in a transaction | `NoLockCycle`, the liveness |
 | 3b | the lock released before `@mutex.unlock` | pinned, in a transaction | holds: by then the executor waits for nothing |
 | 3c | `@mutex.lock` in place of `try_lock`, with the connection's lock | pinned, in a transaction | the liveness |
@@ -797,22 +832,32 @@ Each line of a design was removed or moved, one at a time, with the four designs
 | 4c | the same | the what-if, a retry that raises early | `UsedByOwner`, `NoFinalizedError`, `RetriesSpent` and four more |
 | 4d | `finish_log` before `cast_before_release` | a retry budget of two | holds: nothing is cast after a failure |
 | 4e | `finish_log` before `pump_retries` | a retry budget of two | `RetriesSpent` |
+| 5a | `future_result` as on main | another thread may end the session: main, a retry, not ready, no lease, `caller_runs` | `AdapterNotNil` in all five |
+| 5b | no raise in `execute_or_wait` | the same five | `AdapterNotNil` in four; holds with `caller_runs`, where the reader that finds the session active runs the query itself |
+| 5c | the raise `unless @raw_result_available`, whatever `@adapter` is | the same five | holds with the other designs. With design 5 alone and a connection that is not ready, `CanceledNeverSent`: the executor sent the query and failed before sending its retry. The reader would replace that error with `Canceled` |
+| 5d | the raise `unless @adapter`, whatever `@raw_result_available` is | the same five | holds: the reader skips this branch after a failed fallback checkout, and `cancel` has already set `Canceled` |
+| 5e | the raise whenever the intent is not pending | the same five | `CanceledNeverSent` in four: a reader gets `Canceled` for a query that was sent |
 
 ### The designs in Ruby
 
-`designs/fixed_test.rb` has a test for what each design is for, and two controls: `cancel` on a query the executor is running, which returns while the executor still holds the mutex, and another thread of a transactional test whose checkout waits for the connection's lock while the executor runs, and which then queries. On `fee38901ff7` its eight tests give five failures and one error; with a design's diff its own tests pass and the others do not; with the four all eight pass. Five runs of each, with the same result.
+`designs/fixed_test.rb` has a test for what each design is for, and two controls: another thread of a transactional test whose checkout waits for the connection's lock while the executor runs, and which then queries, and a reader that was past `canceled?` when the session ended and whose query the executor had run, which gets its rows. On `fa97e1c4ddc` its nine tests give five failures and two errors; with a design's diff its own tests pass and the others do not; with the four all nine pass. Three runs of each, with the same result.
 
-The tests of the hazards fail where they should: `failed_before_send_test.rb` with design 1, `cancel_test.rb` with 2, `pinned_deadlock_test.rb` with 3, and two of the three tests of `failed_query_event_test.rb` with 4, whose third is a control. Each design leaves the other files as they are. `reader_touches_test.rb`, `cast_before_release_test.rb` and `session_ends_test.rb` pass with the four.
+The tests of the hazards fail where they should: `failed_before_send_test.rb` with design 1, `pinned_deadlock_test.rb` with 3, two of the three tests of `failed_query_event_test.rb` with 4, whose third is a control, and `session_ends_test.rb` with 5. Each design leaves the other files as they are. `reader_touches_test.rb`, `cast_before_release_test.rb` and `cancel_test.rb` pass with the four.
 
-Rails' own `asynchronous_queries_test.rb`, `relation/load_async_test.rb` and `connection_pool_test.rb`, with Rails' test helper and the gems of this repository's runner, on SQLite and on PostgreSQL:
+Design 5 was applied on top of each of the others: on 1, on 3, on 4, on 1 with 4 and on the three. It applies with no change, and `git merge` of a branch with design 5 and a branch with any of the others has no conflict.
 
-| | `asynchronous_queries_test.rb` | `load_async_test.rb` | `connection_pool_test.rb` |
-|---|---|---|---|
-| `fee38901ff7` | 24 runs pass | 42 runs pass | 195 runs pass |
-| designs 1, 2, 4, and 1 with 4 | pass | pass | pass |
-| design 3, and the four | pass | hangs in the test above; the other 41 pass | pass |
+Rails' own `asynchronous_queries_test.rb`, `relation/load_async_test.rb`, `connection_pool_test.rb` and `connection_management_test.rb`, with Rails' test helper and the gems of this repository's runner, on rails main `6fa15bd5620`, on SQLite:
 
-All of it was run again on rails main `14f787fbfe3`, which has the owner check of #60621, on SQLite. The six diffs apply unchanged. `designs/fixed_test.rb` gives what it gives on the pin, in three runs of each: five failures and one error without a design, none with the four, and with one design only its own tests pass. The tests of the hazards pass without a design, and with the four the same ones fail. Rails' three files pass without a design, with designs 1 and 4 together and with design 2 (24, 42 and 205 runs). With design 3 and with the four, `load_async_test.rb` hangs in the same test, its other 41 tests pass, and the other two files pass.
+| | `asynchronous_queries_test.rb` | `load_async_test.rb` | `connection_pool_test.rb` | `connection_management_test.rb` |
+|---|---|---|---|---|
+| `6fa15bd5620` | 26 runs pass | 42 runs pass | 205 runs, 2 skips | 16 runs pass |
+| design 5 | pass | pass | pass | pass |
+| designs 1, 4 and 5 | pass | pass | pass | pass |
+| all four | pass | hangs in the test above; the other 41 pass | pass | pass |
+
+On `734da2e653b`, with #60652 and #60650 merged, design 5 applies unchanged. All nine tests of `designs/fixed_test.rb` pass. The four Rails files above pass too (30, 43, 208 and 16 runs; two skips in `connection_pool_test.rb`). #60650 changes the test that hung.
+
+Designs 1, 3 and 4 were run before #60648 too, on `fee38901ff7` on SQLite and on PostgreSQL, and on `14f787fbfe3` on SQLite, with the same result. Design 5 was not run on PostgreSQL.
 
 ## Replay: #60600, a result cast on a connection that was released
 
@@ -845,11 +890,80 @@ The trace TLC reports is the shorter of the two: the reader casts while the exec
 
 The fast path's `!@mutex.locked?` is part of the fix: without it `main` violates `UsedByOwner`, since the reader would not wait for the cast.
 
+## Replay: #60648, `cancel` settles the intent
+
+`before_60648`. `QueryIntent#cancel` set `@error` to a `Canceled` and nothing else. `pending?` does not look at `@error`, so the executor sent the query, `deliver_result` cleared `@error`, and `FutureResult#result` returned the rows. A reader that got there before the executor sent it itself, which is the trace TLC reports. It needed no interleaving. `Relation#reset` calls `cancel` for a relation that was scheduled and not read.
+
+What merged is design 2 of this page, line for line:
+
+```ruby
+def cancel
+  return unless pending?
+  # Whoever holds the mutex is running the query: too late to cancel it.
+  return unless @mutex.try_lock
+
+  begin
+    if pending?
+      @error = FutureResult::Canceled.new
+      @finalized = true
+      @raw_result_available = true
+    end
+  ensure
+    @mutex.unlock
+  end
+end
+```
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant R as reader
+  participant I as QueryIntent
+  participant E as executor thread
+  participant S as server
+  alt before #60648
+    R->>I: cancel: pending?, @error = Canceled
+    E->>I: execute_or_skip: pending? is still true, @mutex.try_lock
+    rect rgb(255, 225, 225)
+      E->>S: perform_query
+      Note over R,S: ✗ CanceledNeverSent
+    end
+    E->>I: deliver_result: @error = nil
+    R->>I: result: the rows
+  else #60648
+    R->>I: cancel: pending?, @mutex.try_lock
+    Note over R: holds the intent's mutex
+    R->>I: pending? again: @error = Canceled,<br/>@finalized = true, @raw_result_available = true
+    R->>I: @mutex.unlock
+    E->>I: execute_or_skip: not pending?, so it returns
+    R->>I: result: raise Canceled
+  end
+```
+
+`cancel` does not wait: when the executor holds the mutex the query is running, and `cancel` returns, as it does for a query that is no longer pending. `@finalized` keeps `ensure_result` from calling an adapter the intent does not have. `FutureResult#result` then raises `Canceled`, since `ensure_result` raises `@error`. Before #60648 it did so once the session was over, and in one race: `cancel` tested `pending?`, the executor delivered the rows, and the unlocked `@error = Canceled` landed after `deliver_result` had cleared it. The second `pending?` takes that race away.
+
+The model has the merged `cancel` as seven steps, and `CancelSettles = TRUE` in every configuration of main and of the designs. Its lines were mutated while it was a design, with the other designs on:
+
+| Mutation | Shape | Breaks |
+|---|---|---|
+| `cancel` does not set `@raw_result_available` | `cancel` | `CanceledNeverSent`, `NoFinalizedError`, `EventReachesSubscribers`, `NothingLeased` |
+| `cancel` does not set `@finalized` | `cancel` | `AdapterNotNil` |
+| `cancel` without the mutex | `cancel` | `CanceledNeverSent`, `NoFinalizedError`, `RetriesSpent`, `EventReachesSubscribers`, `NothingLeased` |
+| no second `pending?`, with the mutex | `cancel` | `CanceledNeverSent` |
+| no `@mutex.unlock` | `cancel` | `NothingLeased`, the liveness |
+| `@raw_result_available` before `@error` and `@finalized` | `cancel` | holds: the three writes are inside the mutex |
+| `@mutex.synchronize` in place of `try_lock`, without design 3 | pinned, `cancel` | `NoLockCycle`, the liveness: a `cancel` inside a transaction block is the deadlock again |
+| the same, with design 3 | pinned, `cancel` | holds |
+
+`cancel_test.rb` asserts the fix, that a cancelled query is not sent and that reading it raises `Canceled`, with a control: `cancel` on a query the executor is running returns while the executor still holds the mutex, and the reader gets the rows. The first fails on `c1d14b9800a`, the first parent of the merge, and both pass on `fa97e1c4ddc`, the merge, in three runs on each.
+
+Besides #60648, the changes relevant to this model between `fee38901ff7` and this pin are in the connection lock. The owner check of #60621 is in `abstract_adapter.rb` and `connection_pool.rb`; it is not in the model, as [The reader still uses the executor's connection](#the-reader-still-uses-the-executors-connection) says. `connection_pool.rb` no longer enters the lock of a connection it saw pinned when that lock has become the check (`479ac2da8fe`), which is a pin taken away during a checkout and is not modelled. `future_result.rb` gained only two type annotations; the tracker and `database_statements.rb` did not change. The adapter's changes to command lookup and transaction invalidation are outside the model.
+
 ## The Ruby tests
 
 They run on SQLite with the stand-in for `cases/helper` and `load_async_helper.rb`, which wraps a method of the adapter for the length of a test and holds a query back from the executor.
 
-| Test | Asserts | On `fee38901ff7` |
+| Test | Asserts | On `fa97e1c4ddc` |
 |---|---|---|
 | `cast_before_release_test.rb` | the fix of #60600 | passes; fails on `bf7957a6acc` |
 | `failed_query_event_test.rb` | the hazard: no event, and two | passes |
@@ -857,22 +971,23 @@ They run on SQLite with the stand-in for `cases/helper` and `load_async_helper.r
 | `pinned_deadlock_test.rb` | the hazard: the read does not return in a second, with the lock and the mutex held as in the trace | passes |
 | `failed_before_send_test.rb` | the hazard: `FinalizedError`, from the executor's side and from the reader's, and a result cast on the executor's connection | passes |
 | `session_ends_test.rb` | the hazard: `NoMethodError` for `async_enabled?` on `nil`, and for `handle_warnings` | passes |
-| `cancel_test.rb` | the hazard: the cancelled query is sent and read | passes |
+| `cancel_test.rb` | the fix of #60648 | passes; its first test fails on `c1d14b9800a` |
 
-Each was run ten times on `fee38901ff7`; the third test of `failed_before_send_test.rb` and `session_ends_test.rb`, which are newer, five times. `designs/fixed_test.rb` asserts what the four designs are for, and is described with them.
+Each was run three times on `fa97e1c4ddc`. `designs/fixed_test.rb` asserts what the four designs are for, and is described with them.
 
 ## Not modelled
 
 - a `Timeout` or a kill of the executor or of the reader, in any step: `@mutex.unlock` and the checkin are in `ensure` blocks, and nothing here says what an interrupt between them leaves;
 - more than one scheduled query, and so the order of the executor's queue, its threads, and two intents in one connection's `@unfinalized_intents`;
 - more than one reader of the same `FutureResult`, and a `Promise` on it;
+- a session that ends before `async_schedule!` has stored it: `current_session` raises without a session, and one that ended in between is the same to the intent as one that ends right after;
 - what a query does to a transaction (`mark_transaction_dirty`, `materialize_transactions`, `invalidate_transaction`) beyond who calls it, and the retry budget's deadline and reconnect, which are in [`Adapter.tla`](../adapter/README.md);
 - `RangeError` in `run_query!`, and an error of `cast_before_release`, which is kept in `@cast_error`;
 - an error of `handle_warnings`, and warnings as more than a call on the connection;
 - an error of `finish_log` or `finish_intent_log` themselves, on main and in design 4;
 - the checkout as more than taking a connection nobody owns: the queue, the timeout, the reaper and `verify` on checkout are in [`Pool.tla`](../pool/README.md). The executor's checkout always finds a connection here;
 - the pinned connection as more than its lock and the pool's monitor around its checkout: `unpin_connection!`, a pin without `lock_thread`, `verify` on checkout, and a server thread of a system test as the reader;
-- the owner check of #60621, which merged after the pin: the uses of a connection are marked for it, and it is not a switch yet. What this page says of it is from reading `14f787fbfe3` and from the Ruby runs on it;
+- the owner check of #60621, which the pin has: the uses of a connection are marked for it, and it is not a switch yet. A connection that is not pinned has `NullLock` in the model. What this page says of the check is from reading the pin and from the Ruby runs on it;
 - the session's read-write lock as more than readers and one writer that waits for them: `Concurrent::ReadWriteLock` lets a writer in before readers that arrive later;
 - fibers as the isolation level, and the proxy pool of the Ractor handler, which has its own executor;
 - `Relation#load_async` above `select_all(async: true)`: `Relation#reset`, `exec_queries` and the query cache.
