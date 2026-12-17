@@ -1,10 +1,10 @@
 # `active_record/interrupt`
 
-A query abandoned by an exception that is not a `StandardError`: `Timeout.timeout`, `Thread#raise`, a fiber scheduler's cancel, `Thread#kill`. The model covers `AbstractAdapter` and `PostgreSQLAdapter` as of rails/rails `a42d5fc731f7` and `ConnectionPool` as of `bf7957a6acc4`, together with the server's side of each connection.
+A query abandoned by an exception that is not a `StandardError`: `Timeout.timeout`, `Thread#raise`, a fiber scheduler's cancel, `Thread#kill`. The model covers `AbstractAdapter`, `PostgreSQLAdapter` and `ConnectionPool` as of rails/rails `cdd145228daa`, together with the server's side of each connection.
 
 [rails/rails#60066](https://github.com/rails/rails/issues/60066) is the bug. [#60105](https://github.com/rails/rails/pull/60105) fixes it, and merged as `bd1d29a32690` with three changes this model was used to design (A, B and D below). [#60545](https://github.com/rails/rails/pull/60545) is the fourth, C, and merged as `599c887858bc`. Five more findings of the model are fixed: [#60561](https://github.com/rails/rails/pull/60561) keeps a `COMMIT` from reconnecting while a query is in flight, which widens B, and merged as `2a215b2ee499`; [#60562](https://github.com/rails/rails/pull/60562) keeps a transaction block in its transaction when a reconnect fails, E below, and merged as `96a9114192cb`; [#60564](https://github.com/rails/rails/pull/60564) keeps a connection that a transaction block threw away from being connected again, F below, and merged as `d02ce181e085`; [#60594](https://github.com/rails/rails/pull/60594) defers interrupts for all of the `ensure` that throws a connection away, G below, and merged as `c1c937c7c141`; and [#60598](https://github.com/rails/rails/pull/60598) takes a transaction that an interrupt left on the stack off it there, and merged as `8b2071180a6a`. [#60597](https://github.com/rails/rails/pull/60597), a finding of the adapter model, reconnects before `commit_transaction` pops its transaction, and merged as `a42d5fc731f7`; here it closes one of the traces of three interrupts before a `COMMIT`. [#59172](https://github.com/rails/rails/pull/59172), for a checkout behind maintenance that stalls, merged as `bf7957a6acc4` and is replayed here too.
 
-The model covers main only. The backports to 8-1-stable of #60105, #60545, #60561 and #60562 merged ([#60555](https://github.com/rails/rails/pull/60555), [#60560](https://github.com/rails/rails/pull/60560), [#60567](https://github.com/rails/rails/pull/60567), [#60568](https://github.com/rails/rails/pull/60568)), and that of #60564, [#60575](https://github.com/rails/rails/pull/60575), is open, and those of #60594 and #60598 are to come; #60597 is on main only. None was checked here.
+The model covers main only. No backport was checked here.
 
 ## Findings
 
@@ -25,11 +25,12 @@ The model covers main only. The backports to 8-1-stable of #60105, #60545, #6056
 | An interrupt once a block with `requires_new: true` returned leaves its savepoint on the stack, and the outer block returns with nothing committed | `before_60598` | fixed | #60598 | `interrupted_transaction_test.rb` |
 | Inside a transaction block, after a rescued timeout, the next statement waits for the abandoned one | `main_waits_in_tx`, `fixed_waits_in_tx` | main, and with every change | none | |
 | A checkout waits behind a `preconnect` that the server does not answer, and raises ([#58990](https://github.com/rails/rails/issues/58990)) | `before_59172`, `before_59172_raises` | fixed: the wait stays, bounded, and no longer raises (`stalled_main`, `stalled_main_waits`) | [#59172](https://github.com/rails/rails/pull/59172) | `stalled_server_test.rb` |
-
+| A lock overrides the mask of `throw_away!` and the removed connection stays open | `before_60644`, `before_60654` and their `_leak` variants | fixed | #60644 (owner check), #60654 (thread monitor) | `interrupt_mask_test.rb` |
+| A reconnect or the cache pool overrides an application's `:never` | `guarded_reconnect`, `guarded_cache` | main | none | `interrupt_mask_test.rb` |
 
 ## The model
 
-It is a module of its own. `Pool.tla` has no adapter, and `Adapter.tla` has one thread and no server, so neither can say "the server still runs it", and adding backends to either would touch every action of theirs. This one has a little of each: a pool that is a set of connections with an owner each, the adapter's flags and transactions, and the server's backends.
+`Interrupt.tla` checks the server and its clients. `Masks.tla` checks the locks and masks inside their calls. `Pool.tla` has no adapter, and `Adapter.tla` has one thread and no server, so neither can say "the server still runs it", and adding backends to either would touch every action of theirs. This one has a little of each: a pool that is a set of connections with an owner each, the adapter's flags and transactions, and the server's backends.
 
 A backend goes on running a statement, in its transaction and with its lock, until the statement ends or is cancelled. Closing or resetting the socket ends only a backend that is between statements.
 
@@ -39,13 +40,13 @@ One step is one half of a round trip (a statement sent, its result read), a canc
 
 `Unwind` does for each frame what its `rescue` and `ensure` clauses do; a kill runs the `ensure` clauses only. A `rescue` clause that has more than one step is steps here too, so an interrupt can arrive inside it: the one of `perform_sync_attempt` before it dirties the transaction, and the `disconnect!` that `attempt_configure_connection` calls from its own. Timeouts have no clock.
 
-The pool model is at `bf7957a6acc4` and has the rest of #59172: `remove`, `flush`, the one deadline of a checkout and the bias of a `disconnect`. `Adapter.tla` replays #60105, #60562 and #60564 without interrupts, and is at `a42d5fc731f7`, where #60593 and #60597 fixed the two findings it had of its own in a block that rescued a failed reconnect. This model has both: #60593 as a step (`Fix60593`), whose finding no property of it sees, and #60597 as the `verify` that `commit_transaction` calls (`Fix60597`).
+Since the previous adapter pin (`a42d5fc731f7`) and pool pin (`bf7957a6acc4`), #60621 gave ordinary connections the owner check and #60644 and #60654 changed the two locks. The mask checks are separate; the server graph is unchanged. Pool wakeups and unpin (#60610, #60612), async casting and logging, database-initiated transaction aborts, restarts and their notifications, explain and command-line changes do not add paths to that graph. See [`Pool.tla`](../pool/README.md), [`Adapter.tla`](../adapter/README.md) and [the async model](../load_async/README.md) for their scopes.
 
 ### The code
 
 The diagrams of this page are of the Ruby, with its names. A participant is a thread or what it talks to, a note says which locks the thread holds from there on, and the step that breaks a property is in red, with the name of the property.
 
-**The threads and the locks.** `@lock` is the adapter's, a `NullLock` unless the pool pinned the connection: what keeps two threads off one connection is its owner, which `lease` and `steal!` set inside the pool's monitor. The reaper thread works on a connection inside `@reaper_lock` and outside the monitor.
+**The threads and the locks.** `@lock` is normally a `ConcurrentUseCheck`, not a mutex. A thread pin uses `ThreadMonitor`, a fiber pin `Monitor`, a lockless pin `NullLock`. On an ordinary connection what keeps two threads off one connection is its owner, which `lease` and `steal!` set inside the pool's monitor. The reaper thread works on a connection inside `@reaper_lock` and outside the monitor.
 
 ```mermaid
 flowchart LR
@@ -126,6 +127,36 @@ stateDiagram-v2
 
 In `abandoned` libpq has a command in progress, and `query_in_progress?` is true. Since #60105 `active?` is false there at once, and a query that may reconnect does. `discard_results` is what is left to a query inside a transaction that sent statements, and to every use before #60105. The `disconnect!` is that of `keep_alive`, `reap`, `flush` or `throw_away!`.
 
+### The nested masks
+
+`Masks.tla` checks a premise of `Interrupt.tla`. `TaRemove` takes the connection out of the pool, `TaMark` marks it and calls `disconnect!`, `DClose` closes the socket. `Interrupt` rules out delivery between them with `FixF = "masked"`. The [pool model](../pool/README.md) checked #60621 for unexpected raises by the owner check, explicitly leaving out its interrupt masks; here there was no owner check at all. Neither check could catch a change to the caller’s mask. Is that what the locks inside those calls do? Check those calls separately, starting with an open socket, rather than multiply the server's states by the steps of every enter and exit.
+
+One stack per thread. `Call` and `Body` push and pop Ruby calls. `Send` leaves a `Thread#raise` pending; `Raise` delivers it when the innermost matching mask permits, skips the remaining work and runs the cleanup of each enclosing lock. A `:never` that belongs to the caller (`caller`) and the local `:never` around a method's own `:immediate` have the same effect. Only the first is the promise `MaskNotWeakened` checks. `Effective` reads the innermost non-inherited mask; for the old locks the frame records only the effective mask of the current phase. `Object` and `Exception` both match the exception sent here.
+
+```mermaid
+stateDiagram-v2
+  [*] --> Pending: Thread#raise
+  Pending --> Pending: nearest mask is never
+  Pending --> Raised: no mask, or nearest is immediate
+  Pending --> Raised: on_blocking at a wait (alternative)
+  Raised --> Cleanup: unwind the lock
+  Cleanup --> Returned: owner marker cleared or monitor exited
+  Returned --> [*]: re-raise
+```
+
+| Call in `Masks.tla` | Ruby |
+|---|---|
+| `throw`, `disconnect`, `super` | `throw_away!` under `Object => :never`, the pool's `remove`, the mark, `PostgreSQLAdapter#disconnect!` and `AbstractAdapter#disconnect!`, each under the adapter lock, then `close` under the first lock |
+| `transaction`, `ensureTx` | incomplete transaction: `within_new_transaction` still holds the adapter lock in its `ensure`. #60594 wraps `throw_away!`, `incomplete!` and, since #60598, removal from `@stack` |
+| `checkin`, `replacement` | a guarded `checkin`, and one on a **different** connection: `remove` can find waiters and call `bulk_make_new_connections(1)`, which checks the new one in under the original `throw_away!` mask |
+| `query`, `wait`, `guardedWait` | a lock body with no other mask; two threads taking the same `ThreadMonitor`, without and with a caller's `:never` |
+| `connect`, `reconnect`, `keep` | `reconnect!(restore_transactions: true)`, without and with a caller's `:never`, and the mask around the rescue of `keep_transactions_on_failure` |
+| `cache` | a guarded `ActiveSupport::ConnectionPool#with`, through checkout, yield and checkin. Not Active Record's pool |
+| `Sync`, `Check` | `ConcurrentUseCheck#synchronize`, owner path. Reentry just yields. `Fix60644`: `old` masks bookkeeping and forces the block to `:immediate`; `merged` inherits and retries interrupted cleanup under `:never`; `bare` omits that rescue |
+| `Sync`, `Monitor` | `ThreadMonitor#synchronize`, including reentry, mutex wait, owner, count and each frame's `entered`. `Fix60654`: `old` forces the block to `:immediate`; `merged` masks enter and exit separately; `bare` omits the rescue, `late` sets `entered` after unmasking, `blocking` allows interrupts at a blocking lock |
+
+The socket is live until `close`. `NoLeakedSocket` checks that once `throw_away!` has left the stack, a removed connection is closed. `InsideCleared` checks that after the last check of that connection the caller is not marked as inside. `MonitorExited` checks the mutex and owner after the last exit and the count when there is no owner. `Delivered` checks that a thread that finished did not swallow an interrupt. `WaitMasked` forbids delivery during `Mutex#lock` contention; `WaitInterruptible` asks whether delivery there is enabled, not how soon it runs.
+
 ### Switches
 
 | Switch | Ruby |
@@ -195,7 +226,21 @@ The `pool_` and `stalled_` configurations have two clients and two connections, 
 
 Every configuration of `bin/check` was checked with TLC and with manyan up to `8b2071180a6a`, with the same result and, where it holds, the same number of states. The replays of #59172 and #60597 were checked with manyan only: each turns a switch on in the configurations of current main, which have other numbers of states for it, and adds no property.
 
-### Current main (`a42d5fc731f7`, and the pool of `bf7957a6acc4`)
+### The masks (`Masks.tla`)
+
+One `Thread#raise` at most per thread. The waits have two threads, the rest one and a sender. All checked with TLC and manyan. Counts of violations are states in the TLC trace, not distinct states explored.
+
+| Configuration | Result |
+|---|---|
+| `masks` | direct throw, transaction, replacement checkin, guarded checkin and disconnect, query and ordinary reconnect, with either lock on the original connection and always the owner check on the replacement: `MaskNotWeakened`, `InsideCleared`, `MonitorExited`, `NoLeakedSocket` and `Delivered` hold, 832 states |
+| `monitor_wait`, `before_60654_wait` | `WaitMasked`, the lock properties and `Delivered` hold with and without a caller's mask on main, 3,007 states, and without one before #60654, 1,955 states |
+| `before_60644`, `before_60644_leak` | old owner check: `MaskNotWeakened`, `NoLeakedSocket` violated in 11 and 14 states |
+| `before_60654`, `before_60654_leak` | old monitor: the same in 14 and 22 states |
+| `owner_bare`, `monitor_bare`, `monitor_late` | without the fallback, `InsideCleared` and `MonitorExited` violated in 9 and 12 states; with a gap after enter, `MonitorExited` in 10 |
+| `monitor_interruptible`, `monitor_blocking` | with `:on_blocking` for the wait, `WaitInterruptible`, `MonitorExited` and `Delivered` hold without a caller's mask, 2,547 states; with one, `MaskNotWeakened` violated in 8 |
+| `guarded_reconnect`, `guarded_cache` | on main, with an application's `:never`, `MaskNotWeakened` violated in 8 and 7 states |
+
+### Current main (`cdd145228daa`, server checks)
 
 | Configuration | Meaning | Result |
 |---|---|---|
@@ -289,7 +334,7 @@ These have more than a million states, so they are not in `bin/check`. Each was 
 | `main_three_interrupts` | holds, 7,578,782 states |
 | `main_four_interrupts_clean` | holds, 48,627,592 states |
 
-## Replayed: #60105, #60545, #60561, #60562, #60564, #60594, #60598, #60597 and #59172
+## Replays
 
 ### #60105 and #60545
 
@@ -640,7 +685,7 @@ sequenceDiagram
 
 **The fix**, merged as `96a9114192cb`. `keep_transactions_on_failure` wraps `attempt_configure_connection` in `reconnect!`. With `restore_transactions: true` it remembers the `TransactionManager` it found, and its `rescue Exception` puts it back, sets `@needs_reconnect` and raises again; the next query of the block reconnects and restores the transactions, or raises if they cannot be restored. `@needs_reconnect` is there because the transactions may say `materialized?` of a socket that got no `BEGIN`: an interrupt can leave the `disconnect!` of the inner rescue before it closes anything.
 
-The rescue is two assignments, and an interrupt before the first would lose the transactions again (`keep_transactions_unmasked`). So interrupts are deferred around it, as `ThreadMonitor#synchronize` does around its `ensure`: `Thread.handle_interrupt(Object => :never)` outside, `:immediate` around the block. An interrupt that arrives while the rescue runs is raised when the mask ends, in place of the exception on its way, with the transactions back. It is `Object`, because `Exception` does not defer `Thread#kill`.
+The rescue is two assignments, and an interrupt before the first would lose the transactions again (`keep_transactions_unmasked`). So interrupts are deferred around it, as `ThreadMonitor#synchronize` did before #60654: `Thread.handle_interrupt(Object => :never)` outside, `:immediate` around the block. An interrupt that arrives while the rescue runs is raised when the mask ends, in place of the exception on its way, with the transactions back. It is `Object`, because `Exception` does not defer `Thread#kill`.
 
 `reconnect!(restore_transactions: true)` that fails, before:
 
@@ -1096,7 +1141,153 @@ sequenceDiagram
 
 `stalled_server_test.rb` replays it: its first test fails on `aad9b0aff4c7` and passes on `bf7957a6acc4`.
 
+### #60644 and #60654: a lock let an interrupt into `throw_away!`
+
+`remove` clears the lease and removes the connection, **not** its owner. In `disconnect!` the same thread therefore takes the owner path of #60621's check. A `Thread#raise` sent during `remove` is deferred by `throw_away!` until the lock calls `handle_interrupt` again. Ruby takes the innermost matching mask, not the most restrictive. The monitor installed by `lock_thread = Thread.current` did the same thing.
+
+Before, `6fa15bd56209` for the check and `022d4b209eb9` for the monitor:
+
+```mermaid
+sequenceDiagram
+  participant S as Sender
+  participant T as Owner thread
+  participant P as ConnectionPool
+  participant L as ConcurrentUseCheck or ThreadMonitor
+  participant C as PostgreSQLAdapter
+  Note over T: throw_away! under Object => never
+  T->>P: remove (pool monitor)
+  P-->>T: no longer pooled, still owned
+  S->>T: Thread#raise, pending
+  T->>C: disconnect!
+  C->>L: synchronize
+  Note over L: Exception => never, set @inside or enter monitor
+  rect rgb(255, 220, 220)
+    L-->>T: Exception => immediate, raise before close
+    Note over T,L: ✗ MaskNotWeakened
+    Note over C: cleanup releases the lock, not the socket<br/>✗ NoLeakedSocket
+  end
+```
+
+After, [#60644](https://github.com/rails/rails/pull/60644) (`05c91b1d7f8e`) and [#60654](https://github.com/rails/rails/pull/60654) (`cdd145228daa`):
+
+```mermaid
+sequenceDiagram
+  participant S as Sender
+  participant T as Owner thread
+  participant P as ConnectionPool
+  participant L as ConcurrentUseCheck or ThreadMonitor
+  participant C as PostgreSQLAdapter
+  Note over T: throw_away! under Object => never
+  T->>P: remove (pool monitor)
+  S->>T: Thread#raise, pending
+  T->>C: disconnect!
+  C->>L: synchronize
+  alt owner check
+    Note over L: set @inside, no mutex
+  else thread monitor
+    Note over L: begin, then under never<br/>mon_enter and entered = true
+  end
+  L->>C: yield under inherited never
+  C->>C: super reenters, then close socket
+  C-->>L: return
+  L-->>T: ensure clears @inside or exits monitor
+  Note over T: leave throw_away!, now raise
+```
+
+`within_new_transaction` is a different entry: the block passed to `synchronize` **includes its ensure**. The owner check already has `@inside` set, so the same connection's nested `disconnect!` took the fast path even before #60644. The monitor enters recursively and the old one reapplied `:immediate` each time. A replacement connection checked in by `remove` has its own check, not a reentry. A real pin is retained by `@pinned_connection` and not marked thrown away; the test, like the PR's, installs its lock on a checkout. The failure shown here is a missed close, not a claim that an actual pin has lost its last reference.
+
+**Bookkeeping.** Without a caller's mask, an interrupt can land during the conditional clear of `@inside` or before the monitor masks exit. Both rescues finish cleanup under `Exception => :never` and re-raise. The check tests the context again. The monitor puts `begin` **before** entering, sets `entered` before dropping the enter mask and resets it before dropping the exit mask. That last assignment matters: a deferred interrupt at the end of the exit mask can take the rescue too, and it must not exit twice.
+
+```mermaid
+sequenceDiagram
+  participant S as Sender
+  participant T as Caller thread
+  participant L as Adapter lock
+  T->>L: synchronize, no caller mask
+  Note over L: @inside set or monitor held
+  alt entered set too late
+    S->>T: raise after mon_enter before entered = true
+    rect rgb(255, 220, 220)
+      Note over L: ensure skips exit, ✗ MonitorExited
+    end
+  else no rescue
+    S->>T: raise at equal? or before exit mask
+    rect rgb(255, 220, 220)
+      Note over L: ✗ InsideCleared or MonitorExited
+    end
+  else merged
+    S->>T: raise during cleanup
+    T->>L: rescue under never, clear if ours or exit if entered
+    L-->>T: re-raise
+  end
+```
+
+**Waiting.** [#38069](https://github.com/rails/rails/pull/38069) (`4f4f8a705a8`) overrode `synchronize` in `LoadInterlockAwareMonitor` for Ruby 2.7 compatibility; it did not ask for an interruptible mutex wait. The `:immediate` was **after** `mon_enter`. On Ruby 3.4.13, on both sides of #60654, a second thread asleep in `Mutex#lock` was still waiting half a second after `Thread#raise`. Only on release did it catch the exception. The count was zero and a third thread entered. On the parent a tiny block even ran before delivery; on the merge it did not. A pending exception need not be raised at the first Ruby instruction. `:on_blocking` would change the wait and would override the caller too:
+
+```mermaid
+sequenceDiagram
+  participant H as Holder thread
+  participant W as Waiting thread
+  participant M as ThreadMonitor
+  participant S as Sender
+  H->>M: synchronize
+  Note over H,M: H holds the mutex
+  W->>M: mon_enter, Mutex#lock
+  S->>W: Thread#raise
+  alt on_blocking with caller never
+    rect rgb(255, 220, 220)
+      M-->>W: raise while waiting, ✗ MaskNotWeakened
+    end
+  else before and after #60654, no caller mask
+    Note over W: pending, still waiting
+    H->>M: mon_exit, unlock
+    M-->>W: enter, increment count under never
+    Note over W: raise after the wait
+    W->>M: ensure exits, count zero
+  end
+```
+
 ## Open findings
+
+### Two inner `:immediate` masks remain
+
+Every `handle_interrupt` in Active Record's adapters and pool, and the two Active Support classes, on `cdd145228daa` and main at `734da2e653b` (line numbers in that order, relative to each framework's `lib/active_record/connection_adapters` or `lib/active_support`):
+
+| File and line | Mask and what can enclose it |
+|---|---|
+| `abstract/transaction.rb:799/802` | `within_new_transaction` outer ensure, `Object => :never`, inside the adapter lock and any caller mask |
+| `abstract_adapter.rb:338` | `ConcurrentUseCheck` rescue, `Exception => :never`, under the caller of `synchronize`; before #60644, `334,336` were `Exception => :never` and `:immediate` |
+| `abstract_adapter.rb:1017/1022` | `throw_away!`, `Object => :never`, directly or under the transaction ensure |
+| `abstract_adapter.rb:1607–1608/1626–1627` | `keep_transactions_on_failure`, `Object => :never`, then **`:immediate`** inside it, under the lock in `reconnect!` and any caller mask |
+| `concurrency/thread_monitor.rb:22,30,38` | enter, exit, fallback: `Exception => :never`, under the caller's mask, including `throw_away!`; before #60654, `17,21` were `Exception => :never` and `:immediate` |
+| `connection_pool.rb:84,87` | `ActiveSupport::ConnectionPool#with`, `Exception => :never`, then **`:immediate`** for the yield under any caller mask |
+
+No mask in Active Record's `abstract/connection_pool.rb` itself. Of the interrupt series, #60562 added the pair in `keep_transactions_on_failure`, #60564 and #60594 the two `Object => :never` guards. #60598 extended the work inside the latter.
+
+`reconnect!` is the only caller of `keep_transactions_on_failure`, and only with `restore_transactions: true` does it mask. `verify!` passes true. Neither `throw_away!` nor the incomplete transaction cleanup directly calls it: even the replacement in `remove` is created lazily. That is not a guarantee about application code. An application can guard its own connect, and `incomplete!` can finish a transaction notification inside the mask. Subscribers are not modelled here.
+
+The in-tree constructors of the Active Support pool are in `cache/mem_cache_store.rb:65` and `cache/deprecated_redis_cache_store.rb:199`. Neither is the Active Record pool. In both cases below a caller's guard is weakened. The tests show early delivery, **not** a leaked socket or cache entry.
+
+```mermaid
+sequenceDiagram
+  participant S as Sender
+  participant T as Application thread
+  participant L as Adapter or cache pool
+  Note over T: Object => never
+  alt reconnect! with restore_transactions
+    T->>L: keep_transactions_on_failure under adapter lock
+    Note over L: Object => never, then immediate for configure
+  else cache
+    T->>L: with, checkout
+    Note over L: Exception => never, then immediate for yield
+  end
+  S->>T: Thread#raise in the block
+  rect rgb(255, 220, 220)
+    L-->>T: raise before the caller leaves never
+    Note over T,L: ✗ MaskNotWeakened
+  end
+```
+
 
 ### Each reconnect leaves the abandoned statement running
 
@@ -1197,6 +1388,8 @@ With change B the block then commits what it wrote, the abandoned statement incl
 
 ## The Ruby tests
 
+`interrupt_mask_test.rb` uses the same PostgreSQL helper. The owner check and monitor tests each fail three times out of three on the first parent of the respective merge (`6fa15bd56209`, `022d4b209eb9`), still connected after removal, and pass three times on the merge (`05c91b1d7f8e`, `cdd145228daa`). The guarded reconnect and cache tests both fail on `cdd145228daa`, interrupted before leaving the caller’s mask. The three older files on that pin have just the three expected failures of `abandoned_query_test.rb`: the backend count, the query left by `flush` and the abandoned write that lands last.
+
 `abandoned_query_test.rb`, `interrupted_transaction_test.rb` and `stalled_server_test.rb` run against a real PostgreSQL server, named by libpq's environment, with `postgresql_helper.rb`.
 
 Give them a server nothing else uses: they drop and create a table, terminate their own backends, and `stalled_server_test.rb` stops the whole server with `SIGSTOP` for a moment.
@@ -1232,6 +1425,8 @@ With the two changes that became #60594 and #60598 on `d02ce181e085`, Rails' own
 `ractor_connection_handling_test.rb` runs nothing on Ruby 3.4, so the proxy adapter of the Ractor handler was not run. #60564 does not cover it: its `throw_away!` marks the proxy and not the connection behind it.
 
 ## Not modelled
+
+`Masks.tla` checks one `Thread#raise` per thread, not a second inside the fallback rescue, a kill (`Exception` does not mask it), or a synchronous failure of cleanup. It takes delivery at the first permitted model step, not at a particular VM instruction. No handoff between testing and clearing `@inside`, no non-owner, pin changes, callbacks, actual wait queue, adapter work during the wait, or timing guarantee. The two waiting threads use the monitor, not the owner check. The bulk path is a replacement checkin without errors, not a model of `ActiveSupport.error_reporter`. `Interrupt.tla` checks multiple interrupts and kills but treats the merged locks as transparent and has no application masks. The following limits are of that server model:
 
 - how long a cancel with a deadline waits: it gives up or it does not;
 - a cancel that arrives once the statement has ended;

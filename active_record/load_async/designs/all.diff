@@ -1,5 +1,5 @@
 diff --git a/activerecord/lib/active_record/connection_adapters/query_intent.rb b/activerecord/lib/active_record/connection_adapters/query_intent.rb
-index 8dd155f6f8b..7c9eb185e39 100644
+index 9f27a7082bc..bb529cbca97 100644
 --- a/activerecord/lib/active_record/connection_adapters/query_intent.rb
 +++ b/activerecord/lib/active_record/connection_adapters/query_intent.rb
 @@ -157,26 +157,38 @@ def execute_or_skip
@@ -59,27 +59,28 @@ index 8dd155f6f8b..7c9eb185e39 100644
              end
            end
          end
-@@ -194,7 +206,18 @@ def canceled?
- 
-       def cancel
-         return unless pending?
--        @error = FutureResult::Canceled.new
-+        # Whoever holds the mutex is running the query: too late to cancel it.
-+        return unless @mutex.try_lock
-+
-+        begin
-+          if pending?
-+            @error = FutureResult::Canceled.new
-+            @finalized = true
-+            @raw_result_available = true
-+          end
-+        ensure
-+          @mutex.unlock
-+        end
+@@ -247,7 +259,9 @@ def execute!
        end
  
-       # Returns raw SQL, compiling from arel if needed, memoized
-@@ -499,10 +522,8 @@ def execute_or_wait
+       def future_result
+-        if pending? || can_run_async?
++        # A scheduled intent can still be waiting for an adapter when its
++        # session ends. Let the future report the cancellation.
++        if @session
+           FutureResult.new(self)
+         else
+           FutureResult.wrap(cast_result)
+@@ -504,16 +518,17 @@ def execute_or_wait
+                 pump_retries
+                 cast_before_release
+               end
+-            else
++            elsif @raw_result_available || @adapter
+               # Result was computed by background thread while we waited for mutex
+               @lock_wait = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond) - start
++            else
++              # The session ended before anybody ran the query, and nobody will.
++              raise FutureResult::Canceled
              end
            rescue => error
              @error = error

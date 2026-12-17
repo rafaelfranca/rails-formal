@@ -180,7 +180,25 @@ check active_record/adapter Adapter deadlock_60608_restores         violation No
 check active_record/adapter Adapter deadlock_60608_restores_aborted violation AbortedIsRolledBack
 
 # checked once for their size, not here (see active_record/interrupt/README.md): main_four_interrupts, pool_main, pool_stalled_fixed, stalled_main, main_three_interrupts, main_four_interrupts_clean
-# rails/rails a42d5fc731f7, and the pool of bf7957a6acc4, where an interrupt can abandon a query: the code as it is
+# rails/rails cdd145228daa: the masks around a connection's lock and the work inside it
+check active_record/interrupt Masks masks                                       pass
+check active_record/interrupt Masks monitor_wait                                pass
+# replays: before rails/rails#60644 on the owner's check, and #60654 on ThreadMonitor
+check active_record/interrupt Masks before_60644                                violation MaskNotWeakened
+check active_record/interrupt Masks before_60644_leak                           violation NoLeakedSocket
+check active_record/interrupt Masks before_60654                                violation MaskNotWeakened
+check active_record/interrupt Masks before_60654_leak                           violation NoLeakedSocket
+check active_record/interrupt Masks before_60654_wait                           pass
+# no fallback in the ensure; a gap after entering; an interruptible wait
+check active_record/interrupt Masks owner_bare                                  violation InsideCleared
+check active_record/interrupt Masks monitor_bare                                violation MonitorExited
+check active_record/interrupt Masks monitor_late                                violation MonitorExited
+check active_record/interrupt Masks monitor_interruptible                       pass
+check active_record/interrupt Masks monitor_blocking                            violation MaskNotWeakened
+# open: an application's own :never around reconnect! or the cache's pool
+check active_record/interrupt Masks guarded_reconnect                           violation MaskNotWeakened
+check active_record/interrupt Masks guarded_cache                               violation MaskNotWeakened
+# where an interrupt can abandon a query: the code as it is
 check active_record/interrupt Interrupt main                                    pass
 check active_record/interrupt Interrupt main_lost_connection                    pass
 check active_record/interrupt Interrupt main_failed_connect                     pass
@@ -253,7 +271,7 @@ check active_record/interrupt Interrupt mysql_orphan                            
 check active_record/interrupt Interrupt mysql_backends                          violation BackendsBounded
 check active_record/interrupt Interrupt mysql_orphan_lock                       violation OrphanNeverBlocks
 
-# rails/rails fee38901ff7, a query scheduled with load_async: the code as it is
+# rails/rails fa97e1c4ddc, a query scheduled with load_async: the code as it is
 check active_record/load_async LoadAsync main                      pass
 check active_record/load_async LoadAsync main_fallback             pass
 check active_record/load_async LoadAsync main_caller_runs          pass
@@ -265,10 +283,9 @@ check active_record/load_async LoadAsync main_session_waits        pass
 check active_record/load_async LoadAsync main_in_transaction       pass
 check active_record/load_async LoadAsync pinned                    pass
 check active_record/load_async LoadAsync pinned_in_transaction     pass
-# open on main: a connection that is not ready, and cancel, which need no interleaving on the executor's side
+# open on main: a connection that is not ready, which needs no interleaving on the executor's side
 check active_record/load_async LoadAsync executor_fails_first      violation NoFinalizedError
 check active_record/load_async LoadAsync reader_fails_first        violation NoFinalizedError
-check active_record/load_async LoadAsync cancel_still_sent         violation CanceledNeverSent
 # open on main: a reader during the executor's checkin, and what the reader still does on the executor's connection
 check active_record/load_async LoadAsync lost_event                violation EventReachesSubscribers
 check active_record/load_async LoadAsync double_event              violation OneEvent
@@ -276,7 +293,8 @@ check active_record/load_async LoadAsync reader_touches            violation Tou
 # open on main: a transactional test that reads inside a transaction block
 check active_record/load_async LoadAsync pinned_deadlock           violation NoLockCycle
 check active_record/load_async LoadAsync pinned_reader_hangs       violation temporal
-# replay: before rails/rails#60600
+# replays: before rails/rails#60600, and before #60648
+check active_record/load_async LoadAsync before_60648              violation CanceledNeverSent
 check active_record/load_async LoadAsync before_60600              violation UsedByOwner
 # design 1 alone: an exception out of run_query! makes the result available
 check active_record/load_async LoadAsync settle_escaped                     pass
@@ -284,8 +302,6 @@ check active_record/load_async LoadAsync settle_escaped_fallback            pass
 check active_record/load_async LoadAsync settle_escaped_raises_early        pass
 check active_record/load_async LoadAsync settle_escaped_caller_runs         pass
 check active_record/load_async LoadAsync settle_escaped_pinned              pass
-# design 2 alone: cancel settles the intent, with the mutex
-check active_record/load_async LoadAsync cancel_settles                     pass
 # design 3 alone: the connection's lock before the mutex
 check active_record/load_async LoadAsync lock_before_mutex                  pass
 check active_record/load_async LoadAsync lock_before_mutex_caller_runs      pass
@@ -293,7 +309,7 @@ check active_record/load_async LoadAsync lock_before_mutex_caller_runs      pass
 check active_record/load_async LoadAsync finish_failed_log                  pass
 check active_record/load_async LoadAsync finish_failed_log_fallback         pass
 check active_record/load_async LoadAsync finish_failed_log_session_waits    pass
-# the four designs together, in every shape
+# the designs together (1, 3, 4, 5), in every shape
 check active_record/load_async LoadAsync fixed_main                         pass
 check active_record/load_async LoadAsync fixed_fallback                     pass
 check active_record/load_async LoadAsync fixed_caller_runs                  pass
@@ -315,7 +331,7 @@ check active_record/load_async LoadAsync fixed_not_ready                    pass
 check active_record/load_async LoadAsync fixed_not_ready_fallback           pass
 check active_record/load_async LoadAsync fixed_not_ready_caller_runs        pass
 check active_record/load_async LoadAsync fixed_not_ready_cancel             pass
-# with the four designs, a fallback that raised early still asks its connection for a retry after its checkin
+# with the designs, a fallback that raised early still asks its connection for a retry after its checkin
 check active_record/load_async LoadAsync fixed_retry_asked_after_checkin    violation RetriedByOwner
 # what if: a retry raises before the begin of execute_intent
 check active_record/load_async LoadAsync retry_raises_early                 violation UsedByOwner
@@ -329,6 +345,20 @@ check active_record/load_async LoadAsync reader_raises_early                viol
 check active_record/load_async LoadAsync reader_settles                     violation SettledByOwner
 check active_record/load_async LoadAsync session_ends_elsewhere             violation AdapterNotNil
 check active_record/load_async LoadAsync fixed_session_ends                 pass
+check active_record/load_async LoadAsync fixed_session_ends_fallback        pass
+check active_record/load_async LoadAsync fixed_session_ends_cancel          pass
+check active_record/load_async LoadAsync fixed_session_ends_caller_runs     pass
+check active_record/load_async LoadAsync fixed_session_ends_pinned          pass
+check active_record/load_async LoadAsync fixed_session_ends_raises_early    pass
+# design 5 alone: a session that ended before anybody ran the query cancels it
+check active_record/load_async LoadAsync ended_cancels                      pass
+check active_record/load_async LoadAsync ended_cancels_fallback             pass
+check active_record/load_async LoadAsync ended_cancels_caller_runs          pass
+check active_record/load_async LoadAsync ended_cancels_cancel               pass
+check active_record/load_async LoadAsync ended_cancels_session_waits        pass
+check active_record/load_async LoadAsync ended_cancels_in_transaction       pass
+check active_record/load_async LoadAsync ended_cancels_pinned               pass
+check active_record/load_async LoadAsync ended_cancels_session_stays        pass
 
 # checked once for their size, not here (see active_support/parallelization/README.md): early_stop_stealing
 # the code as it is
