@@ -1,7 +1,7 @@
 ----------------------------- MODULE Interrupt -----------------------------
 (* A query that an exception which is not a StandardError abandons, in
    ActiveRecord::ConnectionAdapters::AbstractAdapter, PostgreSQLAdapter
-   and ConnectionPool as of rails/rails cdd145228daa, with
+   and ConnectionPool as of rails/rails 7e7389cdaaad, with
    the server's side of each connection: a backend that goes on running the
    statement, in its transaction and with its lock, until the statement
    ends or is cancelled.
