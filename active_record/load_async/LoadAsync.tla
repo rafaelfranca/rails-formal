@@ -1,6 +1,6 @@
 ----------------------------- MODULE LoadAsync -----------------------------
 (* A query scheduled with load_async: ActiveRecord::ConnectionAdapters::QueryIntent
-   at rails/rails fa97e1c4ddc, with what it calls in
+   at rails/rails 3b1392186d0, with what it calls in
      AbstractAdapter#execute_intent, #start_intent_log, #finish_intent_log,
        #finalize_remaining_intents                    (database_statements.rb)
      AbstractAdapter#lease, #expire                   (abstract_adapter.rb)
@@ -29,8 +29,8 @@
    The model treats the nonblocking ConcurrentUseCheck of #60621 as NullLock;
    it marks non-owner uses, but does not model the check raising.
 
-   SettleEscaped, LockBeforeMutex, FinishFailedLog and EndedCancels are four
-   fix designs, FALSE on main; their Rails diffs are in designs/. In a
+   SettleEscaped and FinishFailedLog are rails/rails#60652, LockBeforeMutex
+   #60650 and EndedCancels #60672, TRUE on main; FALSE is the code before. In a
    transactional test "o" is another thread of the test, which checks the
    pinned connection out (co_ steps: its lock, then the pool's monitor) and
    sends a query of its own. *)
@@ -52,11 +52,11 @@ CONSTANTS Conns, None,
           RaisesEarlyOn,     \* threads on which execute_intent may raise before its begin
           RetryRaisesEarlyOn, \* what if: threads on which a retry may, with an error that can be retried
           CancelSettles,     \* rails/rails#60648
-          \* fix designs, FALSE on main
-          SettleEscaped,     \* 1: an exception out of run_query! makes the result available
-          LockBeforeMutex,   \* 3: execute_or_skip takes the connection's lock before the mutex
-          FinishFailedLog,   \* 4: execute_or_skip finishes the log of a failure before it unlocks
-          EndedCancels       \* 5: a session that ended before anybody ran the query cancels it
+          \* FALSE is the code before the fix
+          SettleEscaped,     \* #60652: an exception out of run_query! makes the result available
+          LockBeforeMutex,   \* #60650: execute_or_skip takes the connection's lock before the mutex
+          FinishFailedLog,   \* #60652: execute_or_skip finishes the log of a failure before it unlocks
+          EndedCancels       \* #60672: a session that ended before anybody ran the query cancels it
 
 VARIABLES pc, stk, L,      \* per thread: label, return labels, locals
           I,               \* the QueryIntent

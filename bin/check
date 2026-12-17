@@ -253,94 +253,52 @@ check active_record/interrupt Interrupt mysql_orphan                            
 check active_record/interrupt Interrupt mysql_backends                          violation BackendsBounded
 check active_record/interrupt Interrupt mysql_orphan_lock                       violation OrphanNeverBlocks
 
-# rails/rails fa97e1c4ddc, a query scheduled with load_async: the code as it is
-check active_record/load_async LoadAsync main                      pass
-check active_record/load_async LoadAsync main_fallback             pass
-check active_record/load_async LoadAsync main_caller_runs          pass
-check active_record/load_async LoadAsync main_caller_runs_fallback pass
-check active_record/load_async LoadAsync main_retries              pass
-check active_record/load_async LoadAsync main_retries_fallback     pass
-check active_record/load_async LoadAsync main_cancel               pass
-check active_record/load_async LoadAsync main_session_waits        pass
-check active_record/load_async LoadAsync main_in_transaction       pass
-check active_record/load_async LoadAsync pinned                    pass
-check active_record/load_async LoadAsync pinned_in_transaction     pass
-# open on main: a connection that is not ready, which needs no interleaving on the executor's side
-check active_record/load_async LoadAsync executor_fails_first      violation NoFinalizedError
-check active_record/load_async LoadAsync reader_fails_first        violation NoFinalizedError
-# open on main: a reader during the executor's checkin, and what the reader still does on the executor's connection
-check active_record/load_async LoadAsync lost_event                violation EventReachesSubscribers
-check active_record/load_async LoadAsync double_event              violation OneEvent
-check active_record/load_async LoadAsync reader_touches            violation TouchedByOwner
-# open on main: a transactional test that reads inside a transaction block
-check active_record/load_async LoadAsync pinned_deadlock           violation NoLockCycle
-check active_record/load_async LoadAsync pinned_reader_hangs       violation temporal
-# replays: before rails/rails#60600, and before #60648
-check active_record/load_async LoadAsync before_60648              violation CanceledNeverSent
-check active_record/load_async LoadAsync before_60600              violation UsedByOwner
-# design 1 alone: an exception out of run_query! makes the result available
-check active_record/load_async LoadAsync settle_escaped                     pass
-check active_record/load_async LoadAsync settle_escaped_fallback            pass
-check active_record/load_async LoadAsync settle_escaped_raises_early        pass
-check active_record/load_async LoadAsync settle_escaped_caller_runs         pass
-check active_record/load_async LoadAsync settle_escaped_pinned              pass
-# design 3 alone: the connection's lock before the mutex
-check active_record/load_async LoadAsync lock_before_mutex                  pass
-check active_record/load_async LoadAsync lock_before_mutex_caller_runs      pass
-# design 4 alone: the executor finishes the log of a failure before it unlocks the mutex
-check active_record/load_async LoadAsync finish_failed_log                  pass
-check active_record/load_async LoadAsync finish_failed_log_fallback         pass
-check active_record/load_async LoadAsync finish_failed_log_session_waits    pass
-# the designs together (1, 3, 4, 5), in every shape
-check active_record/load_async LoadAsync fixed_main                         pass
-check active_record/load_async LoadAsync fixed_fallback                     pass
-check active_record/load_async LoadAsync fixed_caller_runs                  pass
-check active_record/load_async LoadAsync fixed_caller_runs_fallback         pass
-check active_record/load_async LoadAsync fixed_retries                      pass
-check active_record/load_async LoadAsync fixed_retries_fallback             pass
-check active_record/load_async LoadAsync fixed_cancel                       pass
-check active_record/load_async LoadAsync fixed_session_waits                pass
-check active_record/load_async LoadAsync fixed_in_transaction               pass
-check active_record/load_async LoadAsync fixed_pinned                       pass
-check active_record/load_async LoadAsync fixed_pinned_in_transaction        pass
-check active_record/load_async LoadAsync fixed_pinned_caller_runs           pass
-check active_record/load_async LoadAsync fixed_pinned_cancel                pass
-check active_record/load_async LoadAsync fixed_pinned_fallback              pass
-check active_record/load_async LoadAsync fixed_raises_early                 pass
-check active_record/load_async LoadAsync fixed_raises_early_fallback        pass
-check active_record/load_async LoadAsync fixed_raises_early_caller_runs     pass
-check active_record/load_async LoadAsync fixed_not_ready                    pass
-check active_record/load_async LoadAsync fixed_not_ready_fallback           pass
-check active_record/load_async LoadAsync fixed_not_ready_caller_runs        pass
-check active_record/load_async LoadAsync fixed_not_ready_cancel             pass
-# with the designs, a fallback that raised early still asks its connection for a retry after its checkin
-check active_record/load_async LoadAsync fixed_retry_asked_after_checkin    violation RetriedByOwner
-# what if: a retry raises before the begin of execute_intent
-check active_record/load_async LoadAsync retry_raises_early                 violation UsedByOwner
-check active_record/load_async LoadAsync retry_raises_early_settled         violation UsedByOwner
-check active_record/load_async LoadAsync fixed_retry_raises_early           pass
-check active_record/load_async LoadAsync fixed_retry_raises_early_reader    pass
-check active_record/load_async LoadAsync fixed_retry_given_up               violation RetriesSpent
-check active_record/load_async LoadAsync retry_raises_early_session_stays   violation UsedByOwner
-# open on main: a fallback that raises before it sends, and a session another thread ends
-check active_record/load_async LoadAsync reader_raises_early                violation UsedByOwner
-check active_record/load_async LoadAsync reader_settles                     violation SettledByOwner
-check active_record/load_async LoadAsync session_ends_elsewhere             violation AdapterNotNil
-check active_record/load_async LoadAsync fixed_session_ends                 pass
-check active_record/load_async LoadAsync fixed_session_ends_fallback        pass
-check active_record/load_async LoadAsync fixed_session_ends_cancel          pass
-check active_record/load_async LoadAsync fixed_session_ends_caller_runs     pass
-check active_record/load_async LoadAsync fixed_session_ends_pinned          pass
-check active_record/load_async LoadAsync fixed_session_ends_raises_early    pass
-# design 5 alone: a session that ended before anybody ran the query cancels it
-check active_record/load_async LoadAsync ended_cancels                      pass
-check active_record/load_async LoadAsync ended_cancels_fallback             pass
-check active_record/load_async LoadAsync ended_cancels_caller_runs          pass
-check active_record/load_async LoadAsync ended_cancels_cancel               pass
-check active_record/load_async LoadAsync ended_cancels_session_waits        pass
-check active_record/load_async LoadAsync ended_cancels_in_transaction       pass
-check active_record/load_async LoadAsync ended_cancels_pinned               pass
-check active_record/load_async LoadAsync ended_cancels_session_stays        pass
+# rails/rails 3b1392186d0, a query scheduled with load_async: the code as it is
+check active_record/load_async LoadAsync main                                pass
+check active_record/load_async LoadAsync main_fallback                       pass
+check active_record/load_async LoadAsync main_caller_runs                    pass
+check active_record/load_async LoadAsync main_caller_runs_fallback           pass
+check active_record/load_async LoadAsync main_retries                        pass
+check active_record/load_async LoadAsync main_retries_fallback               pass
+check active_record/load_async LoadAsync main_cancel                         pass
+check active_record/load_async LoadAsync main_session_waits                  pass
+check active_record/load_async LoadAsync main_in_transaction                 pass
+check active_record/load_async LoadAsync pinned                              pass
+check active_record/load_async LoadAsync pinned_in_transaction               pass
+check active_record/load_async LoadAsync pinned_caller_runs                  pass
+check active_record/load_async LoadAsync pinned_cancel                       pass
+check active_record/load_async LoadAsync pinned_fallback                     pass
+check active_record/load_async LoadAsync not_ready                           pass
+check active_record/load_async LoadAsync not_ready_fallback                  pass
+check active_record/load_async LoadAsync not_ready_caller_runs               pass
+check active_record/load_async LoadAsync not_ready_cancel                    pass
+check active_record/load_async LoadAsync raises_early                        pass
+check active_record/load_async LoadAsync raises_early_fallback               pass
+check active_record/load_async LoadAsync raises_early_caller_runs            pass
+check active_record/load_async LoadAsync session_ends                        pass
+check active_record/load_async LoadAsync session_ends_fallback               pass
+check active_record/load_async LoadAsync session_ends_cancel                 pass
+check active_record/load_async LoadAsync session_ends_caller_runs            pass
+check active_record/load_async LoadAsync session_ends_pinned                 pass
+check active_record/load_async LoadAsync session_ends_raises_early           pass
+check active_record/load_async LoadAsync retry_raises_early                  pass
+check active_record/load_async LoadAsync retry_raises_early_reader           pass
+# open at the pin, and what the fixes leave
+check active_record/load_async LoadAsync reader_touches                      violation TouchedByOwner
+check active_record/load_async LoadAsync retry_asked_after_checkin           violation RetriedByOwner
+check active_record/load_async LoadAsync retry_given_up                      violation RetriesSpent
+check active_record/load_async LoadAsync retry_raises_early_settled          violation UsedByOwner
+# replays
+check active_record/load_async LoadAsync before_60600                        violation UsedByOwner
+check active_record/load_async LoadAsync before_60648                        violation CanceledNeverSent
+check active_record/load_async LoadAsync before_60652_reader_fails_first     violation NoFinalizedError
+check active_record/load_async LoadAsync before_60652_reader_raises_early    violation UsedByOwner
+check active_record/load_async LoadAsync before_60652_reader_settles         violation SettledByOwner
+check active_record/load_async LoadAsync before_60652_lost_event             violation EventReachesSubscribers
+check active_record/load_async LoadAsync before_60652_double_event           violation OneEvent
+check active_record/load_async LoadAsync before_60650                        violation NoLockCycle
+check active_record/load_async LoadAsync before_60650_reader_hangs           violation temporal
+check active_record/load_async LoadAsync before_60672                        violation AdapterNotNil
 
 # checked once for their size, not here (see active_support/parallelization/README.md): early_stop_stealing
 # the code as it is
