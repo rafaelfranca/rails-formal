@@ -1,16 +1,13 @@
 # frozen_string_literal: true
 
-# Replays the restart subscriber writes reported in
-# https://github.com/rails/rails/pull/60655. Copy into activerecord/test/cases/
-# of a rails/rails checkout and run:
+# Replays RestartKeepsWrite and RecordOnParent (before_60655_write.cfg and
+# before_60655_record.cfg). Copy into activerecord/test/cases/ and run:
 #
 #   cd activerecord && bin/test test/cases/restart_subscriber_test.rb
 #
-# subscriber_restart_write.cfg (RestartKeepsWrite), subscriber_restart_record.cfg
-# (RecordOnParent) and pr_60655_savepoint.cfg. All three fail on 0f7a4a12049b,
-# the merge of #60658, where the subscriber runs while the rolled-back child is
-# still current. On 6107535d87e the savepoint case still fails. All pass on
-# c845dd035ab.
+# All three cases pass on #60655 (d3b65de9600) and fail on its first parent
+# 8fc27e1a5a2, where notifications can run while the rolled-back child is
+# still current, or before the restart of a savepoint erases the write.
 require "cases/helper"
 require "minitest/mock"
 
