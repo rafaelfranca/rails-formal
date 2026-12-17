@@ -1,6 +1,6 @@
 # `action_cable/client`
 
-The subscriptions of the Action Cable JavaScript client against the commands of one connection on the server, as of rails/rails `c656bf2570c`, the merge of [#60633](https://github.com/rails/rails/pull/60633): `Subscriptions`, `SubscriptionGuarantor` and `Connection` of the client, and `Connection::Subscriptions`, `Channel::Base`, `Server::Socket` and its `MessageBuffer` on the server. "Current main" below means that commit.
+The subscriptions of the Action Cable JavaScript client against the commands of one connection on the server, as of rails/rails `7e7389cdaaa`, the merge of [#60671](https://github.com/rails/rails/pull/60671): `Subscriptions`, `SubscriptionGuarantor` and `Connection` of the client, and `Connection::Subscriptions`, `Channel::Base`, `Server::Socket` and its `MessageBuffer` on the server. "Current main" below means that commit.
 
 A page creates up to three subscriptions to one identifier and removes any of them at any moment, also from inside a `rejected`, `connected`, `received` or `disconnected` callback of another. The channel may confirm later, from `stream_from`, or reject; the socket may close and open again; the guarantor sends its subscribe again.
 
@@ -19,21 +19,21 @@ The server is modelled twice. Main runs one connection's commands in order, sinc
 | A command that arrives while `Socket#handle_open` posts the buffered ones runs before commands the client sent earlier. An unsubscribe and a subscribe swap, and the client keeps a ghost, on main's server | `before_60649` | [#60649](https://github.com/rails/rails/pull/60649) | `open_buffer_test.rb`, first test | `8414acd9856` |
 | A command that arrives as `handle_open` ends is buffered once the buffer was emptied, and never runs | `before_60649_stuck` | [#60649](https://github.com/rails/rails/pull/60649) | `open_buffer_test.rb`, second test | `8414acd9856` |
 | A subscription made from a `rejected` callback while a sibling of the identifier is still to be rejected stays pending, with no subscribe sent and nothing retrying | `before_60633` | [#60633](https://github.com/rails/rails/pull/60633) | `rejected_callback_test.mjs` | `17e0ede56b1` |
+| A callback that unsubscribes a sibling leaves it on the list still to be notified. A `connected` that replaces the socket leaves the next subscription on the list too, though it is idle | `before_60671`, `before_60671_rejected`, `before_60671_received`, `before_60671_disconnected`, `before_60671_reset` | [#60671](https://github.com/rails/rails/pull/60671) | `connected_callback_test.mjs`, `sibling_callback_test.mjs` | `734da2e653b` |
 
-The model did not find the last one: rails/rails found it in review of #60633. Each handler of the client was one step that never called into the page, so a callback that creates or removes a subscription in the middle of `reject` was never explored; since #60633 the model lets every `rejected` and `connected` callback call `create` and `unsubscribe`, and a step is one callback.
+Rails found the first `rejected` bug in review of #60633. The model had treated a client handler as one step that never called the page. Giving each callback its own step let the model find the sibling notification bug fixed in #60671.
 
-Each of these tests asserts the fixed behaviour: it passes on `c656bf2570c` and fails on the commit in the last column, the first parent of the merge of its fix. The third test of `out_of_order_server_test.mjs` is the ghost with a server written in JavaScript: no client closes it, so it fails on every client.
+These tests assert the fixed behaviour and fail on the first parent of the merge of each fix, listed in the last column. The third test of `out_of_order_server_test.mjs` is the ghost with a server written in JavaScript: no client closes it, so it fails on every client.
 
-Two findings are open:
+One finding is open:
 
-| Finding | Configurations | Design | Test |
+| Finding | Configuration | Design | Test |
 |---|---|---|---|
 | With `Subscriptions.subscribeCooldownInterval` set, on a server that runs commands out of order, a cooldown longer than the server takes turns #44652 back on: the confirmation finds a subscription that waits, and is ignored | `before_59371_cooldown_long` | `fix_idle_confirm` | `out_of_order_server_test.mjs`, second test |
-| A callback that unsubscribes a sibling leaves it on the list still to be notified. A `connected` that replaces the socket leaves the next subscription on the list too, though it is idle | `connected_callback`, `rejected_callback`, `received_callback`, `disconnected_callback`, `reset_callback` | `fix_callbacks` ([PR #60671](https://github.com/rails/rails/pull/60671) open) | `connected_callback_test.mjs`, `sibling_callback_test.mjs` |
 
-Their tests assert what should hold, and fail on `c656bf2570c`.
+Its test asserts what should hold and fails on `7e7389cdaaa`.
 
-For main, the properties of the commands and the guarantor hold (`main`, `main_buffers` with the `MessageBuffer`, and `cooldown` with the cooldown), with callbacks that create and remove subscriptions. For a release up to 8.1, the ghost and the two channels stay whatever the client does: #59371 is what closes them, and it is not backported.
+For main, the properties of the commands, guarantor and callbacks hold (`main`, `main_buffers` with the `MessageBuffer`, and `cooldown` with the cooldown), with callbacks that create and remove subscriptions. For a release up to 8.1, the ghost and the two channels stay whatever the client does: #59371 is what closes them, and it is not backported.
 
 ## The model
 
@@ -92,7 +92,7 @@ sequenceDiagram
 
 B is told that it is connected by the confirmation of A's subscribe, before the server has unsubscribed A, and has no subscription on the server between steps 11 and 12; the model states this as what the code does. The second confirmation changes nothing.
 
-**The state of a subscription** in the client, since #58698. `Subscriptions#subscribe` sends a command only from idle, and only when no other subscription of the identifier is pending or subscribed.
+**The state of a subscription** in the client, since #58698, with the `rejected` mark since #60671. `Subscriptions#subscribe` sends a command only from idle, and only when no other subscription of the identifier is pending or subscribed.
 
 ```mermaid
 stateDiagram-v2
@@ -103,10 +103,12 @@ stateDiagram-v2
   pending --> subscribed: confirm_subscription
   pending --> idle: the socket closes, reset
   subscribed --> idle: the socket closes, reset
-  pending --> [*]: unsubscribe, or reject_subscription
-  subscribed --> [*]: unsubscribe, or reject_subscription
+  pending --> [*]: unsubscribe
+  subscribed --> [*]: unsubscribe
   idle --> [*]: unsubscribe
-  pending --> rejected: design only, forget and mark on rejection
+  pending --> rejected: reject_subscription forgets and marks
+  subscribed --> rejected: reject_subscription forgets and marks
+  idle --> rejected: reject_subscription forgets and marks
   rejected --> [*]: unsubscribe clears the mark
 ```
 
@@ -125,14 +127,14 @@ One client step is two handlers: a subscription that joins a subscribed one is t
 | `Joins` | [#60631](https://github.com/rails/rails/pull/60631) | with the cooldown, a subscribe that finds a postponed one for its identifier waits with it, also once the cooldown has ended | it is sent at once |
 | `ForgetsFirst` | [#60633](https://github.com/rails/rails/pull/60633) | `reject` forgets every subscription of the identifier, then notifies each `rejected` | it forgets one and notifies it, then the next |
 | `BufferLocked` | [#60649](https://github.com/rails/rails/pull/60649) | `MessageBuffer#append` and `#process!` each run under one lock | `append` reads `@processing` and then posts or buffers, and `process!` sets it and then posts the buffered commands, each a step of its own |
+| `NotifiesLive` | [#60671](https://github.com/rails/rails/pull/60671) | check registration at each callback, also the subscribed state for `connected`; for `rejected` check a mark left by `reject` instead of registration | notify each subscription on the list taken before the first callback |
 
 `Cooldown` is `"none"` for the default, and `"timer"` for an application that sets `subscribeCooldownInterval`. `Timing` says when a timer of the client may fire, the two of the cooldown and the guarantor's: `"any"` is at any moment, so the interval may be shorter than the server takes, and `"executed"` is once the server has run every command the client sent.
 
-Three designs, none in rails/rails:
+Two designs, neither in rails/rails:
 
 | Constant | Design |
 |---|---|
-| `NotifiesLive` | check registration at each callback, also the subscribed state for `connected`; for `rejected` check a mark left by `reject` instead of registration |
 | `IdleConfirm = "unsubscribe"` | a confirmation that finds only subscriptions that wait for the cooldown sends an unsubscribe, as the code does when it finds no subscription |
 | `Cooldown = "ack"` with `Acks` | the server answers every unsubscribe ([#24874](https://github.com/rails/rails/issues/24874)), and the client holds its subscribes until every answer has come, with no timer |
 
@@ -191,11 +193,11 @@ Every configuration has two threads in the pool. "Everything" is `Defers`, `Reje
 
 | Configuration | What it allows | Result |
 |---|---|---|
-| `main` | three subscriptions that may overlap, everything | holds, 121,283 states |
-| `cooldown` | the same with the cooldown | holds, 233,874 states |
-| `main_buffers` | `main` with `Buffers`, and `NoStuckCommand` | holds, 431,501 states |
+| `main` | three subscriptions that may overlap, everything, and `Fanout` | holds, 116,460 states |
+| `cooldown` | the same with the cooldown | holds, 215,828 states |
+| `main_buffers` | `main` with `Buffers`, and `NoStuckCommand` | holds, 410,201 states |
 
-These and the earlier designs and replays leave out the five callback checks (`No…AfterUnsubscribe` and `ConnectedOnlySubscribed`) unless named. A pending subscription outside a handler is reached in `main` in 7 steps, so `PendingIsCovered` is checked on states it constrains.
+All three check the commands, the guarantor and the five callback properties (`No…AfterUnsubscribe` and `ConnectedOnlySubscribed`). The designs and replays leave out the callback checks unless named.
 
 `main` and `cooldown` are without `Buffers`: every command arrives once `handle_open` has ended.
 
@@ -204,16 +206,18 @@ These and the earlier designs and replays leave out the five callback checks (`N
 | Configuration | What it allows | Result |
 |---|---|---|
 | `before_59371_cooldown_long` | the server before #59371, and a cooldown longer than the server takes | `NoEndlessRetry` violated in 18 states |
-| `connected_callback` | main, two subscriptions that may overlap, no deferred confirmation, rejection or reconnect; checks `NoConnectedAfterUnsubscribe` | violated in 13 states |
-| `rejected_callback` | two subscriptions and rejection; `NoRejectedAfterUnsubscribe` | violated in 14 states |
-| `received_callback` | two subscriptions and a data message; `NoReceivedAfterUnsubscribe` | violated in 12 states |
-| `disconnected_callback` | two subscriptions and a close; `NoDisconnectedAfterUnsubscribe` | violated in 7 states |
-| `reset_callback` | two subscriptions and a socket replaced in `connected`; `ConnectedOnlySubscribed` | violated in 13 states |
 
 ### Replays
 
+`NotifiesLive` is off before #60671, and in the replays without subscription state (#58698) or without forgetting every subscription before rejection (#60633).
+
 | Configuration | What it allows | Result |
 |---|---|---|
+| `before_60671` | two subscriptions that may overlap, no deferred confirmation, rejection or reconnect; checks `NoConnectedAfterUnsubscribe` | violated in 13 states |
+| `before_60671_rejected` | two subscriptions and rejection; `NoRejectedAfterUnsubscribe` | violated in 14 states |
+| `before_60671_received` | two subscriptions and a data message; `NoReceivedAfterUnsubscribe` | violated in 12 states |
+| `before_60671_disconnected` | two subscriptions and a close; `NoDisconnectedAfterUnsubscribe` | violated in 7 states |
+| `before_60671_reset` | two subscriptions and a socket replaced in `connected`; `ConnectedOnlySubscribed` | violated in 13 states |
 | `before_60633` | three subscriptions that may overlap, rejections, one retry, without `ForgetsFirst`; checks `PendingIsCovered` | violated in 14 states |
 | `before_60649` | two subscriptions that may overlap, no cooldown, `Buffers` without the lock; checks `NoGhost` | violated in 24 states |
 | `before_60649_stuck` | the same; checks `NoStuckCommand` | violated in 8 states |
@@ -224,20 +228,17 @@ These and the earlier designs and replays leave out the five callback checks (`N
 | `before_59371_and_58698` | both before, one subscription at a time; checks `NoEndlessRetry` | violated in 16 states |
 | `before_59371_duplicate` | the server before #59371, current client; checks `NoLostChannel` | violated in 16 states |
 | `before_59371_cooldown` | the server before #59371, and a cooldown of any length; checks `NoGhost` | violated in 17 states |
-| `before_59371_cooldown_long_no_ghost` | the server before #59371, a cooldown longer than the server takes, three subscriptions: also leaves out `NoEndlessRetry` and `NoLostChannel` | holds, 614,238 states |
+| `before_59371_cooldown_long_no_ghost` | the server before #59371, a cooldown longer than the server takes, three subscriptions: also leaves out `NoEndlessRetry` and `NoLostChannel` | holds, 562,649 states |
 
 ### Designs that are not in rails/rails
 
 | Configuration | What it allows | Result |
 |---|---|---|
-| `fix_callbacks` | `main` with `Fanout` and `NotifiesLive`, including all five callback checks | holds, 116,460 states |
-| `fix_callbacks_cooldown` | the same with the cooldown | holds, 215,828 states |
-| `fix_callbacks_buffers` | the same as `fix_callbacks` with `Buffers` and `NoStuckCommand` | holds, 410,201 states |
-| `fix_idle_confirm` | `before_59371_cooldown_long` with `IdleConfirm = "unsubscribe"`, three subscriptions: also leaves out `NoLostChannel` | holds, 612,440 states |
-| `fix_ack` | the server before #59371 with the `"ack"` design and `IdleConfirm = "unsubscribe"`, timers at any moment, two subscriptions, deferred confirmations, rejections and a reconnect: also leaves out `NoLostChannel` | holds, 270,561 states |
-| `fix_ack_three` | the same with three subscriptions and two retries, and without deferred confirmations, rejections and reconnects | holds, 586,608 states |
+| `fix_idle_confirm` | `before_59371_cooldown_long` with `IdleConfirm = "unsubscribe"`, three subscriptions: also leaves out `NoLostChannel` | holds, 561,034 states |
+| `fix_ack` | the server before #59371 with the `"ack"` design and `IdleConfirm = "unsubscribe"`, timers at any moment, two subscriptions, deferred confirmations, rejections and a reconnect: also leaves out `NoLostChannel` | holds, 264,745 states |
+| `fix_ack_three` | the same with three subscriptions and two retries, and without deferred confirmations, rejections and reconnects | holds, 513,682 states |
 | `fix_ack_alone` | the `"ack"` design without `IdleConfirm` | `NoEndlessRetry` violated in 18 states |
-| `fix_ack_in_order` | the `"ack"` design on main's server, everything | holds, 106,509 states |
+| `fix_ack_in_order` | the `"ack"` design on main's server, everything | holds, 90,068 states |
 
 `fix_ack_alone`, `before_60631` and `before_60649` are what show these checks can fail: each is a design, or the code, with one part taken out.
 
@@ -334,9 +335,11 @@ sequenceDiagram
 
 It is a change of the protocol, in the server and the client, and it was not applied to Rails here. On main's server it changes nothing (`fix_ack_in_order` holds, as `main` does).
 
-### A `connected` callback that unsubscribes a sibling
+## Replays
 
-`connected_callback`, on main. Two subscriptions of an identifier wait for one subscribe. Its confirmation marks both subscribed, and the handler then calls `connected` on each, from the list `confirmSubscription` returned. The first one's callback unsubscribes the second: `forget` takes it out of `subscriptions` and makes it idle, and sends nothing, the first being still there. The handler goes on with the list, and calls `connected` on the second.
+### #60671: a callback that unsubscribed a sibling or replaced the socket
+
+`before_60671`, on main's server. Two subscriptions of an identifier wait for one subscribe. Its confirmation marks both subscribed, and the handler then calls `connected` on each, from the list `confirmSubscription` returned. The first one's callback unsubscribes the second: `forget` takes it out of `subscriptions` and makes it idle, and sends nothing, the first being still there. Before #60671, the handler went on with the list and called `connected` on the second.
 
 ```mermaid
 sequenceDiagram
@@ -357,9 +360,9 @@ sequenceDiagram
   end
 ```
 
-What the page sees: a subscription it let go of runs its `connected`, which commonly calls `perform` or starts work on the page. A `perform` goes out under the identifier, which the server still has for A, so it runs as A's. The subscription that joins a subscribed one gets its `connected` from a timer of 0 ms that checks first that it is still subscribed; the confirmation does not. `rejected` and `received`, and `disconnected` from `notifyAll`, walk a list taken before the first callback in the same way, so a callback that removes a sibling has the sibling notified all the same. Before #58698 the confirmation called `connected` through `notify(identifier)`, with the same list: the test fails on `17e0ede56b1` and `c656bf2570c` alike.
+What the page sees: a subscription it let go of runs its `connected`, which commonly calls `perform` or starts work on the page. A `perform` goes out under the identifier, which the server still has for A, so it runs as A's. The subscription that joins a subscribed one gets its `connected` from a timer of 0 ms that already checked that it was still subscribed; before #60671 the confirmation did not. `rejected` and `received`, and `disconnected` from `notifyAll`, also take a list before the first callback. Before #60671, each notified a sibling that an earlier callback had removed.
 
-**Design.** `NotifiesLive` ([#60671](https://github.com/rails/rails/pull/60671)) keeps the list and its order, but `notify` checks membership just before each call. That covers `received` (`findAll`), `disconnected` (`notifyAll`) and, through `notifyConnected`, `connected`. `initialized` already runs after `add` has registered the subscription.
+**Fix.** #60671 keeps the list and its order, but `notify` checks membership just before each call, as `NotifiesLive` models. That covers `received` (`findAll`), `disconnected` (`notifyAll`) and, through `notifyConnected`, `connected`. `initialized` already runs after `add` has registered the subscription.
 
 ```mermaid
 sequenceDiagram
@@ -369,17 +372,17 @@ sequenceDiagram
   Note over C,P: confirmed, findAll or notifyAll has A and B
   C->>P: A.connected, A.received or A.disconnected
   P->>C: B.unsubscribe: forget B, state idle
-  alt current main
+  alt before #35;60671
     rect rgb(255, 225, 225)
       C->>P: B.connected, B.received or B.disconnected
       Note over C,P: ✗ NoConnectedAfterUnsubscribe, NoReceivedAfterUnsubscribe<br/>or NoDisconnectedAfterUnsubscribe
     end
-  else with the design
+  else since #35;60671
     C->>C: B is no longer registered, skip B
   end
 ```
 
-`reject` cannot use that check: since #60633 it forgets **every** subscription before the first callback. The design marks each one `rejected` as it forgets it and tests the mark at its turn. It is the private state of the object, not an entry in `subscriptions`.
+`reject` cannot use that check: since #60633 it forgets **every** subscription before the first callback. #60671 marks each one `rejected` as it forgets it and tests the mark at its turn. It is the private state of the object, not an entry in `subscriptions`.
 
 ```mermaid
 sequenceDiagram
@@ -390,26 +393,26 @@ sequenceDiagram
   participant W as server
   W-->>C: reject_subscription for A and B
   C->>G: forget(identifier)
-  C->>C: forget both, with the design mark both rejected
+  C->>C: forget both, since #35;60671 mark both rejected
   C->>P: A.rejected
   P->>C: create C for the same identifier
   C->>W: subscribe, neither A nor B is in findAll
   C->>G: guarantee(identifier)
   P->>C: B.unsubscribe: B is idle, C is still registered
-  alt current main
+  alt before #35;60671
     rect rgb(255, 225, 225)
       C->>P: B.rejected
       Note over P,C: ✗ NoRejectedAfterUnsubscribe
     end
-  else with the design
+  else since #35;60671
     C->>C: B is no longer marked rejected, skip B
     Note over C,G: C is pending and guaranteed
   end
 ```
 
-`subscribe` looks for subscribed or pending siblings in `findAll` only. Neither `reload` nor the timer of the cooldown visits forgotten objects. The guarantor watches identifiers, not states. In `fix_callbacks`, after 12 steps A and B are marked `rejected`, B's turn is still to come, and C alone is registered, pending, with a subscribe queued and the guarantor watching. `PendingIsCovered` holds.
+`subscribe` looks for subscribed or pending siblings in `findAll` only. Neither `reload` nor the timer of the cooldown visits forgotten objects. C alone is registered, pending, with a subscribe queued and the guarantor watching. `PendingIsCovered` holds.
 
-As on main, an unsubscribe in a `rejected` callback or later calls `forget`, setting the state to idle. If no subscription of the identifier remains, `remove` forgets the guarantee, sends an unsubscribe on an open socket and starts any cooldown. With C there it does none of the three.
+An unsubscribe in a `rejected` callback or later calls `forget`, setting the state to idle. If no subscription of the identifier remains, `remove` forgets the guarantee, sends an unsubscribe on an open socket and starts any cooldown. With C there it does none of the three.
 
 **Why `connected` also checks the state.** A callback can replace a closing socket. `Connection#open` then skips the old close handler and resets the subscriptions itself. B is still registered, but the confirmation is no longer good.
 
@@ -422,19 +425,19 @@ sequenceDiagram
   C->>P: A.connected
   P->>C: consumer.disconnect() then consumer.connect()
   C->>C: open replaces the socket, reset makes A and B idle
-  alt current main, or registration alone
+  alt before #35;60671, or with registration alone
     rect rgb(255, 225, 225)
       C->>P: B.connected
       Note over C,P: ✗ ConnectedOnlySubscribed
     end
-  else with the design
+  else since #35;60671
     C->>C: notifyConnected skips B until it is subscribed again
   end
 ```
 
-Two changes to the design, checked once: marking the subscriptions but calling every `rejected` violates `NoRejectedAfterUnsubscribe` in 14 states; checking registration alone for `connected` violates `ConnectedOnlySubscribed` in 13. The timer of 0 ms and the confirmation share `notifyConnected` in the design. With the state check removed in JavaScript, both the confirmation above and a timer that runs after the socket closes call `connected` on idle B. With it, neither does.
+Two changes to the fix, checked once: marking the subscriptions but calling every `rejected` violates `NoRejectedAfterUnsubscribe` in 14 states; checking registration alone for `connected` violates `ConnectedOnlySubscribed` in 13. The timer of 0 ms and the confirmation share `notifyConnected`. With the state check removed in JavaScript, both the confirmation above and a timer that runs after the socket closes call `connected` on idle B. With it, neither does.
 
-## Replays
+`connected_callback_test.mjs` and all four cases of `sibling_callback_test.mjs` pass on `7e7389cdaaa` and fail on `734da2e653b`, three runs each. The JavaScript diff of #60671 against its first parent is the checked change. The only other change to `actioncable/app/javascript` or `actioncable/lib` since `c656bf2570c` is [#60389](https://github.com/rails/rails/pull/60389), which documents that broadcast delivery order is not guaranteed.
 
 ### #60633: a subscription made from a `rejected` callback
 
@@ -710,20 +713,18 @@ The JavaScript tests load the client from the source of a rails/rails checkout, 
 RAILS=<rails/rails checkout> node --test action_cable/client/
 ```
 
-| Test | `c656bf2570c` | `13f677740e2`, before #60631 | `961e845a168`, before #58698 |
-|---|---|---|---|
-| `in_order_server_test.mjs`, both | pass | pass | fail |
-| `rejected_callback_test.mjs` | passes | | |
-| `connected_callback_test.mjs`, open | fails | | |
-| `sibling_callback_test.mjs`, all four, open | fail | | |
-| `cooldown_test.mjs` | passes | fails | fails, on its second assertion, having no cooldown |
-| `out_of_order_server_test.mjs`, first: #44652 | passes | passes | fails |
-| `out_of_order_server_test.mjs`, second: the cooldown, open | fails | fails | passes, having no cooldown |
-| `out_of_order_server_test.mjs`, third: the ghost | fails | fails | fails |
+| Test | `7e7389cdaaa` | `734da2e653b`, before #60671 | `13f677740e2`, before #60631 | `961e845a168`, before #58698 |
+|---|---|---|---|---|
+| `in_order_server_test.mjs`, both | pass | | pass | fail |
+| `rejected_callback_test.mjs` | passes | | | |
+| `connected_callback_test.mjs` | passes | fails | | |
+| `sibling_callback_test.mjs`, all four | pass | fail | | |
+| `cooldown_test.mjs` | passes | | fails | fails, on its second assertion, having no cooldown |
+| `out_of_order_server_test.mjs`, first: #44652 | passes | | passes | fails |
+| `out_of_order_server_test.mjs`, second: the cooldown, open | fails | | fails | passes, having no cooldown |
+| `out_of_order_server_test.mjs`, third: the ghost | fails | | fails | fails |
 
-With the `IdleConfirm` design applied to `bf8b363f87f`, every earlier test passes but the ghost. #60649 and #60633 changed nothing else the earlier tests reach: on `c656bf2570c` they give what they gave on `bf8b363f87f`. `rejected_callback_test.mjs` fails on `17e0ede56b1`, the first parent of the merge of #60633, and `connected_callback_test.mjs` fails there too.
-
-With `NotifiesLive` applied to `c656bf2570c`, ten of the twelve JavaScript tests pass. Only the second and third of `out_of_order_server_test.mjs` still fail. All 33 tests of Action Cable's own JavaScript suite pass in Chromium. The head of #60671 (`1d06d22b1cd`) differs from that design in `app/javascript` by a comment only. The Node tests give the same results three runs out of three. All 38 tests in Chromium pass, including the five new ones.
+With the `IdleConfirm` design applied to `bf8b363f87f`, every test for #58698, #60631 and #44652 passes but the ghost. `rejected_callback_test.mjs` is the replay of #60633, not #60671.
 
 The Ruby tests run as the Action Cable tests of the top-level README do, three runs each:
 
@@ -744,7 +745,7 @@ The Ruby tests run as the Action Cable tests of the top-level README do, three r
 - **The timer of 0 ms** between a subscription that joins a subscribed one and its `connected`.
 - **`initialized` calling back into the client**, callbacks that throw, and calls from callbacks other than `create`, `unsubscribe` and the immediate `disconnect` and `connect` pair in `connected`.
 - **`perform`** from a callback, a subscription's `connected` with `{reconnected}`.
-- **The `MessageBuffer` together with the server before #59371, with the cooldown or with acknowledgements:** `Buffers` is on in `main_buffers`, `fix_callbacks_buffers`, `before_60649` and `before_60649_stuck` only.
+- **The `MessageBuffer` together with the server before #59371, with the cooldown or with acknowledgements:** `Buffers` is on in `main_buffers`, `before_60649` and `before_60649_stuck` only.
 - **More than two threads** of the pool, and more than three subscriptions.
 - **The pub/sub** behind `stream_from`: [`action_cable/pubsub`](../pubsub/README.md) is that model. Here the deferred confirmation is one step, sent at any moment.
 - **Liveness.** `NoEndlessRetry` is an invariant about the state the retries start from, not a temporal property.

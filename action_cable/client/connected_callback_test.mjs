@@ -1,10 +1,8 @@
 // A subscription removed from the `connected` callback of a sibling that the
-// same confirmation connected: the open finding of
-// connected_callback.cfg.
+// same confirmation connected: the replay of before_60671.cfg.
+// Passes on 7e7389cdaaa (#60671), fails on its first parent, 734da2e653b.
 //
 //   RAILS=<rails/rails checkout> node --test action_cable/client/connected_callback_test.mjs
-//
-// The assertion describes what should hold: it fails on c656bf2570c.
 import test from "node:test"
 import assert from "node:assert/strict"
 import { connect, settle } from "./harness.mjs"

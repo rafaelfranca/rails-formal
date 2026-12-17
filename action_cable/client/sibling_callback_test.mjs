@@ -1,6 +1,6 @@
-// The other snapshots of the connected_callback finding and the reset
-// between two connected callbacks (reset_callback). As in
-// connected_callback_test.mjs, the assertions fail on c656bf2570c.
+// Replays the other callback lists and the reset between connected callbacks
+// (before_60671_*.cfg). Like connected_callback_test.mjs, these pass on
+// 7e7389cdaaa (#60671) and fail on its first parent, 734da2e653b.
 //
 //   RAILS=<rails/rails checkout> node --test action_cable/client/sibling_callback_test.mjs
 import test from "node:test"

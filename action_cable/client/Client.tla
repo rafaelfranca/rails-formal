@@ -1,7 +1,7 @@
 ------------------------------- MODULE Client -------------------------------
 (* The subscriptions of the Action Cable JavaScript client against the
-   commands of one connection on the server, as of rails/rails c656bf2570c,
-   the merge of #60633: subscriptions.js, subscription_guarantor.js and
+   commands of one connection on the server, as of rails/rails 7e7389cdaaa,
+   the merge of #60671: subscriptions.js, subscription_guarantor.js and
    connection.js of the client, and connection/subscriptions.rb,
    channel/base.rb, channel/streams.rb, server/socket.rb,
    server/socket/message_buffer.rb and server/worker.rb of the server.
@@ -45,6 +45,9 @@
    ForgetsFirst #60633: reject forgets every subscription of the identifier
                 before it notifies any "rejected". FALSE is the client of
                 17e0ede56b1, which forgets one and notifies it, then the next
+   NotifiesLive #60671: check registration before each callback except
+                rejected, and the state for connected and rejected. FALSE
+                is the client of 734da2e653b, which notifies the full list
 
    Cooldown is the wait of #58698 after an unsubscribe:
    "none"   the default, subscribeCooldownInterval = 0: a subscribe is
@@ -59,14 +62,10 @@
    "executed"  once the pool has run every command the client sent: the
                interval is longer than the server takes
 
-   Two more designs:
    IdleConfirm  what the client does with a confirmation that finds
                 subscriptions which all wait for the cooldown: "ignore" is
                 the code, and "unsubscribe" the design, which is what the
                 code does when it finds no subscription
-
-   NotifiesLive checks registration before each callback except rejected,
-                and the state for connected and rejected. FALSE is main
 
    Fanout also delivers data and disconnects one callback at a time, and
    lets a connected callback replace the socket before the next callback.
