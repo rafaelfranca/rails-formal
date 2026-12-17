@@ -1,15 +1,14 @@
 # frozen_string_literal: true
 
 # Replays on the real adapter the traces TLC finds for TxKept
-# (subscriber_restore_drops.cfg) and NoAutocommit
-# (subscriber_restore_autocommits.cfg). Copy into activerecord/test/cases/ of
+# (before_60658_drops.cfg) and NoAutocommit
+# (before_60658_autocommits.cfg). Copy into activerecord/test/cases/ of
 # a rails/rails checkout and run:
 #
 #   cd activerecord && bin/test test/cases/subscriber_restore_test.rb
 #
-# The assertions describe the behaviour a fix would give. Both findings are
-# open: the tests fail on bdc5ca54357d, the merge of
-# https://github.com/rails/rails/pull/60625, and on the commits before it.
+# Both tests fail on 17cfd147d6d and pass on 0f7a4a12049b, the merge of
+# https://github.com/rails/rails/pull/60658.
 require "cases/helper"
 
 class SubscriberRestoreTest < ActiveRecord::TestCase
