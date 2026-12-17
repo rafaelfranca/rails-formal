@@ -1,7 +1,7 @@
 ------------------------------ MODULE Adapter ------------------------------
 (* Queries, verify! and reconnect! of
    ActiveRecord::ConnectionAdapters::AbstractAdapter with its
-   TransactionManager, as of rails/rails bdc5ca54357d. One thread, so there
+   TransactionManager, as of rails/rails 0f7a4a12049b. One thread, so there
    are no interleavings: what is explored is which round trip to the server
    fails. One step of the model is one round trip (a query, a ping, a
    connect) with the Ruby around it. README.md maps actions to methods.
@@ -131,12 +131,39 @@
                        event after ROLLBACK AND CHAIN
    RaisesAfterBegins   #60625: materialize_transactions calls
                        raise_if_aborted again after its BEGINs
-   RaisesBeforeSend    a design: raise_if_aborted after
+   RaisesBeforeSend    #60658: raise_if_aborted after
                        ensure_connection_ready and after the verify of
                        commit_transaction
-   RetryChecksRestorable a design: a retry of reconnect! raises
+   RetryChecksRestorable #60658: a retry of reconnect! raises
                        ConnectionFailed when the transactions it restores
                        are not restorable? any more
+
+   RaisesWithoutConnection #60658: raise ConnectionNotEstablished on a nil
+                       raw connection when the transactions cannot be restored
+   Closed              the adapter may know a lost connection is closed
+   RollbackRetries     ROLLBACK with allow_retry and without materializing,
+                       as on SQLite, instead of the PostgreSQL and MySQL path
+   VerifyResult        "mark": verify! sets @verified and @last_activity.
+                       "keep": preserve a subscriber's connection failure.
+                       "recent": preserve only @verified (mutation)
+   Records             follow a successful write of a restart subscriber
+
+   Designs, off on main. rails/rails#60655 at 6107535d87e uses "guard",
+   "real", "incomplete" and RestoreRaises. With 3e5d61db762: "guard",
+   "ensure", "resume" and no RestoreRaises.
+   EagerOnStack        "guard": push before materializing, under the guard;
+                       "double" omits the second materialized? test
+   RestartEvents       "real": finish a real restart after the pop. "ensure":
+                       also a savepoint's, and let finish subscribers raise.
+                       "no_ensure" omits the start on that exception
+   RestartBegin        "pr": unmaterialize for the replacement BEGIN;
+                       "incomplete": invalidate on failure and finish the
+                       event; "resume": also defer to a pending restore
+   RecordsEnsure       rollback_records in an ensure after finish_rollback,
+                       so a raising restart subscriber does not skip it
+   RestoreRaises       raise_if_aborted at the end of restore_transactions;
+                       keep the manager without setting @needs_reconnect on
+                       TransactionAborted in keep_transactions_on_failure
 
    The others choose the environment. With Rescues the application may
    rescue the connection error of a call inside the transaction blocks it is in,
@@ -158,7 +185,9 @@ CONSTANTS Retries, MaxFaults, MaxTx, Fix59567, RestoreResumes, KeepTxOnRetry,
           RefusesThrownAway, RestoresFirst, VerifiesBeforeCommit, Deadlocks,
           AbortsTransaction, AbortedNotRestorable, Subscribers, RestartSupport,
           FinishesAfterChain, RaisesAfterBegins, RaisesBeforeSend,
-          RetryChecksRestorable, Rescues, CommitQueries, Eager, Timed, Deadline, MaxClock, DepthBound, ConnectBound, DeadlineBound
+          RetryChecksRestorable, RaisesWithoutConnection, Closed, RollbackRetries,
+          VerifyResult, Records, RecordsEnsure, EagerOnStack, RestartEvents, RestartBegin, RestoreRaises,
+          Rescues, CommitQueries, Eager, Timed, Deadline, MaxClock, DepthBound, ConnectBound, DeadlineBound
 
 VARIABLES stack,    \* the call stack, the running method last
           exc,      \* the exception being raised: "none", "conn", "internal",
@@ -181,6 +210,8 @@ VARIABLES stack,    \* the call stack, the running method last
           sent, connects, resentAfter, allowed, \* history of the last call
           lost,     \* a query of it reached the server outside any transaction,
                     \* from inside a block
+          stale,    \* a popped restart child wrote, and its after_rollback has not run
+          write,    \* a returned write: enclosing block and server level
           misplaced \* its COMMIT, of a transaction that sent queries, reached
                     \* a connection that has no transaction
 
@@ -194,12 +225,17 @@ ASSUME AbortedNotRestorable => AbortsTransaction
 ASSUME Subscribers \subseteq {"start", "restore", "restart"}
 ASSUME RaisesAfterBegins => AbortsTransaction
 ASSUME RaisesBeforeSend => AbortsTransaction
+ASSUME EagerOnStack \in {"none", "guard", "double"}
+ASSUME RestartBegin \in {"none", "pr", "incomplete", "resume"}
+ASSUME VerifyResult \in {"mark", "keep", "recent"}
+ASSUME RestartEvents \in {"none", "real", "ensure", "no_ensure"}
 
 srv == <<srvTx, srvSp>>
 app == <<appTx, appSp>>
 env == <<clock, faults>>
 hist == <<sent, connects, resentAfter, allowed, lost, misplaced>>
-vars == <<stack, exc, result, ad, tms, cur, srv, app, env, hist>>
+history == <<hist, write>>
+vars == <<stale, write, stack, exc, result, ad, tms, cur, srv, app, env, hist>>
 SrvGone == srvTx' = 0 /\ srvSp' = 0   \* the server lost the connection
 
 \* committing is @committing_dirty
@@ -238,6 +274,7 @@ Reconnect(restore) == [Blank EXCEPT !.m = "reconnect", !.restore = restore]
 \* of a transaction block the model sends follows its parent's BEGIN, so it
 \* cannot tell the two apart. With Eager it has the eager savepoint, and
 \* QSend has the server reject a SAVEPOINT with no BEGIN.
+RollbackQuery == Query("rollback", RollbackRetries, ~RollbackRetries)
 BeginQuery(kind) == IF kind = "real" THEN Query("begin", TRUE, FALSE)
                                      ELSE Query("savepoint", FALSE, ~SavepointKeepsClean)
 
@@ -293,7 +330,11 @@ Invalidated(mt) ==
       from == IF ~AbortsTransaction THEN n
               ELSE IF index > 1 /\ \A k \in 2..index : ts[k].kind = "restart" THEN index
               ELSE 1
-  IN [tms EXCEPT ![cur].txs = [i \in 1..n |-> [ts[i] EXCEPT !.inval = @ \/ i >= from,
+      \* #60655 skips rolled-back children in TransactionState#invalidate!.
+      \* A direct abort! on the top transaction still invalidates it.
+      rolled == RestartEvents # "none" /\ from < n /\ ts[n].kind = "restart"
+                /\ stack[1].m = "rollback" /\ stack[1].pc = "restart" /\ ~stack[1].saved
+  IN [tms EXCEPT ![cur].txs = [i \in 1..n |-> [ts[i] EXCEPT !.inval = @ \/ (i >= from /\ ~(rolled /\ i = n)),
                                                             !.dirty = @ \/ (mt /\ i = n)]]]
 \* the restore of the i-th transaction, which has a BEGIN or SAVEPOINT, sends
 \* the savepoint of the application next: it was made in that transaction or
@@ -309,7 +350,9 @@ Ticks == IF Timed /\ clock < MaxClock THEN {clock, clock + 1} ELSE {clock}
 Expired(dl, c) == Timed /\ dl < c
 Max(a, b) == IF a > b THEN a ELSE b
 
-Init == /\ stack = <<>> /\ exc = "none" /\ result = "none"
+NoWrite == [block |-> 0, level |-> 0]
+Init == /\ write = NoWrite /\ stale = FALSE
+        /\ stack = <<>> /\ exc = "none" /\ result = "none"
         /\ ad = [raw |-> "nil", verified |-> FALSE, needs |-> FALSE,
                  recent |-> FALSE, configuring |-> FALSE, thrown |-> FALSE]
         /\ tms = <<EmptyTm>> /\ cur = 1 /\ srvTx = 0 /\ appTx = 0
@@ -318,27 +361,58 @@ Init == /\ stack = <<>> /\ exc = "none" /\ result = "none"
         /\ sent = 0 /\ connects = 0 /\ resentAfter = 0 /\ allowed = 0 /\ lost = FALSE
         /\ misplaced = FALSE
 
+\* Choose any successful write of a restart notification (finish or start).
+\* It belongs to the enclosing block, not necessarily current_transaction.
+\* Follow it through RELEASE and nested commits. A server loss or rollback
+\* can erase the row (level 0); the obligation survives until its block
+\* rolls back, fails to commit or commits into the enclosing block.
+TrackWrite ==
+  IF ~Records THEN UNCHANGED write
+  ELSE IF write.block = 0
+    THEN \/ UNCHANGED write
+         \/ /\ At("sub", "done") /\ stack[Len(stack) - 1].pc = "restart"
+            /\ write' = [block |-> appTx - 1, level |-> srvTx]
+  ELSE IF At("commit", "done") /\ write.block > appTx
+    THEN write' = IF Top.err # "none" \/ Top.saved THEN NoWrite
+                  ELSE IF appTx > 0 THEN [write EXCEPT !.block = appTx]
+                  ELSE IF write.level = 0 THEN [write EXCEPT !.block = MaxTx + 1] ELSE NoWrite
+  ELSE IF (Raised({"commit"}) /\ write.block > appTx')
+          \/ (appTx' < appTx /\ write.block > appTx' /\ ~At("commit", "pop"))
+    THEN write' = NoWrite
+  ELSE IF At("query", "send") /\ exc' = "none" /\ Len(stack') < Len(stack)
+    THEN write' = CASE Top.kind = "release" /\ write.level = Top.i -> [write EXCEPT !.level = @ - 1]
+                    [] Top.kind \in {"rollback", "chain"}
+                       \/ (Top.kind \in {"rstx", "rbtx"} /\ write.level >= Top.i) -> [write EXCEPT !.level = 0]
+                    [] OTHER -> write
+  ELSE IF srvTx' = 0 /\ srvTx > 0 THEN write' = [write EXCEPT !.level = 0]
+  ELSE UNCHANGED write
+
 \* --- a query: QueryIntent#execute! and #execute_intent ---------------------
 QStart ==
   /\ At("query", "start")
   /\ IF Top.mt \/ (Top.kind = "savepoint" /\ ~BareSavepoint) \/ Top.kind = "usp"
        THEN Call([Top EXCEPT !.pc = "ready"], [Blank EXCEPT !.m = "mat", !.tm = cur])
        ELSE SetTop([Top EXCEPT !.pc = "ready"])
-  /\ UNCHANGED <<exc, result, ad, tms, cur, srv, app, env, hist>>
+  /\ UNCHANGED <<exc, result, ad, tms, cur, srv, app, env, history>>
 
 \* ensure_connection_ready: connect! if !connected? && reconnect_can_restore_state?
+\* A lost connection can look connected, or the adapter can already know
+\* it is closed. #60658 raises only for nil, not for a closed object.
 QReady ==
   /\ At("query", "ready")
-  /\ IF ad.raw = "nil" /\ CanRestore THEN Call([Top EXCEPT !.pc = "ready2"], Verify)
-                                     ELSE SetTop([Top EXCEPT !.pc = "ready2"])
-  /\ UNCHANGED <<exc, result, ad, tms, cur, srv, app, env, hist>>
+  /\ \E closed \in IF Closed /\ ad.raw = "lost" /\ ad.needs THEN BOOLEAN ELSE {FALSE} :
+       IF (ad.raw = "nil" \/ closed) /\ CanRestore
+         THEN Call([Top EXCEPT !.pc = "ready2"], Verify) /\ UNCHANGED <<exc, result>>
+       ELSE IF RaisesWithoutConnection /\ ad.raw = "nil" THEN Finish("conn")
+       ELSE SetTop([Top EXCEPT !.pc = "ready2"]) /\ UNCHANGED <<exc, result>>
+  /\ UNCHANGED <<ad, tms, cur, srv, app, env, history>>
 
 \* ... then verify! unless skip_verification?
 QReady2 ==
   /\ At("query", "ready2")
   /\ LET f == [Top EXCEPT !.pc = "send", !.r = CanRestore]
      IN IF Skip(Top.ar, CanRestore) THEN SetTop(f) ELSE Call(f, Verify)
-  /\ UNCHANGED <<exc, result, ad, tms, cur, srv, app, env, hist>>
+  /\ UNCHANGED <<exc, result, ad, tms, cur, srv, app, env, history>>
 
 \* intent.retry_budget ||= build_retry_budget, perform_query, and what
 \* deliver_result, deliver_failure and pump_retries do with the outcome.
@@ -359,7 +433,7 @@ QSend ==
          \* savepoint it does not have (StatementInvalid)
          \* MySQL, which is what Deadlocks is about, takes a SAVEPOINT outside
          \* any transaction and does nothing (MariaDB 11.4.13)
-         rejects == \/ f.kind \in {"savepoint", "usp", "resp"} /\ srvTx = 0 /\ ~Deadlocks
+         rejects == \/ f.kind \in {"savepoint", "usp", "resp"} /\ srvTx = 0 /\ (~Deadlocks \/ RollbackRetries)
                     \/ f.kind \in {"rbsp", "relsp"} /\ srvSp = 0
          Fail(e, c) ==
            \* downgrade_connection_after_error, then attempt_retry
@@ -371,7 +445,7 @@ QSend ==
                      /\ UNCHANGED <<exc, result, tms>>
                 ELSE /\ tms' = IF f.mt THEN Dirtied ELSE tms
                      /\ Finish(e)
-     \* a design: raise_if_aborted once more after ensure_connection_ready,
+     \* #60658: raise_if_aborted once more after ensure_connection_ready,
      \* whose verify! may have restored a transaction, with the
      \* start_transaction.active_record event of each BEGIN it sent
      IN IF RaisesBeforeSend /\ Top.mt /\ Aborted(cur)
@@ -409,7 +483,9 @@ QSend ==
                \* empty stack, and nothing is invalidated, so the error
                \* counts as one a query may be retried after and the
                \* connection is not downgraded.
-               \/ /\ Deadlocks /\ ad.raw = "live" /\ c = clock
+               \* RollbackRetries is the SQLite variant: its server does
+               \* not roll the whole transaction back on a deadlock.
+               \/ /\ Deadlocks /\ ~RollbackRetries /\ ad.raw = "live" /\ c = clock
                   /\ \/ f.kind \in {"app", "bare", "sub"} /\ Txs(cur) # <<>>
                      \/ f.kind = "sub" /\ srvTx > 0
                      \/ f.kind = "commit"
@@ -457,6 +533,7 @@ QSend ==
   /\ misplaced' = (misplaced \/ (Top.kind = "commit" /\ Top.wrote /\ srvTx = 0
                                   /\ Len(stack') < Len(stack) /\ exc' = "none"))
   /\ UNCHANGED <<cur, app, connects, allowed>>
+  /\ TrackWrite
 
 \* --- TransactionManager#materialize_transactions ----------------------------
 MStart ==
@@ -475,7 +552,7 @@ MStart ==
        ELSE /\ tms' = [tms EXCEPT ![Top.tm].busy = TRUE]
             /\ SetTop([Top EXCEPT !.pc = "loop", !.i = 1])
             /\ UNCHANGED <<exc, result>>
-  /\ UNCHANGED <<ad, cur, srv, app, env, hist>>
+  /\ UNCHANGED <<ad, cur, srv, app, env, history>>
 
 MLoop ==
   /\ At("mat", "loop")
@@ -490,7 +567,7 @@ MLoop ==
                     THEN SetTop([Top EXCEPT !.i = i + 1])
                   ELSE Call([Top EXCEPT !.pc = "done"], BeginQuery(Txs(m)[Owner(m, i)].kind))
                /\ UNCHANGED <<exc, result, tms>>
-  /\ UNCHANGED <<ad, cur, srv, app, env, hist>>
+  /\ UNCHANGED <<ad, cur, srv, app, env, history>>
 
 \* Transaction#materialize! after its BEGIN: @materialized = true and
 \* @instrumenter.start, which raises when it had started. pending is
@@ -506,13 +583,13 @@ Materialized(m, o, ev, next) ==
 MDone ==
   /\ At("mat", "done")
   /\ Materialized(Top.tm, Owner(Top.tm, Top.i), "start", [Top EXCEPT !.pc = "loop", !.i = @ + 1])
-  /\ UNCHANGED <<result, ad, cur, srv, app, env, hist>>
+  /\ UNCHANGED <<result, ad, cur, srv, app, env, history>>
 
 MRescue ==
   /\ Raised({"mat"})
   /\ tms' = [tms EXCEPT ![Top.tm].busy = FALSE]
   /\ Finish(exc)
-  /\ UNCHANGED <<ad, cur, srv, app, env, hist>>
+  /\ UNCHANGED <<ad, cur, srv, app, env, history>>
 
 \* --- verify!, which connect! is ----------------------------------------------
 VStart ==
@@ -535,12 +612,17 @@ VStart ==
           /\ Call([Top EXCEPT !.pc = "end"], Reconnect(TRUE))
           /\ UNCHANGED <<exc, result>>
   /\ UNCHANGED <<tms, cur, app, hist>>
+  /\ TrackWrite
 
+\* A subscriber can lose the connection during the restore and rescue the
+\* error. Do not overwrite downgrade_connection_after_error on return.
 VEnd ==
   /\ At("verify", "end")
-  /\ ad' = [ad EXCEPT !.verified = TRUE, !.recent = TRUE]
+  /\ ad' = IF ad.needs /\ VerifyResult # "mark"
+             THEN IF VerifyResult = "keep" THEN ad ELSE [ad EXCEPT !.recent = TRUE]
+             ELSE [ad EXCEPT !.verified = TRUE, !.recent = TRUE]
   /\ Finish("none")
-  /\ UNCHANGED <<tms, cur, srv, app, env, hist>>
+  /\ UNCHANGED <<tms, cur, srv, app, env, history>>
 
 \* --- reconnect! --------------------------------------------------------------
 \* build_retry_budget, and attempt_configure_connection sets
@@ -560,7 +642,7 @@ RStart ==
                                   !.saved = ad.configuring, !.keep = cur])
             /\ ad' = [ad EXCEPT !.configuring = TRUE]
             /\ UNCHANGED <<exc, result>>
-  /\ UNCHANGED <<tms, cur, srv, app, env, hist>>
+  /\ UNCHANGED <<tms, cur, srv, app, env, history>>
 
 \* `reconnect`, then reset_transaction(restore:) sets the transactions aside
 RConnect ==
@@ -582,13 +664,14 @@ RConnect ==
              /\ exc' = "conn"
              /\ UNCHANGED <<stack, tms, cur>>
   /\ UNCHANGED <<result, app, sent, resentAfter, allowed, lost, misplaced>>
+  /\ TrackWrite
 
 \* configure_connection: no query, or one
 RConfigure ==
   /\ At("reconnect", "configure")
   /\ \/ SetTop([Top EXCEPT !.pc = "restore"])
      \/ \E ar \in BOOLEAN : Call([Top EXCEPT !.pc = "restore"], Query("config", ar, FALSE))
-  /\ UNCHANGED <<exc, result, ad, tms, cur, srv, app, env, hist>>
+  /\ UNCHANGED <<exc, result, ad, tms, cur, srv, app, env, history>>
 
 \* the end of reset_transaction: @transaction_manager = old_state, and
 \* restore_transactions, which does nothing unless restorable?
@@ -606,7 +689,7 @@ RRestore ==
                                  ELSE [tms EXCEPT ![Top.old].busy = TRUE]
                  ELSE SetTop([Top EXCEPT !.pc = "finish"]) /\ UNCHANGED tms
        ELSE SetTop([Top EXCEPT !.pc = "finish"]) /\ UNCHANGED <<cur, tms>>
-  /\ UNCHANGED <<exc, result, ad, srv, app, env, hist>>
+  /\ UNCHANGED <<exc, result, ad, srv, app, env, history>>
 
 \* the ensure of that loop, when the frame f is in it
 Unguarded(f) ==
@@ -621,7 +704,10 @@ RLoop ==
   /\ LET m == Top.old  i == Top.i  t == Txs(m)[i]
          skip == SetTop([Top EXCEPT !.i = i + 1]) /\ UNCHANGED <<exc, tms>>
      IN IF i > Len(Txs(m))
-          THEN SetTop([Top EXCEPT !.pc = "finish"]) /\ tms' = Unguarded(Top) /\ UNCHANGED exc
+          THEN /\ tms' = Unguarded(Top)
+               /\ IF RestoreRaises /\ Aborted(m)
+                    THEN exc' = "aborted" /\ UNCHANGED stack
+                    ELSE SetTop([Top EXCEPT !.pc = "finish"]) /\ UNCHANGED exc
         ELSE IF t.kind = "restart"
           \* #60312 makes its restore! a no-op. Before, materialized? was its
           \* parent's, its own instrumenter never started, and incomplete! raised
@@ -635,26 +721,26 @@ RLoop ==
         ELSE /\ tms' = [tms EXCEPT ![m].txs[i].mat = FALSE, ![m].txs[i].pending = RestoreResumes]
              /\ Call([Top EXCEPT !.pc = "rdone"], BeginQuery(t.kind))
              /\ UNCHANGED exc
-  /\ UNCHANGED <<result, ad, cur, srv, app, env, hist>>
+  /\ UNCHANGED <<result, ad, cur, srv, app, env, history>>
 
 RDone ==
   /\ At("reconnect", "rdone")
   /\ Materialized(Top.old, Top.i, "restore", IF ResendsAfter(Top.old, Top.i) THEN [Top EXCEPT !.pc = "rsp"]
                                   ELSE [Top EXCEPT !.pc = "rloop", !.i = @ + 1])
-  /\ UNCHANGED <<result, ad, cur, srv, app, env, hist>>
+  /\ UNCHANGED <<result, ad, cur, srv, app, env, history>>
 
 \* a design: restore! sends the SAVEPOINT of the application again, and
 \* nothing else, so it neither materializes nor dirties
 RSavepoint ==
   /\ At("reconnect", "rsp")
   /\ Call([Top EXCEPT !.pc = "rloop", !.i = @ + 1], Query("resp", FALSE, FALSE))
-  /\ UNCHANGED <<exc, result, ad, tms, cur, srv, app, env, hist>>
+  /\ UNCHANGED <<exc, result, ad, tms, cur, srv, app, env, history>>
 
 RFinish ==
   /\ At("reconnect", "finish")
   /\ ad' = [ad EXCEPT !.configuring = Top.saved]
   /\ Finish("none")
-  /\ UNCHANGED <<tms, cur, srv, app, env, hist>>
+  /\ UNCHANGED <<tms, cur, srv, app, env, history>>
 
 \* the rescue of reconnect!: backoff and retry, or attempt_configure_connection
 \* calls disconnect! and raises. #60301 puts old_state back in a rescue of
@@ -667,7 +753,7 @@ RFinish ==
 \* before, the empty one of disconnect! stayed.
 RRescue ==
   /\ Raised({"reconnect"})
-  \* a design (RetryChecksRestorable): no retry when the transactions that
+  \* #60658 (RetryChecksRestorable): no retry when the transactions that
   \* are restored are not restorable? any more, as after a subscriber of a
   \* restore's start_transaction.active_record wrote. @transaction_manager
   \* is the old one again by then, when there was one to restore.
@@ -681,7 +767,7 @@ RRescue ==
             /\ tms' = Unguarded(Top)
             /\ UNCHANGED <<result, ad, srv>>
        ELSE /\ LET keeps == KeepTxOnFailure /\ Top.restore
-               IN /\ ad' = [ad EXCEPT !.raw = "nil", !.verified = FALSE, !.needs = keeps,
+               IN /\ ad' = [ad EXCEPT !.raw = "nil", !.verified = FALSE, !.needs = keeps /\ ~(RestoreRaises /\ exc = "aborted"),
                                       !.recent = FALSE, !.configuring = Top.saved]
                   /\ tms' = IF keeps THEN Unguarded(Top) ELSE Append(Unguarded(Top), EmptyTm)
                   /\ cur' = IF keeps THEN Top.keep ELSE Len(tms) + 1
@@ -689,6 +775,7 @@ RRescue ==
             /\ Finish(exc)
             /\ UNCHANGED clock
   /\ UNCHANGED <<app, faults, hist>>
+  /\ TrackWrite
 
 \* --- a subscriber ----------------------------------------------------------
 \* It runs nothing, or one statement of the application, query_command with
@@ -697,20 +784,36 @@ RRescue ==
 SubStart ==
   /\ At("sub", "start")
   /\ \/ Finish("none")
+     \* A finish subscriber can itself raise. Both restart paths have
+     \* popped the child and finished the parent's event by now.
+     \/ /\ RestartEvents \in {"ensure", "no_ensure"}
+        /\ stack[Len(stack) - 1].m = "rollback" /\ stack[Len(stack) - 1].saved
+        /\ Txs(cur)[Owner(cur, Len(Txs(cur)))].fin
+        /\ Finish("subscriber")
      \/ Call([Top EXCEPT !.pc = "done"], Query("sub", FALSE, TRUE)) /\ UNCHANGED <<exc, result>>
-  /\ UNCHANGED <<ad, tms, cur, srv, app, env, hist>>
+  /\ UNCHANGED <<ad, tms, cur, srv, app, env, history>>
 
+\* One fresh record per successful restart-subscriber write. The enrollment
+\* depth is current_transaction (i); equal depths can share one marker.
+\* TrackWrite independently follows the row on the server.
 SubDone ==
   /\ stack # <<>> /\ Top.m = "sub" /\ (exc # "none" \/ Top.pc = "done")
-  /\ stack' = SubSeq(stack, 1, Len(stack) - 1)
+  /\ LET p == Len(stack) - 1  f == stack[p]  n == Len(Txs(cur))
+         rest == SubSeq(stack, 1, p)
+     IN IF Records /\ exc = "none" /\ f.m = "rollback" /\ f.pc = "restart"
+          THEN stack' = [rest EXCEPT ![p].i = n]
+          ELSE stack' = rest
+  /\ UNCHANGED tms
   /\ exc' = "none"
-  /\ UNCHANGED <<result, ad, tms, cur, srv, app, env, hist>>
+  /\ UNCHANGED <<result, ad, cur, srv, app, env, hist>>
+  /\ TrackWrite
 
 \* a query or verify! does not rescue what a method it called raised
 Unwind ==
   /\ Raised({"query", "verify", "eager", "usp"})
+  /\ ~(Top.m = "eager" /\ Top.pc = "direct")
   /\ Finish(exc)
-  /\ UNCHANGED <<ad, tms, cur, srv, app, env, hist>>
+  /\ UNCHANGED <<ad, tms, cur, srv, app, env, history>>
 
 \* --- the application ---------------------------------------------------------
 Idle == stack = <<>> /\ result = "none"
@@ -720,7 +823,7 @@ StartCall(f) == /\ stack' = <<f>> /\ clock' = 0 /\ faults' = 0
                 \* how often the server may get the application's query
                 /\ allowed' = IF f.kind # "app" THEN 0
                               ELSE IF f.ar /\ Restorable(cur) THEN 2 ELSE 1
-                /\ UNCHANGED <<exc, result, ad, tms, cur, srv, app>>
+                /\ UNCHANGED <<exc, result, ad, tms, cur, srv, app, write>>
 
 AppQuery == Idle /\ \E ar \in BOOLEAN :
               \/ StartCall(Query("app", ar, TRUE))
@@ -746,15 +849,15 @@ AppBegin ==
                                                      inval |-> FALSE, fin |-> FALSE]),
                              ![cur].unmat = @ \/ ~(kind = "restart" /\ Mat(cur, n))]
   /\ appTx' = appTx + 1
-  /\ UNCHANGED <<stack, exc, result, ad, cur, srv, appSp, env, hist>>
+  /\ UNCHANGED <<stack, exc, result, ad, cur, srv, appSp, env, history>>
 
 AppBeginAborted ==
   /\ Idle /\ appTx = Len(Txs(cur)) /\ AbortsTransaction /\ Aborted(cur)
   /\ result' = "aborted"
-  /\ UNCHANGED <<stack, exc, ad, tms, cur, srv, app, env, hist>>
+  /\ UNCHANGED <<stack, exc, ad, tms, cur, srv, app, env, history>>
 
 \* begin_transaction(_lazy: false): materialize! at once, and push when it
-\* did not raise. Left out: an eager transaction that restarts a parent which
+\* did not raise. Left out on main: an eager transaction that restarts a parent which
 \* is not materialized. Its materialize! is the parent's. For a real
 \* transaction that sends BEGIN. For a savepoint, begin_savepoint_transaction
 \* materializes that same savepoint first, and it raises as in
@@ -765,15 +868,53 @@ AppBeginEager ==
        LET ts == Txs(cur)  n == Len(ts)
            kind == IF n = 0 THEN "real"
                    ELSE IF Restartable(ts[n]) THEN "restart" ELSE "savepoint"
-       IN /\ kind = "restart" => Mat(cur, n)
+       \* Left out with the designs: a parent whose restore is still pending
+       \* (@restoring), whose BEGIN the eager restart's own BEGIN would resume.
+       IN /\ (kind = "restart" /\ EagerOnStack = "none") => Mat(cur, n)
+          /\ kind = "restart" => ~Txs(cur)[Owner(cur, n)].pending
           /\ StartCall([Blank EXCEPT !.m = "eager", !.kind = kind, !.j = j])
 
 EStart ==
   /\ At("eager", "start")
-  /\ IF Top.kind = "restart" THEN SetTop([Top EXCEPT !.pc = "push"])
+  /\ IF Top.kind = "restart" /\ Mat(cur, Len(Txs(cur))) THEN SetTop([Top EXCEPT !.pc = "push"])
+     ELSE IF EagerOnStack # "none"
+       THEN Call([Top EXCEPT !.pc = "prepare"], [Blank EXCEPT !.m = "mat", !.tm = cur])
      ELSE Call([Top EXCEPT !.pc = IF "start" \in Subscribers THEN "notify" ELSE "push"],
                BeginQuery(Top.kind))
-  /\ UNCHANGED <<exc, result, ad, tms, cur, srv, app, env, hist>>
+  /\ UNCHANGED <<exc, result, ad, tms, cur, srv, app, env, history>>
+
+\* #60655: the eager begin materializes the parents first. If it restarts
+\* one of them, its materialized? is now true too. Otherwise push before
+\* the BEGIN and guard against materializing the stack recursively.
+EOnStack ==
+  /\ At("eager", "prepare")
+  /\ LET n == Len(Txs(cur))
+         t == [kind |-> Top.kind, mat |-> FALSE, dirty |-> FALSE, pending |-> FALSE,
+               joinable |-> Top.j, usp |-> FALSE, inval |-> FALSE, fin |-> FALSE]
+     IN IF Top.kind = "restart" /\ Mat(cur, n) /\ EagerOnStack # "double"
+          THEN SetTop([Top EXCEPT !.pc = "push"]) /\ UNCHANGED tms
+          ELSE /\ tms' = [tms EXCEPT ![cur].txs = Append(@, t), ![cur].busy = TRUE]
+               /\ Call([Top EXCEPT !.pc = "direct"],
+                       BeginQuery(IF Top.kind = "restart" THEN Txs(cur)[Owner(cur, n)].kind ELSE Top.kind))
+  /\ UNCHANGED <<exc, result, ad, cur, srv, app, env, history>>
+
+EDone ==
+  /\ At("eager", "direct") \/ At("eager", "started")
+  /\ IF Top.pc = "direct"
+       THEN /\ Materialized(cur, Owner(cur, Len(Txs(cur))), "start", [Top EXCEPT !.pc = "started"])
+            /\ UNCHANGED <<result, appTx>>
+       ELSE /\ tms' = [tms EXCEPT ![cur].busy = FALSE]
+            /\ appTx' = appTx + 1
+            /\ Finish("none")
+  /\ UNCHANGED <<ad, cur, srv, appSp, env, history>>
+
+\* Only the BEGIN itself can raise here: a raising start subscriber is
+\* outside the model, unlike a raising finish subscriber in XEnsure.
+ERescue ==
+  /\ Raised({"eager"}) /\ Top.pc = "direct"
+  /\ tms' = [tms EXCEPT ![cur].txs = SubSeq(@, 1, Len(@) - 1), ![cur].busy = FALSE]
+  /\ Finish(exc)
+  /\ UNCHANGED <<ad, cur, srv, app, env, history>>
 
 \* materialize! goes on after its BEGIN or SAVEPOINT: @instrumenter.start,
 \* the start_transaction.active_record event, before begin_transaction
@@ -781,7 +922,7 @@ EStart ==
 ENotify ==
   /\ At("eager", "notify")
   /\ Call([Top EXCEPT !.pc = "push"], Subscriber)
-  /\ UNCHANGED <<exc, result, ad, tms, cur, srv, app, env, hist>>
+  /\ UNCHANGED <<exc, result, ad, tms, cur, srv, app, env, history>>
 
 EPush ==
   /\ At("eager", "push")
@@ -795,7 +936,7 @@ EPush ==
                                                     usp |-> FALSE, inval |-> inval, fin |-> FALSE])]
   /\ appTx' = appTx + 1
   /\ Finish("none")
-  /\ UNCHANGED <<ad, cur, srv, appSp, env, hist>>
+  /\ UNCHANGED <<ad, cur, srv, appSp, env, history>>
 
 \* create_savepoint("first") called by the application, in a transaction
 \* block and while it holds none, and rollback_to_savepoint("first") or
@@ -813,7 +954,7 @@ AppSavepoint ==
 UStart ==
   /\ At("usp", "start")
   /\ Call([Top EXCEPT !.pc = "done"], Query(Top.kind, FALSE, Top.kind # "usp" \/ SpDirties))
-  /\ UNCHANGED <<exc, result, ad, tms, cur, srv, app, env, hist>>
+  /\ UNCHANGED <<exc, result, ad, tms, cur, srv, app, env, history>>
 
 UDone ==
   /\ At("usp", "done")
@@ -821,7 +962,7 @@ UDone ==
   /\ tms' = IF Top.kind # "rbsp" /\ SpTracked /\ Txs(cur) # <<>>
               THEN [tms EXCEPT ![cur].txs[Len(Txs(cur))].usp = Top.kind = "usp"] ELSE tms
   /\ Finish("none")
-  /\ UNCHANGED <<ad, cur, srv, appTx, env, hist>>
+  /\ UNCHANGED <<ad, cur, srv, appTx, env, history>>
 
 \* commit_transaction or rollback_transaction, without their queries. Only a
 \* commit dirties the parent: when the child was dirty, and when it sends
@@ -849,7 +990,7 @@ AppClose ==
           /\ srvSp' = IF srvSp > srvTx' \/ (restarts /\ srvSp = srvTx) THEN 0 ELSE srvSp
   /\ appTx' = appTx - 1
   /\ appSp' = IF appSp > appTx' THEN 0 ELSE appSp
-  /\ UNCHANGED <<stack, exc, result, ad, cur, env, hist>>
+  /\ UNCHANGED <<stack, exc, result, ad, cur, env, history>>
 
 \* commit_transaction with CommitQueries, where the COMMIT of a real
 \* transaction and the RELEASE SAVEPOINT of a savepoint are queries:
@@ -885,7 +1026,7 @@ CVerify ==
              /\ ~ad.verified /\ ~ad.recent
        THEN Call([Top EXCEPT !.pc = "pop"], Verify)
        ELSE SetTop([Top EXCEPT !.pc = "pop"])
-  /\ UNCHANGED <<exc, result, ad, tms, cur, srv, app, env, hist>>
+  /\ UNCHANGED <<exc, result, ad, tms, cur, srv, app, env, history>>
 
 \* commit_transaction is a method of the TransactionManager the block began
 \* in (m), also when the verify left the adapter with another
@@ -904,7 +1045,7 @@ CStart ==
                               ![m].unmat = IF ClearsUnmat THEN \E i \in 1..(n - 1) : ~Mat(m, i)
                                                           ELSE @,
                               ![m].committing = CommitGuard /\ t.dirty]
-        \* a design: raise_if_aborted once more after the verify of #60597,
+        \* #60658: raise_if_aborted once more after the verify of #60597,
         \* which may have restored the transaction. The ensure pops it, and
         \* its rollback sends nothing: it is invalidated
         /\ IF RaisesBeforeSend /\ Aborted(m)
@@ -915,13 +1056,14 @@ CStart ==
              ELSE SetTop(f)
   /\ appTx' = appTx - 1
   /\ appSp' = IF appSp > appTx' THEN 0 ELSE appSp
-  /\ UNCHANGED <<exc, result, ad, cur, srv, env, hist>>
+  /\ UNCHANGED <<exc, result, ad, cur, srv, env, history>>
 
 CDone ==
   /\ At("commit", "done")
   /\ tms' = [tms EXCEPT ![Top.tm].committing = FALSE]
   /\ Finish(IF Top.saved THEN "unstarted" ELSE Top.err)
   /\ UNCHANGED <<ad, cur, srv, app, env, hist>>
+  /\ TrackWrite
 
 \* The ensure of commit_transaction, and what within_new_transaction does
 \* when the commit raised. ConnectionFailed invalidates the transaction,
@@ -963,6 +1105,7 @@ CRescue ==
   /\ appSp' = IF appSp > appTx' THEN 0 ELSE appSp
   /\ Finish(IF Top.saved THEN "unstarted" ELSE exc)
   /\ UNCHANGED <<env, hist>>
+  /\ TrackWrite
 
 \* rollback_transaction, with its queries, at the end of a block that raises:
 \* an exception of the application, or one of a call that it does not rescue.
@@ -991,13 +1134,13 @@ XStart ==
      IN IF t.kind = "restart"
           THEN /\ tms' = [tms EXCEPT ![m].txs[n].inval = FALSE]
                /\ IF Mat(m, n) /\ ~(AbortsTransaction /\ ts[n - 1].inval)
-                    THEN IF Subscribers # {} \/ (~RestartSupport /\ level = 1)
+                    THEN IF Subscribers # {} \/ (~RestartSupport /\ level = 1) \/ RestartEvents # "none"
                            THEN SetTop([Top EXCEPT !.pc = "restart", !.left = 1])
                            ELSE Call(f, Q(IF level = 1 THEN "chain" ELSE "rstx"))
                     ELSE SetTop(f)
                /\ same
         ELSE IF ~t.mat \/ t.inval THEN SetTop(f) /\ same /\ UNCHANGED tms
-        ELSE IF t.kind = "real" THEN Call(f, Q("rollback")) /\ same /\ UNCHANGED tms
+        ELSE IF t.kind = "real" THEN Call(f, RollbackQuery) /\ same /\ UNCHANGED tms
         ELSE /\ \/ ad.raw = "live" /\ Call(f, Q("rbtx")) /\ same
                 \/ ad.raw # "live" /\ SetTop(f) /\ same
                 \/ /\ ad.raw = "live" /\ faults < MaxFaults   \* the ping fails
@@ -1007,6 +1150,7 @@ XStart ==
                    /\ SetTop(f)
              /\ UNCHANGED tms
   /\ UNCHANGED <<exc, result, cur, app, clock, hist>>
+  /\ TrackWrite
 
 \* RealTransaction#restart and SavepointTransaction#restart, one step each,
 \* when a subscriber may run in them or the adapter has no ROLLBACK AND
@@ -1019,32 +1163,54 @@ XStart ==
 \* - without it: the :restart event, rollback_db_transaction, which rescues
 \*   a connection error (XRollbackRescued), and materialize!, a BEGIN and the
 \*   start event.
+\* #60655 returns true from RealTransaction#restart, not SavepointTransaction's
+\* (query_command returns nil). Only the former gets finish_restart after
+\* rollback_transaction's pop. The follow-up returns true for both.
+Pops(level) == RestartEvents \in {"ensure", "no_ensure"} \/ (RestartEvents = "real" /\ level = 1)
+Events(level) == IF Pops(level) THEN <<"pop", "fin", "st">> ELSE <<"fin", "st">>
 RestartSteps(level) ==
-  IF level > 1 THEN <<"fin", "st", "rstx">>
-  ELSE IF ~RestartSupport THEN <<"fin", "rollback", "begin", "st">>
-  ELSE IF FinishesAfterChain THEN <<"chain", "fin", "st">>
+  IF level > 1 THEN IF Pops(level) THEN <<"rstx">> \o Events(level) ELSE <<"fin", "st", "rstx">>
+  ELSE IF ~RestartSupport THEN
+    IF RestartBegin # "none" THEN <<"rollback", "unmat", "begin", "mat">> \o Events(level)
+    ELSE <<"fin", "rollback", "begin", "st">>
+  ELSE IF FinishesAfterChain THEN <<"chain">> \o Events(level)
   ELSE <<"fin", "st", "chain">>
 Level(m) == Len(SelectSeq(Txs(m), LAMBDA x : x.kind # "restart"))
+Popped(m) == [tms EXCEPT ![m].txs = SubSeq(@, 1, Len(@) - 1)]
 
 XRestart ==
   /\ At("rollback", "restart")
   /\ LET m == Top.tm  level == Level(m)  s == RestartSteps(level)  k == Top.left
          next == [Top EXCEPT !.left = k + 1]
-         \* the transaction that is restarted, and its instrumenter:
-         \* finish and start set @started before they instrument
          o == Owner(m, Len(Txs(m)))
          Started(b) == [tms EXCEPT ![m].txs[o].fin = ~b]
          same == UNCHANGED <<exc, tms>>
-     IN IF k > Len(s) THEN SetTop([Top EXCEPT !.pc = "pop"]) /\ same
-        \* an earlier restart left the instrumenter finished, when its
-        \* BEGIN raised: InstrumentationNotStartedError
+     IN IF k > Len(s)
+          THEN SetTop([Top EXCEPT !.pc = IF Top.saved THEN "records" ELSE "pop"]) /\ same
+        ELSE IF s[k] = "pop"
+          THEN SetTop([next EXCEPT !.saved = TRUE]) /\ tms' = Popped(m) /\ UNCHANGED exc
+        ELSE IF s[k] = "unmat" /\ RestartBegin = "resume" /\ Txs(m)[o].pending
+          THEN SetTop([Top EXCEPT !.pc = "pop"]) /\ same
+        ELSE IF s[k] \in {"unmat", "mat"}
+          THEN /\ tms' = [tms EXCEPT ![m].txs[o].mat = s[k] = "mat"]
+               /\ SetTop(next) /\ UNCHANGED exc
         ELSE IF s[k] = "fin" /\ Txs(m)[o].fin
           THEN exc' = "unstarted" /\ UNCHANGED <<stack, tms>>
         ELSE IF s[k] = "fin" THEN Notify("restart", next) /\ tms' = Started(FALSE) /\ UNCHANGED exc
         ELSE IF s[k] = "st" THEN Notify("start", next) /\ tms' = Started(TRUE) /\ UNCHANGED exc
         ELSE IF s[k] = "begin" THEN Call(next, Query("begin", TRUE, FALSE)) /\ same
+        ELSE IF s[k] = "rollback" THEN Call(next, RollbackQuery) /\ same
         ELSE Call(next, [Query(s[k], FALSE, TRUE) EXCEPT !.i = level]) /\ same
-  /\ UNCHANGED <<result, ad, cur, srv, app, env, hist>>
+  /\ UNCHANGED <<result, ad, cur, srv, app, env, history>>
+
+\* finish_restart: @started was cleared before the notification. Keep
+\* unwinding after start (which may itself notify); rollback_records is
+\* not called when finish_rollback raises. The mutation skips the start.
+XEnsure ==
+  /\ Raised({"rollback"}) /\ exc = "subscriber"
+  /\ SetTop([Top EXCEPT !.err = exc, !.pc = IF RestartEvents = "ensure" THEN "restart" ELSE "records"])
+  /\ exc' = "none"
+  /\ UNCHANGED <<result, ad, tms, cur, srv, app, env, history>>
 
 RollbackRescued ==
   /\ Raised({"rollback"}) /\ Top.pc = "restart" /\ exc = "conn"
@@ -1053,7 +1219,7 @@ RollbackRescued ==
 XRollbackRescued ==
   /\ RollbackRescued
   /\ exc' = "none"
-  /\ UNCHANGED <<stack, result, ad, tms, cur, srv, app, env, hist>>
+  /\ UNCHANGED <<stack, result, ad, tms, cur, srv, app, env, history>>
 
 \* the ensure of within_new_transaction: throw_away! for a transaction that
 \* is not completed, which removes the connection from the pool, marks it
@@ -1081,15 +1247,32 @@ XPop ==
      \* InstrumentationNotStartedError ("unstarted") in place of the
      \* exception that ended the block
      IN IF Reinvalidated(m)
-          THEN ThrownAway(popped) /\ Finish("unstarted")
+          THEN ThrownAway(popped) /\ Finish(IF RestartEvents = "none" THEN "unstarted" ELSE Top.err)
           \* Transaction#rollback ends in @instrumenter.finish(:rollback)
           \* if materialized?, after the state is rolled back: it raises
           \* when a restart left the instrumenter finished (Unstarted)
-          ELSE /\ tms' = popped /\ UNCHANGED <<ad, cur, srv>>
-               /\ Finish(IF Unstarted(t) THEN "unstarted" ELSE Top.err)
+          ELSE IF Records /\ Top.i > 0
+            THEN /\ tms' = popped /\ UNCHANGED <<ad, cur, srv>>
+                 /\ SetTop([Top EXCEPT !.pc = "records"]) /\ UNCHANGED <<exc, result>>
+            ELSE /\ tms' = popped /\ UNCHANGED <<ad, cur, srv>>
+                 /\ Finish(IF Unstarted(t) THEN "unstarted" ELSE Top.err)
   /\ appTx' = appTx - 1
   /\ appSp' = IF appSp > appTx' THEN 0 ELSE appSp
   /\ UNCHANGED <<env, hist>>
+  /\ TrackWrite
+
+\* rollback_records fires after_rollback on each record enrolled on the
+\* popped child. With finish_restart it runs after the events.
+\* Without RecordsEnsure the exception of a restart subscriber that
+\* finish_rollback re-raises skips rollback_records.
+Notified == RecordsEnsure \/ Top.err # "subscriber"
+XRecords ==
+  /\ At("rollback", "records")
+  /\ Finish(IF Top.i > Len(Txs(Top.tm)) /\ Notified THEN "afterRollback" ELSE Top.err)
+  /\ appTx' = IF Top.saved THEN appTx - 1 ELSE appTx
+  /\ appSp' = IF appSp > appTx' THEN 0 ELSE appSp
+  /\ UNCHANGED <<ad, tms, cur, srv, env, hist>>
+  /\ TrackWrite
 
 \* The query of a rollback raised. rollback_db_transaction rescues a
 \* connection error. Any other is raised, after the ensure of
@@ -1097,18 +1280,27 @@ XPop ==
 \* is rolled back by then; the others are not completed, so the ensure of
 \* within_new_transaction calls throw_away!, as in CRescue.
 XRescue ==
-  /\ Raised({"rollback"}) /\ ~RollbackRescued
+  /\ Raised({"rollback"}) /\ ~RollbackRescued /\ exc # "subscriber"
   /\ LET m == Top.tm  n == Len(Txs(m))  t == Txs(m)[n]
          popped == [tms EXCEPT ![m].txs = SubSeq(@, 1, n - 1)]
      IN IF t.kind = "real" /\ exc = "conn"
           THEN /\ tms' = popped /\ UNCHANGED <<ad, cur, srv>>
                /\ Finish(IF Unstarted(t) THEN "unstarted" ELSE Top.err)
+        \* #60655: a failed replacement BEGIN invalidates the real parent
+        \* and finishes its old event as incomplete. invalidate! skips the
+        \* child whose state was already rolled back.
+        ELSE IF RestartBegin \in {"incomplete", "resume"} /\ Top.pc = "restart" /\ ~RestartSupport /\ Level(m) = 1
+                /\ RestartSteps(1)[Top.left - 1] = "begin"
+          THEN /\ tms' = [popped EXCEPT ![m].txs = [i \in 1..(n - 1) |->
+                             [Txs(m)[i] EXCEPT !.inval = TRUE, !.mat = FALSE, !.fin = i = 1]]]
+               /\ Finish(exc) /\ UNCHANGED <<ad, cur, srv>>
         ELSE IF t.kind = "restart" /\ ~t.inval
           THEN tms' = popped /\ Finish(exc) /\ UNCHANGED <<ad, cur, srv>>
-        ELSE ThrownAway(popped) /\ Finish(IF t.kind = "restart" THEN "unstarted" ELSE exc)
+        ELSE ThrownAway(popped) /\ Finish(IF t.kind = "restart" /\ RestartEvents = "none" THEN "unstarted" ELSE exc)
   /\ appTx' = appTx - 1
   /\ appSp' = IF appSp > appTx' THEN 0 ELSE appSp
   /\ UNCHANGED <<env, hist>>
+  /\ TrackWrite
 
 \* The end of a block whose transaction the adapter does not have any more,
 \* after a failed reconnect before #60562 or on a connection that was thrown
@@ -1125,6 +1317,7 @@ AppLeave ==
             /\ SrvGone
        ELSE UNCHANGED <<ad, srv>>
   /\ UNCHANGED <<stack, exc, result, tms, cur, env, hist>>
+  /\ TrackWrite
 
 \* Between two calls: the application reads the result. When it was an
 \* exception it leaves its transaction blocks, and gets another connection
@@ -1153,17 +1346,29 @@ Rest ==
             ELSE tms' = <<EmptyTm>> /\ SrvGone /\ appTx' = 0 /\ appSp' = 0
   /\ cur' = 1
   /\ UNCHANGED <<stack, exc, env, hist>>
+  /\ TrackWrite
 
 Run == QStart \/ QReady \/ QReady2 \/ QSend \/ MStart \/ MLoop \/ MDone \/ MRescue
        \/ VStart \/ VEnd \/ RStart \/ RConnect \/ RConfigure \/ RRestore \/ RLoop
-       \/ RDone \/ RSavepoint \/ RFinish \/ RRescue \/ Unwind \/ EStart \/ ENotify \/ EPush
+       \/ RDone \/ RSavepoint \/ RFinish \/ RRescue \/ Unwind \/ EStart \/ ENotify \/ EPush \/ EOnStack \/ EDone \/ ERescue
        \/ UStart \/ UDone \/ CVerify \/ CStart \/ CDone \/ CRescue
-       \/ XStart \/ XRestart \/ XRollbackRescued \/ XPop \/ XRescue \/ SubStart \/ SubDone
-Next == Run \/ AppCommit \/ AppLeave \/ AppQuery \/ AppVerify \/ AppBegin \/ AppBeginEager \/ AppSavepoint
+       \/ XStart \/ XRestart \/ XRollbackRescued \/ XPop \/ XEnsure \/ XRecords \/ XRescue \/ SubStart \/ SubDone
+\* stale: the popped child of a restart was dirty (its records are the
+\* application's writes in the nested block, whose rows the restart erased)
+\* and rollback_records has not run on it yet.
+StaleStep ==
+  stale' = IF Records /\ stack # <<>> /\ At("rollback", "restart")
+              /\ exc = "none" /\ Len(tms'[Top.tm].txs) < Len(Txs(Top.tm))
+             THEN Txs(Top.tm)[Len(Txs(Top.tm))].dirty
+           ELSE IF stack # <<>> /\ At("rollback", "records") /\ Notified THEN FALSE
+           ELSE stale
+
+Next0 == Run \/ AppCommit \/ AppLeave \/ AppQuery \/ AppVerify \/ AppBegin \/ AppBeginEager \/ AppSavepoint
         \/ AppClose \/ AppBeginAborted \/ AppRollback \/ Rest
+Next == Next0 /\ StaleStep
 
 Spec == Init /\ [][Next]_vars
-FairSpec == Spec /\ WF_vars(Run)
+FairSpec == Spec /\ WF_vars(Run /\ StaleStep)
 
 \* --- properties ----------------------------------------------------------------
 \* The stack of one call is no deeper, and it connects no more often, than
@@ -1183,6 +1388,9 @@ TxKept == result = "ok" => Len(Txs(cur)) = appTx
 Materializes == result = "ok" => \A i \in 1..Len(Txs(cur)) :
                   \/ Mat(cur, i) \/ tms[cur].unmat
                   \/ Txs(cur)[Owner(cur, i)].pending /\ (ad.needs \/ ad.raw = "nil")
+\* A failed replacement BEGIN deliberately leaves the real transaction
+\* unmaterialized and invalidated. Nothing may materialize it again.
+MaterializesOrInvalid == Materializes \/ (Txs(cur) # <<>> /\ Txs(cur)[1].inval /\ srvTx = 0)
 \* and the server has as many open as the adapter thinks.
 TxAgreement == (result = "ok" /\ ad.raw = "live" /\ ~(AbortsTransaction /\ Aborted(cur)))
                  => srvTx = Len(SelectSeq(Txs(cur), LAMBDA t : t.kind # "restart" /\ t.mat))
@@ -1204,12 +1412,22 @@ RaiseLeavesClean == result \notin {"none", "ok", "aborted"} => ~(ad.verified /\ 
 DeadlineRespected == resentAfter <= DeadlineBound
 \* No block ends in InstrumentationNotStartedError.
 InstrumenterStarted == exc # "unstarted" /\ result # "unstarted"
+\* A raising finish subscriber still leaves the parent with a new event.
+RestartPaired == result = "subscriber" => ~Unstarted(Txs(cur)[Owner(cur, Len(Txs(cur)))])
 \* (a) Once the outermost block has ended, the server has no transaction open.
 NoTransactionLeft == (stack = <<>> /\ appTx = 0) => srvTx = 0
 \* (c) While the transactions are aborted, where the next statement, nested
 \* transaction or commit raises TransactionAborted, the server has no
 \* transaction. (b) is NoAutocommit.
 AbortedIsRolledBack == (AbortsTransaction /\ Aborted(cur)) => srvTx = 0
+\* A restart subscriber's record does not belong to the child being rolled
+\* back. No rollback of a restartable parent erases that write, whether in
+\* this restart or a later one. Check at the server, not at enrollment.
+RecordOnParent == result # "afterRollback"
+\* Once the call ends, the records of a restart's rolled-back child got
+\* after_rollback: none is left persisted? with its row gone.
+RecordsRolledBack == stack = <<>> => ~stale
+RestartKeepsWrite == write.block <= MaxTx
 \* Every call ends.
 Returns == []<>(stack = <<>>)
 =============================================================================
