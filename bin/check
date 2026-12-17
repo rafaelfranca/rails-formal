@@ -483,10 +483,18 @@ check action_cable/client Client main_buffers                         pass
 # open, with subscribeCooldownInterval set, on a server that runs commands out of order: a
 # confirmation that finds a subscription that waits
 check action_cable/client Client before_59371_cooldown_long           violation NoEndlessRetry
+# open: one callback removes a sibling or resets the connection before the next callback
+check action_cable/client Client connected_callback                   violation NoConnectedAfterUnsubscribe
+check action_cable/client Client rejected_callback                    violation NoRejectedAfterUnsubscribe
+check action_cable/client Client received_callback                    violation NoReceivedAfterUnsubscribe
+check action_cable/client Client disconnected_callback                violation NoDisconnectedAfterUnsubscribe
+check action_cable/client Client reset_callback                       violation ConnectedOnlySubscribed
+# design: check registration and state at each callback
+check action_cable/client Client fix_callbacks                        pass
+check action_cable/client Client fix_callbacks_cooldown               pass
+check action_cable/client Client fix_callbacks_buffers                pass
 # designs: a confirmation that finds only subscriptions that wait sends an unsubscribe; the
 # server answers every unsubscribe
-# open: connected is called on a subscription that a connected callback before it unsubscribed
-check action_cable/client Client connected_callback                   violation NoConnectedAfterUnsubscribe
 check action_cable/client Client fix_idle_confirm                     pass
 check action_cable/client Client fix_ack                              pass
 check action_cable/client Client fix_ack_three                        pass

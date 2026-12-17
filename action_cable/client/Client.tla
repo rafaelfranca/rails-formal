@@ -17,8 +17,8 @@
    pool may stop between two of them.
 
    A handler that calls a callback of the page for each of several
-   subscriptions, reject and a confirmation, is one step a callback, and a
-   callback may call create and unsubscribe in between.
+   subscriptions is one step a callback. A callback may call create and
+   unsubscribe in between.
 
    These are the pull requests merged since. TRUE is the code as it is, and
    FALSE replays the code before the pull request:
@@ -65,6 +65,11 @@
                 the code, and "unsubscribe" the design, which is what the
                 code does when it finds no subscription
 
+   NotifiesLive checks registration before each callback except rejected,
+                and the state for connected and rejected. FALSE is main
+
+   Fanout also delivers data and disconnects one callback at a time, and
+   lets a connected callback replace the socket before the next callback.
    Buffers has the socket's MessageBuffer: the event loop thread buffers
    the commands that arrive before Socket#handle_open has called process!,
    and a thread of the pool posts them from there. Without it the open is
@@ -77,7 +82,7 @@
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 
 CONSTANTS N, Overlap, TracksState, Ordered, Threads, Cooldown, Timing, Joins, IdleConfirm,
-          Buffers, BufferLocked, ForgetsFirst,
+          Buffers, BufferLocked, ForgetsFirst, Fanout, NotifiesLive,
           Acks, Defers, Rejects, MaxRetries, MaxDrops
 
 Subs == 1..N
@@ -88,12 +93,13 @@ ASSUME Timing \in {"any", "executed"}
 ASSUME IdleConfirm \in {"ignore", "unsubscribe"}
 ASSUME ~TracksState => Cooldown = "none"
 ASSUME Cooldown = "ack" => Acks
+ASSUME NotifiesLive => TracksState /\ ForgetsFirst
 
 VARIABLES
   conn,     \* the client's WebSocket: "closed", "open", or "ready" once the welcome came
   sub,      \* each subscription: "new", "live" (in Subscriptions#subscriptions), "rejected"
             \* (forgotten by reject, and the page may still call unsubscribe on it) or "gone"
-  st,       \* the state of each, since #58698: "idle", "pending", "subscribed"
+  st,       \* the state of each, since #58698: "idle", "pending", "subscribed", or "rejected" with NotifiesLive
   cb,       \* how often `connected` was called on each since the socket opened, at most 2
   guar,     \* the guarantor: {"id"} for pendingIdentifiers, or the pendingSubscriptions before #58698
   pu,       \* pendingUnsubscribes[identifier]: 1 while its timer runs; with "ack", the answers awaited
@@ -124,12 +130,18 @@ Live == {s \in Subs : sub[s] = "live"}
 Open == conn \in {"open", "ready"}  \* Connection#isOpen
 Idle(t) == thr[t].pc = "idle"
 Free == [pc |-> "idle", ch |-> 0]
-NoHandler == [k |-> "none", left |-> {}]
-\* no handler of the client is calling callbacks of the page
-NoHandlerRuns == hd.k = "none"
 \* the first of a set of subscriptions, in the order of this.subscriptions
 First(set) == CHOOSE s \in set : \A o \in set : s <= o
 
+Handler(k, left) == [k |-> k, left |-> left, late |-> "none"]
+NoHandler == Handler("none", {})
+\* The first callback runs in the step that takes the snapshot. Only a
+\* close has work after the last callback: reset, in finally.
+AfterFirst(k, set) ==
+  LET left == set \ {First(set)} IN
+  IF left = {} /\ k # "close" THEN NoHandler ELSE Handler(k, left)
+\* no handler of the client is calling callbacks of the page
+NoHandlerRuns == hd.k = "none"
 NoCommand == [cmd |-> "none", saw |-> FALSE]
 \* what is left in @buffered_messages once handle_open has ended stays there
 Executed == /\ queue = <<>> /\ \A t \in Threads : Idle(t)
@@ -272,8 +284,7 @@ Deliver ==
                      ELSE [Start EXCEPT !.g = {},
                                         !.st = [s \in Subs |-> IF s \in pending THEN "subscribed" ELSE st[s]],
                                         !.cb[First(pending)] = More(@),
-                                        !.hd = IF pending = {First(pending)} THEN NoHandler
-                                               ELSE [k |-> "conf", left |-> pending \ {First(pending)}]])
+                                        !.hd = AfterFirst("conf", pending)])
             /\ UNCHANGED sub
        [] Head(inbox) = "rej" /\ TracksState /\ Live # {} ->
             \* Subscriptions#reject: guarantor.forget, then, for each
@@ -284,15 +295,15 @@ Deliver ==
                 forgot == IF ForgetsFirst THEN Live ELSE {first} IN
             /\ sub' = [s \in Subs |-> IF s \in forgot THEN "rejected" ELSE sub[s]]
             /\ Apply([Start EXCEPT !.g = {},
-                                   !.st = [s \in Subs |-> IF s \in forgot THEN "idle" ELSE st[s]],
+                                   !.st = [s \in Subs |-> IF s \notin forgot THEN st[s]
+                                                          ELSE IF NotifiesLive THEN "rejected" ELSE "idle"],
                                    !.cb = [s \in Subs |-> IF s \in forgot THEN 0 ELSE cb[s]],
-                                   !.hd = IF Live = {first} THEN NoHandler
-                                          ELSE [k |-> "rej", left |-> Live \ {first}]])
+                                   !.hd = AfterFirst("rej", Live)])
        [] Head(inbox) = "rej" /\ (~TracksState \/ Live = {}) ->
             \* Subscriptions#reject before #58698, or with no subscription
             /\ sub' = Forgotten
             /\ Apply([Start EXCEPT !.g = IF ~TracksState THEN @ \ Live ELSE {},
-                                   !.st = [s \in Subs |-> "idle"],
+                                   !.st = [s \in Subs |-> IF s \in Live THEN "idle" ELSE st[s]],
                                    !.cb = [s \in Subs |-> IF s \in Live THEN 0 ELSE cb[s]]])
        [] Head(inbox) = "ack" ->
             \* the design: the last answer sends what was held
@@ -307,26 +318,34 @@ Deliver ==
    run between two of these steps, as calls of the callback notified last.
    The handler walks the subscriptions it found when it started. *)
 
-\* reject: forget the next one, unless every one was forgotten first, and
-\* notify it "rejected", also when a callback removed it since
-RejectNext ==
-  /\ hd.k = "rej"
-  /\ LET s == First(hd.left)
-         left == hd.left \ {s} IN
-     /\ sub' = [sub EXCEPT ![s] = IF @ = "live" THEN "rejected" ELSE @]
-     /\ st' = [st EXCEPT ![s] = "idle"]
-     /\ cb' = [cb EXCEPT ![s] = 0]
-     /\ hd' = IF left = {} THEN NoHandler ELSE [hd EXCEPT !.left = left]
-  /\ UNCHANGED <<conn, guar, pu, ps, server, retries, drops, rejecting>>
+\* Let an active channel send data. Only delivery is modelled, not the
+\* broadcast. With one recipient there is no gap between callbacks.
+Receive ==
+  /\ Fanout /\ conn = "ready" /\ NoHandlerRuns
+  /\ active # {} /\ Cardinality(Live) > 1
+  /\ hd' = AfterFirst("data", Live)
+  /\ UNCHANGED <<conn, sub, st, cb, guar, pu, ps, server, retries, drops, rejecting>>
 
-\* the confirmation: notify the next confirmed one "connected"
-ConfNext ==
-  /\ hd.k = "conf"
+\* reject has already forgotten even the subscriptions it should notify.
+\* Only an explicit unsubscribe changes the marker back to idle.
+Invoke(s) ==
+  IF ~NotifiesLive THEN TRUE
+  ELSE IF hd.k = "rej" THEN st[s] = "rejected"
+  ELSE s \in Live /\ (hd.k # "conf" \/ st[s] = "subscribed")
+
+NotifyNext ==
+  /\ hd.left # {}
   /\ LET s == First(hd.left)
-         left == hd.left \ {s} IN
-     /\ cb' = [cb EXCEPT ![s] = More(@)]
-     /\ hd' = IF left = {} THEN NoHandler ELSE [hd EXCEPT !.left = left]
-  /\ UNCHANGED <<conn, sub, st, guar, pu, ps, server, retries, drops, rejecting>>
+         left == hd.left \ {s}
+         next == IF left = {} /\ hd.k # "close" THEN NoHandler ELSE Handler(hd.k, left)
+         forget == hd.k = "rej" /\ ~ForgetsFirst IN
+     /\ sub' = IF forget /\ s \in Live THEN [sub EXCEPT ![s] = "rejected"] ELSE sub
+     /\ st' = IF forget THEN [st EXCEPT ![s] = "idle"] ELSE st
+     /\ cb' = IF forget THEN [cb EXCEPT ![s] = 0]
+              ELSE IF hd.k = "conf" /\ Invoke(s) THEN [cb EXCEPT ![s] = More(@)] ELSE cb
+     \* Remember a callback on a removed subscription for the invariants.
+     /\ hd' = IF Invoke(s) /\ sub[s] = "gone" THEN [next EXCEPT !.late = hd.k] ELSE next
+  /\ UNCHANGED <<conn, guar, pu, ps, server, retries, drops, rejecting>>
 
 \* the timer of resetUnsubscribeCooldownLater
 CooldownEnds ==
@@ -365,17 +384,32 @@ Retry ==
 \* The socket closes. The server's Connection, its subscriptions and its
 \* tasks belong to the old socket: the next one starts empty. Since #58698
 \* Subscriptions#reset clears the states, the guarantor and the timers
-Drop ==
-  /\ drops < MaxDrops
-  /\ Open
-  /\ NoHandlerRuns
-  /\ drops' = drops + 1
-  /\ conn' = "closed"
+Reset ==
   /\ cb' = [s \in Subs |-> 0]
-  /\ st' = [s \in Subs |-> "idle"]
+  /\ st' = [s \in Subs |-> IF s \in Live THEN "idle" ELSE st[s]]
   /\ guar' = IF ~TracksState THEN guar ELSE {}
   /\ pu' = 0
   /\ ps' = FALSE
+
+FinishClose ==
+  /\ hd.k = "close" /\ hd.left = {}
+  /\ Reset
+  /\ hd' = NoHandler
+  /\ UNCHANGED <<conn, sub, server, retries, drops, rejecting>>
+
+Drop ==
+  /\ drops < MaxDrops
+  /\ Open
+  \* disconnect then connect in A.connected: Connection.open replaces a
+  \* closing socket. It skips onclose and resets under the running loop.
+  /\ NoHandlerRuns \/ (Fanout /\ hd.k = "conf")
+  /\ drops' = drops + 1
+  /\ conn' = "closed"
+  /\ IF Fanout /\ NoHandlerRuns /\ Live # {} THEN
+       /\ hd' = AfterFirst("close", Live)
+       /\ UNCHANGED <<st, cb, guar, pu, ps>>
+     ELSE /\ Reset
+          /\ UNCHANGED hd
   /\ queue' = <<>>
   /\ thr' = [t \in Threads |-> Free]
   /\ srv' = 0
@@ -389,7 +423,7 @@ Drop ==
   /\ buf' = <<>>
   /\ processing' = FALSE
   /\ hpc' = "off"
-  /\ UNCHANGED <<sub, hd, retries, rejecting>>
+  /\ UNCHANGED <<sub, retries, rejecting>>
 
 -----------------------------------------------------------------------------
 (* The server: Subscriptions#execute_command on a thread of the worker pool *)
@@ -562,7 +596,8 @@ AckTx(t) ==
   /\ UNCHANGED <<client, queue, srv, nch, active, unsubd, defer, retries, drops, rejecting, wire, boot>>
 
 Next ==
-  \/ Opens \/ Welcome \/ Deliver \/ RejectNext \/ ConfNext \/ CooldownEnds \/ PostponedFires \/ Retry \/ Drop
+  \/ Opens \/ Welcome \/ Deliver \/ Receive \/ NotifyNext \/ Drop \/ FinishClose
+  \/ CooldownEnds \/ PostponedFires \/ Retry
   \/ \E s \in Subs : Create(s) \/ Remove(s)
   \/ \E t \in Threads : Take(t) \/ AddCheck(t) \/ AddSet(t) \/ AddRun(t) \/ AddConfirm(t)
                         \/ RejectDelete(t) \/ RejectTx(t)
@@ -576,7 +611,7 @@ Spec == Init /\ [][Next]_vars
 TypeOK ==
   /\ conn \in {"closed", "open", "ready"}
   /\ sub \in [Subs -> {"new", "live", "rejected", "gone"}]
-  /\ st \in [Subs -> {"idle", "pending", "subscribed"}]
+  /\ st \in [Subs -> {"idle", "pending", "subscribed", "rejected"}]
   /\ cb \in [Subs -> 0..2]
   /\ guar \subseteq (IF ~TracksState THEN Live ELSE {"id"})
   /\ pu \in Nat
@@ -587,7 +622,8 @@ TypeOK ==
   /\ unsubd \subseteq 1..nch
   /\ hpc \in {"off", "welcome", "process", "drain", "done"}
   /\ processing \in BOOLEAN
-  /\ hd \in [k : {"none", "rej", "conf"}, left : SUBSET Subs]
+  /\ hd \in [k : {"none", "rej", "conf", "data", "close"}, left : SUBSET Subs,
+             late : {"none", "rej", "conf", "data", "close"}]
 
 \* Nothing is on its way and no timer of the cooldown runs: what the client
 \* and the server hold now is what they keep, but for the guarantor
@@ -619,6 +655,11 @@ PendingIsCovered ==
 ConnectedOnce == \A s \in Subs : cb[s] <= 1
 \* `connected` is not called on a subscription the page has unsubscribed
 NoConnectedAfterUnsubscribe == \A s \in Subs : sub[s] = "gone" => cb[s] = 0
+NoRejectedAfterUnsubscribe == hd.late # "rej"
+NoReceivedAfterUnsubscribe == hd.late # "data"
+NoDisconnectedAfterUnsubscribe == hd.late # "close"
+\* Registration survives a reset; a confirmation must not.
+ConnectedOnlySubscribed == \A s \in Live : cb[s] > 0 => st[s] = "subscribed"
 \* No command stays in @buffered_messages, which nothing reads once
 \* handle_open has ended
 NoStuckCommand == hpc = "done" /\ el = NoCommand => buf = <<>>
