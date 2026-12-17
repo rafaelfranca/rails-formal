@@ -1,7 +1,7 @@
 ----------------------------- MODULE Interrupt -----------------------------
 (* A query that an exception which is not a StandardError abandons, in
-   ActiveRecord::ConnectionAdapters::AbstractAdapter and PostgreSQLAdapter as
-   of rails/rails a42d5fc731f7, and ConnectionPool as of bf7957a6acc4, with
+   ActiveRecord::ConnectionAdapters::AbstractAdapter, PostgreSQLAdapter
+   and ConnectionPool as of rails/rails cdd145228daa, with
    the server's side of each connection: a backend that goes on running the
    statement, in its transaction and with its lock, until the statement
    ends or is cancelled.
@@ -15,6 +15,10 @@
    rails/rails#59172, merged as bf7957a6acc4, is the pool's part of it
    (FixStall), and Pool.tla has the rest. It also checks the cancel #60105
    had at 6ad658931228 and left out. README.md maps actions to methods.
+   Masks.tla checks the assumption of Interrupt and Deferred below: a
+   synchronize inside throw_away! respects the enclosing :never. It replays
+   #60644 and #60654 and checks the owner marker and the monitor separately
+   from the server. No lock steps or application masks in this graph.
 
    Pool.tla has no adapter and Adapter.tla has one thread and no server, so
    neither can say "the server still runs it". This module has a little of
