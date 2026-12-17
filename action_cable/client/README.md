@@ -29,7 +29,7 @@ Two findings are open:
 | Finding | Configurations | Design | Test |
 |---|---|---|---|
 | With `Subscriptions.subscribeCooldownInterval` set, on a server that runs commands out of order, a cooldown longer than the server takes turns #44652 back on: the confirmation finds a subscription that waits, and is ignored | `before_59371_cooldown_long` | `fix_idle_confirm` | `out_of_order_server_test.mjs`, second test |
-| A callback that unsubscribes a sibling leaves it on the list still to be notified. A `connected` that replaces the socket leaves the next subscription on the list too, though it is idle | `connected_callback`, `rejected_callback`, `received_callback`, `disconnected_callback`, `reset_callback` | `fix_callbacks` | `connected_callback_test.mjs`, `sibling_callback_test.mjs` |
+| A callback that unsubscribes a sibling leaves it on the list still to be notified. A `connected` that replaces the socket leaves the next subscription on the list too, though it is idle | `connected_callback`, `rejected_callback`, `received_callback`, `disconnected_callback`, `reset_callback` | `fix_callbacks` ([PR #60671](https://github.com/rails/rails/pull/60671) open) | `connected_callback_test.mjs`, `sibling_callback_test.mjs` |
 
 Their tests assert what should hold, and fail on `c656bf2570c`.
 
@@ -359,7 +359,7 @@ sequenceDiagram
 
 What the page sees: a subscription it let go of runs its `connected`, which commonly calls `perform` or starts work on the page. A `perform` goes out under the identifier, which the server still has for A, so it runs as A's. The subscription that joins a subscribed one gets its `connected` from a timer of 0 ms that checks first that it is still subscribed; the confirmation does not. `rejected` and `received`, and `disconnected` from `notifyAll`, walk a list taken before the first callback in the same way, so a callback that removes a sibling has the sibling notified all the same. Before #58698 the confirmation called `connected` through `notify(identifier)`, with the same list: the test fails on `17e0ede56b1` and `c656bf2570c` alike.
 
-**Design.** `NotifiesLive` keeps the list and its order, but `notify` checks membership just before each call. That covers `received` (`findAll`), `disconnected` (`notifyAll`) and, through `notifyConnected`, `connected`. `initialized` already runs after `add` has registered the subscription.
+**Design.** `NotifiesLive` ([#60671](https://github.com/rails/rails/pull/60671)) keeps the list and its order, but `notify` checks membership just before each call. That covers `received` (`findAll`), `disconnected` (`notifyAll`) and, through `notifyConnected`, `connected`. `initialized` already runs after `add` has registered the subscription.
 
 ```mermaid
 sequenceDiagram
@@ -723,7 +723,7 @@ RAILS=<rails/rails checkout> node --test action_cable/client/
 
 With the `IdleConfirm` design applied to `bf8b363f87f`, every earlier test passes but the ghost. #60649 and #60633 changed nothing else the earlier tests reach: on `c656bf2570c` they give what they gave on `bf8b363f87f`. `rejected_callback_test.mjs` fails on `17e0ede56b1`, the first parent of the merge of #60633, and `connected_callback_test.mjs` fails there too.
 
-With `NotifiesLive` applied to `c656bf2570c`, ten of the twelve JavaScript tests pass. Only the second and third of `out_of_order_server_test.mjs` still fail. All 33 tests of Action Cable's own JavaScript suite pass in Chromium.
+With `NotifiesLive` applied to `c656bf2570c`, ten of the twelve JavaScript tests pass. Only the second and third of `out_of_order_server_test.mjs` still fail. All 33 tests of Action Cable's own JavaScript suite pass in Chromium. The head of #60671 (`1d06d22b1cd`) differs from that design in `app/javascript` by a comment only. The Node tests give the same results three runs out of three. All 38 tests in Chromium pass, including the five new ones.
 
 The Ruby tests run as the Action Cable tests of the top-level README do, three runs each:
 
