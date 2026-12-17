@@ -54,6 +54,8 @@
             sent at once
    "timer"  an interval the application sets: pendingUnsubscribes and
             postponedSubscribes, two timers of that interval
+   "lower"  the interval drops to zero just before the first unsubscribe
+            that finds a postponed timer
    "ack"    a design: the server answers every unsubscribe (Acks), and the
             client holds its subscribes until every answer has come
    Timing says when a timer of the client may fire, the cooldown's and the
@@ -67,6 +69,13 @@
                 the code, and "unsubscribe" the design, which is what the
                 code does when it finds no subscription
 
+   FilterIdle   leave idle subscriptions out of reject, and do not forget
+                the guarantee if there is nothing to reject
+
+   Reschedules  on unsubscribe, cancel any postponed timer and set it
+                again just after the cooldown timer if anyone still waits;
+                flush it instead if the interval is now zero
+
    Fanout also delivers data and disconnects one callback at a time, and
    lets a connected callback replace the socket before the next callback.
    Buffers has the socket's MessageBuffer: the event loop thread buffers
@@ -77,20 +86,23 @@
 
    Defers has the channel call stream_from, so its confirmation is sent
    later, by the thread that runs the callback of pubsub.subscribe.
-   With Rejects, the channel of some runs rejects every subscription. *)
+   Rejects = "any" lets each subscribed reject independently. "never"
+   disables rejection; "fixed" keeps the earlier all-or-none checks. *)
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 
-CONSTANTS N, Overlap, TracksState, Ordered, Threads, Cooldown, Timing, Joins, IdleConfirm,
+CONSTANTS N, Overlap, TracksState, Ordered, Threads, Cooldown, Timing, Joins, IdleConfirm, FilterIdle, Reschedules,
           Buffers, BufferLocked, ForgetsFirst, Fanout, NotifiesLive,
           Acks, Defers, Rejects, MaxRetries, MaxDrops
 
 Subs == 1..N
 Sym == Permutations(Threads)
 
-ASSUME Cooldown \in {"none", "timer", "ack"}
+ASSUME Rejects \in {"never", "fixed", "any"}
+ASSUME Cooldown \in {"none", "timer", "lower", "ack"}
 ASSUME Timing \in {"any", "executed"}
 ASSUME IdleConfirm \in {"ignore", "unsubscribe"}
 ASSUME ~TracksState => Cooldown = "none"
+ASSUME Cooldown = "lower" => Reschedules
 ASSUME Cooldown = "ack" => Acks
 ASSUME NotifiesLive => TracksState /\ ForgetsFirst
 
@@ -102,7 +114,7 @@ VARIABLES
   cb,       \* how often `connected` was called on each since the socket opened, at most 2
   guar,     \* the guarantor: {"id"} for pendingIdentifiers, or the pendingSubscriptions before #58698
   pu,       \* pendingUnsubscribes[identifier]: 1 while its timer runs; with "ack", the answers awaited
-  ps,       \* postponedSubscribes[identifier]
+  ps,       \* postponedSubscribes[identifier] relative to the cooldown (see Renew)
   hd,       \* the handler that is calling callbacks of the page, which may call create and unsubscribe
   retries, drops,
   queue,    \* the commands the server received and no thread has taken
@@ -112,7 +124,7 @@ VARIABLES
   active,   \* the channels whose `subscribed` ran and whose `unsubscribed` did not
   unsubd,   \* the channels with @unsubscribed set
   defer,    \* the channels whose confirmation waits for pubsub.subscribe
-  rejecting, \* whether `subscribed` rejects
+  rejecting, \* "never", "always" or "any" at each subscribed
   wire,     \* the commands the client sent and the event loop has still to read
   el,       \* the command the event loop thread is in MessageBuffer#append with
   buf,      \* @buffered_messages of the socket
@@ -132,7 +144,7 @@ Free == [pc |-> "idle", ch |-> 0]
 \* the first of a set of subscriptions, in the order of this.subscriptions
 First(set) == CHOOSE s \in set : \A o \in set : s <= o
 
-Handler(k, left) == [k |-> k, left |-> left, late |-> "none"]
+Handler(k, left) == [k |-> k, left |-> left, late |-> "none", unsent |-> {}, early |-> FALSE]
 NoHandler == Handler("none", {})
 \* The first callback runs in the step that takes the snapshot. Only a
 \* close has work after the last callback: reset, in finally.
@@ -155,7 +167,7 @@ Init ==
   /\ cb = [s \in Subs |-> 0]
   /\ guar = {}
   /\ pu = 0
-  /\ ps = FALSE
+  /\ ps = "none"
   /\ hd = NoHandler
   /\ retries = 0
   /\ drops = 0
@@ -172,12 +184,14 @@ Init ==
   /\ buf = <<>>
   /\ processing = FALSE
   /\ hpc = "off"
-  /\ rejecting \in (IF Rejects THEN BOOLEAN ELSE {FALSE})
+  /\ rejecting \in (IF Rejects = "fixed" THEN {"never", "always"} ELSE {Rejects})
 
 -----------------------------------------------------------------------------
 (* The client. A handler is a function of the state it found: c is what it
    has done so far, and c.out the commands it sent. *)
 
+Timer == Cooldown \in {"timer", "lower"}
+Postponed(p) == p \notin {"none", "off"}
 Start == [st |-> st, cb |-> cb, g |-> guar, pu |-> pu, ps |-> ps, hd |-> hd, out |-> <<>>]
 More(n) == IF n < 2 THEN n + 1 ELSE 2
 
@@ -188,7 +202,8 @@ SubscribeOne(c, s, live) ==
   IF ~TracksState THEN
     IF Open THEN [c EXCEPT !.g = @ \cup {s}, !.out = Append(@, "sub")] ELSE c
   ELSE IF c.st[s] = "subscribed" THEN c
-  ELSE IF c.pu > 0 \/ (Joins /\ c.ps) THEN [c EXCEPT !.ps = TRUE]
+  ELSE IF c.pu > 0 \/ (Joins /\ Postponed(c.ps)) THEN
+    IF Postponed(c.ps) THEN c ELSE [c EXCEPT !.ps = "queued"]
   ELSE IF \E o \in live \ {s} : c.st[o] = "subscribed" THEN
     [c EXCEPT !.st[s] = "subscribed", !.cb[s] = More(@)]
   ELSE IF \E o \in live \ {s} : c.st[o] = "pending" THEN [c EXCEPT !.st[s] = "pending"]
@@ -202,13 +217,27 @@ SubscribeFrom(c, i, set, live) ==
   ELSE SubscribeFrom(IF i \in set THEN SubscribeOne(c, i, live) ELSE c, i + 1, set, live)
 SubscribeAll(c, set) == SubscribeFrom(c, 1, set, Live)
 
-\* Subscriptions#unsubscribe since #58698: forget, send, start the cooldown
-Unsubscribe(c) ==
-  [c EXCEPT !.g = {},
-            !.out = IF Open THEN Append(@, "unsub") ELSE @,
-            !.pu = CASE Cooldown = "none" -> 0
-                     [] Cooldown = "timer" -> 1
-                     [] Cooldown = "ack" -> IF Open THEN @ + 1 ELSE @]
+\* resetUnsubscribeCooldownLater. With a fixed interval, a timer already
+\* queued is due before the new cooldown ends ("first"). If it fires and
+\* postpones again, that second deadline is later than the cooldown's.
+\* With rescheduling the two deadlines coincide, cooldown timer first.
+\* "empty" has the old timer but no waiter to which the bound applies.
+Renew(c, live) ==
+  IF c.ps = "off" THEN c
+  ELSE IF ~Postponed(c.ps) THEN [c EXCEPT !.pu = 1]
+  ELSE IF Cooldown = "lower" THEN
+    SubscribeAll([c EXCEPT !.pu = 0, !.ps = "off"], live)
+  ELSE IF Reschedules THEN
+    [c EXCEPT !.pu = 1, !.ps = IF live = {} THEN "none" ELSE "aligned"]
+  ELSE [c EXCEPT !.pu = 1, !.ps = IF live = {} THEN "empty" ELSE "first"]
+
+\* remove calls this after forgetting the last subscription; cleanup can
+\* still have live subscriptions. Both send before resetting the cooldown.
+Unsubscribe(c, live) ==
+  LET sent == [c EXCEPT !.g = {}, !.out = IF Open THEN Append(@, "unsub") ELSE @] IN
+  IF Timer THEN Renew(sent, live)
+  ELSE IF Cooldown = "ack" /\ Open THEN [sent EXCEPT !.pu = @ + 1]
+  ELSE sent
 
 Apply(c) ==
   /\ st' = c.st
@@ -256,8 +285,18 @@ Remove(s) ==
   /\ LET c == [Start EXCEPT !.st[s] = "idle", !.cb[s] = 0, !.g = IF ~TracksState THEN @ \ {s} ELSE @] IN
      Apply(IF Live \ {s} # {} THEN c
            ELSE IF ~TracksState THEN [c EXCEPT !.out = IF Open THEN <<"unsub">> ELSE <<>>]
-           ELSE Unsubscribe(c))
+           ELSE Unsubscribe(c, {}))
   /\ UNCHANGED <<conn, thr, srv, nch, active, unsubd, defer, inbox, retries, drops, rejecting, boot>>
+
+\* Pending and subscribed include joining a shared subscribe. An idle
+\* subscription has not yet sent or joined one on this socket. Save that
+\* fact before forget overwrites the state, until each callback's turn.
+Waiting == {s \in Live : st[s] = "idle"}
+Cleanup == IF IdleConfirm = "unsubscribe" THEN Waiting = Live ELSE Live = {}
+Rejected == IF FilterIdle THEN Live \ Waiting ELSE Live
+RejectHandler ==
+  [AfterFirst("rej", Rejected) EXCEPT !.unsent = (Rejected \cap Waiting) \ {First(Rejected)},
+                                     !.early = First(Rejected) \in Waiting]
 
 Forgotten == [s \in Subs |-> IF sub[s] = "live" THEN "rejected" ELSE sub[s]]
 
@@ -274,9 +313,7 @@ Deliver ==
                                    !.cb = [s \in Subs |-> IF s \in Live THEN More(cb[s]) ELSE cb[s]]])
             /\ UNCHANGED sub
        [] Head(inbox) = "conf" /\ TracksState ->
-            /\ Apply(IF Live = {} THEN Unsubscribe(Start)
-                     ELSE IF IdleConfirm = "unsubscribe" /\ \A s \in Live : st[s] = "idle" THEN
-                       [Unsubscribe(Start) EXCEPT !.ps = Cooldown # "none"]
+            /\ Apply(IF Cleanup THEN Unsubscribe(Start, Live)
                      ELSE IF pending = {} THEN [Start EXCEPT !.g = {}]
                      \* confirmSubscription marks every pending one subscribed, and
                      \* the handler then calls connected on each: on the first now
@@ -285,30 +322,32 @@ Deliver ==
                                         !.cb[First(pending)] = More(@),
                                         !.hd = AfterFirst("conf", pending)])
             /\ UNCHANGED sub
-       [] Head(inbox) = "rej" /\ TracksState /\ Live # {} ->
+       [] Head(inbox) = "rej" /\ TracksState /\ Rejected # {} ->
             \* Subscriptions#reject: guarantor.forget, then, for each
-            \* subscription of the identifier, forget and notify "rejected".
+            \* subscription selected, forget and notify "rejected".
             \* Since #60633 every forget runs before the first notify. The
             \* first is notified now
-            LET first == First(Live)
-                forgot == IF ForgetsFirst THEN Live ELSE {first} IN
+            LET forgot == IF ForgetsFirst THEN Rejected ELSE {First(Rejected)} IN
             /\ sub' = [s \in Subs |-> IF s \in forgot THEN "rejected" ELSE sub[s]]
             /\ Apply([Start EXCEPT !.g = {},
                                    !.st = [s \in Subs |-> IF s \notin forgot THEN st[s]
                                                           ELSE IF NotifiesLive THEN "rejected" ELSE "idle"],
                                    !.cb = [s \in Subs |-> IF s \in forgot THEN 0 ELSE cb[s]],
-                                   !.hd = AfterFirst("rej", Live)])
-       [] Head(inbox) = "rej" /\ (~TracksState \/ Live = {}) ->
-            \* Subscriptions#reject before #58698, or with no subscription
+                                   !.hd = RejectHandler])
+       [] Head(inbox) = "rej" /\ TracksState /\ Rejected = {} ->
+            /\ UNCHANGED sub
+            /\ Apply(IF FilterIdle THEN Start ELSE [Start EXCEPT !.g = {}])
+       [] Head(inbox) = "rej" /\ ~TracksState ->
+            \* Subscriptions#reject before #58698
             /\ sub' = Forgotten
-            /\ Apply([Start EXCEPT !.g = IF ~TracksState THEN @ \ Live ELSE {},
+            /\ Apply([Start EXCEPT !.g = @ \ Live,
                                    !.st = [s \in Subs |-> IF s \in Live THEN "idle" ELSE st[s]],
                                    !.cb = [s \in Subs |-> IF s \in Live THEN 0 ELSE cb[s]]])
        [] Head(inbox) = "ack" ->
             \* the design: the last answer sends what was held
             /\ Apply(IF Cooldown # "ack" \/ pu = 0 THEN Start
-                     ELSE IF pu > 1 \/ ~ps THEN [Start EXCEPT !.pu = @ - 1]
-                     ELSE SubscribeAll([Start EXCEPT !.pu = 0, !.ps = FALSE], Live))
+                     ELSE IF pu > 1 \/ ~Postponed(ps) THEN [Start EXCEPT !.pu = @ - 1]
+                     ELSE SubscribeAll([Start EXCEPT !.pu = 0, !.ps = "none"], Live))
             /\ UNCHANGED sub
   /\ UNCHANGED <<conn, thr, srv, nch, active, unsubd, defer, retries, drops, rejecting, boot>>
 
@@ -343,28 +382,30 @@ NotifyNext ==
      /\ cb' = IF forget THEN [cb EXCEPT ![s] = 0]
               ELSE IF hd.k = "conf" /\ Invoke(s) THEN [cb EXCEPT ![s] = More(@)] ELSE cb
      \* Remember a callback on a removed subscription for the invariants.
-     /\ hd' = IF Invoke(s) /\ sub[s] = "gone" THEN [next EXCEPT !.late = hd.k] ELSE next
+     /\ hd' = [next EXCEPT !.late = IF Invoke(s) /\ sub[s] = "gone" THEN hd.k ELSE "none",
+                           !.unsent = hd.unsent \ {s},
+                           !.early = Invoke(s) /\ s \in hd.unsent]
   /\ UNCHANGED <<conn, guar, pu, ps, server, retries, drops, rejecting>>
 
 \* the timer of resetUnsubscribeCooldownLater
 CooldownEnds ==
-  /\ Cooldown = "timer"
-  /\ pu > 0
+  /\ Timer /\ pu > 0
+  /\ ps \notin {"first", "empty"}
   /\ NoHandlerRuns
   /\ TimerMay
   /\ pu' = 0
   /\ UNCHANGED <<conn, sub, st, cb, guar, ps, hd, server, retries, drops, rejecting>>
 
-\* the timer of postponedSubscribes. It was set after the one of the
-\* cooldown and for as long, so it fires after it; while pu is set again it
-\* postpones itself
+\* The postponedSubscribes timer deletes its entry, then calls subscribe.
+\* It can beat a renewed cooldown: SubscribeOne then postpones again.
+DispatchPostponed == SubscribeAll([Start EXCEPT !.ps = "none"], Live)
 PostponedFires ==
-  /\ Cooldown = "timer"
-  /\ ps
-  /\ pu = 0
+  /\ Timer /\ Postponed(ps)
+  /\ pu = 0 \/ ps \in {"first", "empty"}
   /\ NoHandlerRuns
   /\ TimerMay
-  /\ Apply(SubscribeAll([Start EXCEPT !.ps = FALSE], Live))
+  /\ LET c == DispatchPostponed IN
+     Apply(IF ps = "first" /\ Postponed(c.ps) THEN [c EXCEPT !.ps = "second"] ELSE c)
   /\ UNCHANGED <<conn, sub, thr, srv, nch, active, unsubd, defer, inbox, retries, drops, rejecting, boot>>
 
 \* the guarantor's timer sends a subscribe for the pending identifier.
@@ -388,7 +429,7 @@ Reset ==
   /\ st' = [s \in Subs |-> IF s \in Live THEN "idle" ELSE st[s]]
   /\ guar' = IF ~TracksState THEN guar ELSE {}
   /\ pu' = 0
-  /\ ps' = FALSE
+  /\ ps' = IF ps = "off" THEN "off" ELSE "none"
 
 FinishClose ==
   /\ hd.k = "close" /\ hd.left = {}
@@ -514,17 +555,17 @@ AddSet(t) ==
 \* stream_from, which returns at once when @unsubscribed is set
 AddRun(t) ==
   /\ thr[t].pc = "add_run"
-  /\ \/ /\ ~rejecting
+  /\ \/ /\ rejecting # "always"
         /\ active' = active \cup {thr[t].ch}
         /\ Goto(t, "add_conf")
         /\ UNCHANGED <<unsubd, defer>>
-     \/ /\ Defers /\ ~rejecting
+     \/ /\ Defers /\ rejecting # "always"
         /\ thr[t].ch \notin unsubd
         /\ active' = active \cup {thr[t].ch}
         /\ defer' = defer \cup {thr[t].ch}
         /\ Done(t)
         /\ UNCHANGED unsubd
-     \/ /\ rejecting
+     \/ /\ rejecting # "never"
         \* reject_subscription: remove_subscription(self), whose first half
         \* is unsubscribe_from_channel
         /\ unsubd' = unsubd \cup {thr[t].ch}
@@ -614,7 +655,7 @@ TypeOK ==
   /\ cb \in [Subs -> 0..2]
   /\ guar \subseteq (IF ~TracksState THEN Live ELSE {"id"})
   /\ pu \in Nat
-  /\ ps \in BOOLEAN
+  /\ ps \in {"none", "queued", "empty", "first", "second", "aligned", "off"}
   /\ srv \in 0..nch
   /\ active \subseteq 1..nch
   /\ defer \subseteq 1..nch
@@ -622,11 +663,11 @@ TypeOK ==
   /\ hpc \in {"off", "welcome", "process", "drain", "done"}
   /\ processing \in BOOLEAN
   /\ hd \in [k : {"none", "rej", "conf", "data", "close"}, left : SUBSET Subs,
-             late : {"none", "rej", "conf", "data", "close"}]
+             late : {"none", "rej", "conf", "data", "close"}, unsent : SUBSET Subs, early : BOOLEAN]
 
 \* Nothing is on its way and no timer of the cooldown runs: what the client
 \* and the server hold now is what they keep, but for the guarantor
-Settled == conn = "ready" /\ Delivered /\ pu = 0 /\ ~ps /\ NoHandlerRuns
+Settled == conn = "ready" /\ Delivered /\ pu = 0 /\ ~Postponed(ps) /\ NoHandlerRuns
 \* and the guarantor has nothing to send again
 Quiet == Settled /\ guar = {}
 
@@ -654,6 +695,17 @@ PendingIsCovered ==
 ConnectedOnce == \A s \in Subs : cb[s] <= 1
 \* `connected` is not called on a subscription the page has unsubscribed
 NoConnectedAfterUnsubscribe == \A s \in Subs : sub[s] = "gone" => cb[s] = 0
+RejectedOnlyAfterOwnSubscribe == ~hd.early
+\* Once reload has run, the timer (or an acknowledgement) must still
+\* be due for any live subscription that has not yet joined a subscribe.
+IdleIsCovered == TracksState /\ conn = "ready" /\ Waiting # {} => Postponed(ps)
+\* At the renewed cooldown deadline, a subscribe already waiting at
+\* renewal must not still need a second interval. This is timer order,
+\* not a bound on when the event loop runs a task that is already due.
+PostponedWithinCooldown ==
+  conn = "ready" /\ pu = 0 /\ Waiting # {} =>
+    /\ ps # "second"
+    /\ ps = "aligned" => DispatchPostponed.out = <<"sub">>
 NoRejectedAfterUnsubscribe == hd.late # "rej"
 NoReceivedAfterUnsubscribe == hd.late # "data"
 NoDisconnectedAfterUnsubscribe == hd.late # "close"

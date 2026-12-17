@@ -494,12 +494,23 @@ check action_cable/pubsub PubSub fix_close_crash                 violation NoCra
 check action_cable/client Client main                                 pass
 check action_cable/client Client cooldown                             pass
 check action_cable/client Client main_buffers                         pass
-# open, with subscribeCooldownInterval set, on a server that runs commands out of order: a
-# confirmation that finds a subscription that waits
+# open, with subscribeCooldownInterval set: a rejection while the next subscribe waits;
+# on an out-of-order server, a confirmation while it waits
+check action_cable/client Client stale_rejection                      violation RejectedOnlyAfterOwnSubscribe
 check action_cable/client Client before_59371_cooldown_long           violation NoEndlessRetry
-# designs: a confirmation that finds only subscriptions that wait sends an unsubscribe; the
-# server answers every unsubscribe
+# #60670: filter, cleanup and rescheduling, with and without the cooldown
+check action_cable/client Client idle_confirm_alone                   violation RejectedOnlyAfterOwnSubscribe
+check action_cable/client Client fix_idle_reject                      pass
 check action_cable/client Client fix_idle_confirm                     pass
+check action_cable/client Client fix_postponed                        pass
+check action_cable/client Client fix_postponed_lower                  pass
+check action_cable/client Client fix_postponed_safety                 pass
+check action_cable/client Client without_reschedule                   violation PostponedWithinCooldown
+check action_cable/client Client fix_postponed_default                pass
+check action_cable/client Client fix_postponed_buffers                pass
+check action_cable/client Client fix_postponed_unordered              pass
+check action_cable/client Client fix_postponed_mixed                  pass
+# design: the server answers every unsubscribe
 check action_cable/client Client fix_ack                              pass
 check action_cable/client Client fix_ack_three                        pass
 check action_cable/client Client fix_ack_alone                        violation NoEndlessRetry
@@ -520,6 +531,7 @@ check action_cable/client Client before_58698_overlap                 violation 
 check action_cable/client Client before_59371                         violation NoGhost
 check action_cable/client Client before_59371_and_58698               violation NoEndlessRetry
 check action_cable/client Client before_59371_duplicate               violation NoLostChannel
+check action_cable/client Client before_59371_rejection               violation NoServerOnly
 check action_cable/client Client before_59371_cooldown                violation NoGhost
 check action_cable/client Client before_59371_cooldown_long_no_ghost  pass
 
