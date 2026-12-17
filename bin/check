@@ -180,7 +180,34 @@ check active_record/adapter Adapter deadlock_60608_restores         violation No
 check active_record/adapter Adapter deadlock_60608_restores_aborted violation AbortedIsRolledBack
 
 # checked once for their size, not here (see active_record/interrupt/README.md): main_four_interrupts, pool_main, pool_stalled_fixed, stalled_main, main_three_interrupts, main_four_interrupts_clean
-# rails/rails a42d5fc731f7, and the pool of bf7957a6acc4, where an interrupt can abandon a query: the code as it is
+# rails/rails 7e7389cdaaad: the masks around a connection's lock and the work inside it
+check active_record/interrupt Masks masks                                       pass
+check active_record/interrupt Masks monitor_wait                                pass
+# replays: before rails/rails#60644 on the owner's check, and #60654 on ThreadMonitor
+check active_record/interrupt Masks before_60644                                violation MaskNotWeakened
+check active_record/interrupt Masks before_60644_leak                           violation NoLeakedSocket
+check active_record/interrupt Masks before_60654                                violation MaskNotWeakened
+check active_record/interrupt Masks before_60654_leak                           violation NoLeakedSocket
+check active_record/interrupt Masks before_60654_wait                           pass
+# no fallback in the ensure; a gap after entering; an interruptible wait
+check active_record/interrupt Masks owner_bare                                  violation InsideCleared
+check active_record/interrupt Masks monitor_bare                                violation MonitorExited
+check active_record/interrupt Masks monitor_late                                violation MonitorExited
+check active_record/interrupt Masks monitor_interruptible                       pass
+check active_record/interrupt Masks monitor_blocking                            violation MaskNotWeakened
+# open: an application's own :never around reconnect! or the cache's pool
+check active_record/interrupt Masks guarded_reconnect                           violation MaskNotWeakened
+check active_record/interrupt Masks guarded_cache                               violation MaskNotWeakened
+# inherit the caller's mask; omit the fallback, move a flag, or mask the whole block
+check active_record/interrupt Masks inherit_reconnect                           pass
+check active_record/interrupt Masks inherit_cache                               pass
+check active_record/interrupt Masks reconnect_bare                              violation TransactionsRestored
+check active_record/interrupt Masks reconnect_slow                              violation Prompt
+check active_record/interrupt Masks cache_bare                                  violation CacheReturned
+check active_record/interrupt Masks cache_late                                  violation CacheReturned
+check active_record/interrupt Masks cache_double                                violation CacheReturned
+check active_record/interrupt Masks cache_slow                                  violation Prompt
+# where an interrupt can abandon a query: the code as it is
 check active_record/interrupt Interrupt main                                    pass
 check active_record/interrupt Interrupt main_lost_connection                    pass
 check active_record/interrupt Interrupt main_failed_connect                     pass
@@ -455,16 +482,18 @@ check action_cable/client Client main_buffers                         pass
 check action_cable/client Client before_59371_cooldown_long           violation NoEndlessRetry
 # designs: a confirmation that finds only subscriptions that wait sends an unsubscribe; the
 # server answers every unsubscribe
-# open: connected is called on a subscription that a connected callback before it unsubscribed
-check action_cable/client Client connected_callback                   violation NoConnectedAfterUnsubscribe
 check action_cable/client Client fix_idle_confirm                     pass
 check action_cable/client Client fix_ack                              pass
 check action_cable/client Client fix_ack_three                        pass
 check action_cable/client Client fix_ack_alone                        violation NoEndlessRetry
 check action_cable/client Client fix_ack_in_order                     pass
-# fixed bugs, replayed: the client before rails/rails#60631 and before rails/rails#58698, the
-# server before rails/rails#59371, which every release up to 8.1 is, and the MessageBuffer
-# before rails/rails#60649, which takes no lock
+# fixed bugs, replayed: the callback loops before rails/rails#60671 and #60633,
+# the MessageBuffer without its lock, the earlier client and the out-of-order server
+check action_cable/client Client before_60671                         violation NoConnectedAfterUnsubscribe
+check action_cable/client Client before_60671_rejected                violation NoRejectedAfterUnsubscribe
+check action_cable/client Client before_60671_received                violation NoReceivedAfterUnsubscribe
+check action_cable/client Client before_60671_disconnected            violation NoDisconnectedAfterUnsubscribe
+check action_cable/client Client before_60671_reset                   violation ConnectedOnlySubscribed
 check action_cable/client Client before_60633                         violation PendingIsCovered
 check action_cable/client Client before_60649                         violation NoGhost
 check action_cable/client Client before_60649_stuck                   violation NoStuckCommand
