@@ -1355,9 +1355,9 @@ Run == QStart \/ QReady \/ QReady2 \/ QSend \/ MStart \/ MLoop \/ MDone \/ MResc
        \/ RDone \/ RSavepoint \/ RFinish \/ RRescue \/ Unwind \/ EStart \/ ENotify \/ EPush \/ EOnStack \/ EDone \/ ERescue
        \/ UStart \/ UDone \/ CVerify \/ CStart \/ CDone \/ CRescue
        \/ XStart \/ XRestart \/ XRollbackRescued \/ XPop \/ XEnsure \/ XRecords \/ XRescue \/ SubStart \/ SubDone
-\* rec follows the records of the application's own statements: a successful
-\* statement enrolls one in the current transaction, a commit hands them to
-\* the parent, a rollback ends them. stale: a restart popped the child that
+\* rec follows a record of one of the application's own statements: a
+\* successful statement enrolls one in the current transaction, a commit
+\* hands it to the parent, a rollback ends it. stale: a restart popped the child that
 \* holds them, its rows are gone, and rollback_records has not run yet. A
 \* restart whose query raises skips rollback_records, as any failed
 \* rollback does on main: the block raises, and that case is left out.
@@ -1367,10 +1367,12 @@ StaleStep ==
                    THEN rec = n
                  ELSE IF stack # <<>> /\ At("rollback", "records") /\ Notified THEN FALSE
                  ELSE stale
-     /\ rec' = IF Records /\ stack # <<>> /\ Top.m = "query" /\ Top.kind = "app" /\ exc = "none"
-                   /\ exc' = "none" /\ Len(stack') < Len(stack) /\ n > 0
-                 THEN n
-               ELSE IF cur' # cur THEN 0
+     \* rec follows one record: a later successful statement may start
+     \* following its own record, or keep the one it follows.
+     /\ IF Records /\ Len(stack) = 1 /\ Top.m = "query" /\ Top.kind = "app"
+           /\ stack' = <<>> /\ result' = "ok" /\ n > 0
+          THEN rec' \in {rec, n} \ (IF rec = 0 THEN {0} ELSE {})
+        ELSE rec' = IF cur' # cur THEN 0
                ELSE IF n2 < n /\ stack # <<>> /\ Top.m = "rollback" /\ rec >= n THEN 0
                ELSE IF rec > n2 THEN n2 ELSE rec
 

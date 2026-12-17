@@ -391,19 +391,19 @@ With three nested transactions, run with manyan on `0f7a4a12049b`:
 | `verify_restore` | `subscriber_release` with `VerifyResult = "keep"`, properties of `subscribers` | holds, 294,726 states |
 | `verify_recent` | the same with `"recent"`, `ReleaseReachesSavepoint` only | violated in 100 states |
 | `pr_60655` | [#60655](https://github.com/rails/rails/pull/60655) at `6107535d87e` without #60658: `TxKept` | violated in 63 states |
-| `pr_60655_restore` | the same on #60658: `EagerOnStack = "guard"`, `RestartEvents = "real"`, `RestartBegin = "incomplete"`, `RestoreRaises` | holds, 181,777 states |
+| `pr_60655_restore` | the same on #60658: `EagerOnStack = "guard"`, `RestartEvents = "real"`, `RestartBegin = "incomplete"`, `RestoreRaises` | holds, 181,954 states |
 | `pr_60655_savepoint` | the same with a third level and no dropped round trips: `RestartKeepsWrite` | violated in 74 states |
 | `eager_on_stack` | only the eager change, `subscribers_restore` with `Eager` | holds, 160,131 states |
-| `restart_chain`, `restart_split` | #60655 as pushed, `c845dd035ab`: the eager change, `RestartEvents = "ensure"`, `RestartBegin = "resume"`, `RecordsEnsure`, without `RestoreRaises`, with and without a chain | hold, 183,762 and 197,775 states |
-| `restart_no_subscribers` | `restart_split` with no subscriber | holds, 116,336 states |
-| `restart_sqlite` | `restart_split` with `RollbackRetries` | holds, 178,554 states |
-| `restart_chain_three_levels`, `restart_split_three_levels` | the same as `restart_chain` and `restart_split` with three levels and two drops, with `VerifyResult = "keep"` and, without a chain, `MaterializesOrInvalid` for `Materializes` | hold, 734,151 and 737,291 states |
+| `restart_chain`, `restart_split` | #60655 as pushed, `c845dd035ab`: the eager change, `RestartEvents = "ensure"`, `RestartBegin = "resume"`, `RecordsEnsure`, without `RestoreRaises`, with and without a chain | hold, 183,711 and 197,724 states |
+| `restart_no_subscribers` | `restart_split` with no subscriber | holds, 120,245 states |
+| `restart_sqlite` | `restart_split` with `RollbackRetries` | holds, 178,600 states |
+| `restart_chain_three_levels`, `restart_split_three_levels` | the same as `restart_chain` and `restart_split` with three levels and two drops, with `VerifyResult = "keep"` and, without a chain, `MaterializesOrInvalid` for `Materializes` | hold, 744,914 and 748,049 states |
 | `eager_double_begin` | `restart_split` with `EagerOnStack = "double"`, `NoInternalError` only | violated in 28 states |
 | `restart_failed_begin` | `restart_split` without invalidation on a failed BEGIN (`"pr"`), `NoAutocommit` only | violated in 54 states |
 | `restart_double_begin` | `restart_sqlite` without the test of `restoring?` (`"incomplete"`), `TxAgreement` only | violated in 78 states |
 | `restart_unpaired` | `restart_chain` without the `ensure` of `finish_restart`, `RestartPaired` only | violated in 36 states |
 | `restart_records_skipped` | `restart_chain` without `RecordsEnsure`, as at `3e5d61db762`, `RecordsRolledBack` only | violated in 45 states |
-| `restart_unmaterialized` | `restart_split_three_levels` with `VerifyResult = "mark"` and `Materializes` itself: a failed replacement `BEGIN` leaves the parent unmaterialized | violated in 43 states |
+| `restart_unmaterialized` | `restart_split_three_levels` with `Materializes` itself in place of `MaterializesOrInvalid`: a failed replacement `BEGIN` leaves the parent unmaterialized | violated in 43 states |
 
 Unless noted, the restart checks use `subscribers_restore` with `Eager` and `Records`, and check its properties, `InstrumenterStarted`, `RestartKeepsWrite`, `RecordOnParent`, `RestartPaired` and `RecordsRolledBack`. An eager restart of a parent whose restore is still pending is left out. They allow nine frames for the eager begin and nested notifications. With `RollbackRetries` the two statements of a restart can **each** reconnect on entry and on retry, with two attempts per reconnect. `AttemptsBounded` holds with eight, not the usual six: the model reaches seven connects with six dropped round trips.
 
@@ -660,7 +660,7 @@ sequenceDiagram
 
 The two restart changes belong together: finishing after the pop needs a successful restart to report, including on the two-statement path. At `6107535d87e` #60655 covers eager begin and the real parent's pop. It invalidates after a failed BEGIN and finishes incomplete, but does not guard the pending restore or move the savepoint notifications. Its extra check at the end of `restore_transactions` does not replace #60658: it does nothing for a subscriber that **wrote** before the next SAVEPOINT failed.
 
-The SQLite tests of this directory, 33 in 17 files, on each revision:
+The SQLite tests of this directory, 33 in 19 files, on each revision:
 
 | Revision | Files with a failing test |
 |---|---|
