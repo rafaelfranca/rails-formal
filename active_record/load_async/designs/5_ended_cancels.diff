@@ -1,0 +1,21 @@
+diff --git a/activerecord/lib/active_record/connection_adapters/query_intent.rb b/activerecord/lib/active_record/connection_adapters/query_intent.rb
+index 9f27a7082bc..7fe09506ba0 100644
+--- a/activerecord/lib/active_record/connection_adapters/query_intent.rb
++++ b/activerecord/lib/active_record/connection_adapters/query_intent.rb
+@@ -249,3 +249,5 @@ def execute!
+       def future_result
+-        if pending? || can_run_async?
++        # A scheduled intent has no adapter until somebody runs it, and nobody
++        # does once its session is over: the future then says it was canceled.
++        if @session
+           FutureResult.new(self)
+@@ -506,5 +508,8 @@ def execute_or_wait
+               end
+-            else
++            elsif @raw_result_available || @adapter
+               # Result was computed by background thread while we waited for mutex
+               @lock_wait = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond) - start
++            else
++              # The session ended before anybody ran the query, and nobody will.
++              raise FutureResult::Canceled
+             end

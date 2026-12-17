@@ -1,10 +1,11 @@
 # frozen_string_literal: true
 
-# What the four fix designs of this directory are for. Each test has the
-# number of its design in its name: it fails on rails/rails fee38901ff7 and
+# What the fix designs of this directory are for: 1, 3, 4 and 5. Design 2 merged
+# as rails/rails#60648, and its tests are ../cancel_test.rb. Each test has the
+# number of its design in its name: it fails on rails/rails fa97e1c4ddc and
 # passes with that design's diff applied. Two are controls, which pass on
-# both: "cancel does nothing to a query the executor is running" and "another
-# thread of the test checks the connection out". Copy into
+# both: "another thread of the test checks the connection out" and "a session
+# that ends after the executor ran the query". Copy into
 # activerecord/test/cases/ of a rails/rails checkout, with
 # ../load_async_helper.rb, and run:
 #
@@ -94,44 +95,6 @@ class LoadAsyncDesignsTest < ActiveRecord::TestCase
     Thread.current[:fail_early] = nil
   end
 
-  test "design 2: a cancelled query is not sent, and reading it raises Canceled" do
-    sent = record_queries("design_2")
-    future, intent = schedule_held_back("SELECT 1 AS design_2")
-
-    future.cancel
-
-    assert_not_predicate future, :pending?
-    Thread.new { intent.execute_or_skip }.join # the executor's job
-    assert_empty sent
-    assert_raises(ActiveRecord::FutureResult::Canceled) { future.result }
-    assert_raises(ActiveRecord::FutureResult::Canceled) { future.result }
-  end
-
-  test "design 2: cancel does nothing to a query the executor is running" do
-    main = @main
-    sending = Concurrent::Event.new
-    cancelled = Concurrent::Event.new
-    wrap(:perform_query, :private) do |original, raw_connection, intent|
-      if Thread.current != main && intent.processed_sql.include?("design_2")
-        sending.set
-        cancelled.wait(5)
-      end
-      original.call(raw_connection, intent)
-    end
-
-    future = @connection.select_all("SELECT 3 AS design_2", async: true)
-    intent = future.instance_variable_get(:@intent)
-    assert sending.wait(5), "the executor did not get to the query"
-    future.cancel
-    # cancel did not wait for the mutex: the executor still holds it, and has
-    # not sent the query
-    assert_predicate intent.instance_variable_get(:@mutex), :locked?
-    assert_not_predicate intent, :raw_result_available?
-    cancelled.set
-
-    assert_equal [[3]], future.result.rows
-  end
-
   test "design 4: a reader that arrives while the executor finishes the log of a failure gets its one event" do
     main = @main
     events = Concurrent::Array.new
@@ -162,6 +125,60 @@ class LoadAsyncDesignsTest < ActiveRecord::TestCase
   ensure
     ActiveSupport::Notifications.unsubscribe(subscriber) if subscriber
   end
+
+  test "design 5: a session that ends before select_all returns gives a future that is canceled" do
+    sent = record_queries("design_5")
+    pool = @connection.pool
+    session = ActiveRecord::Base.asynchronous_queries_session
+    pool.define_singleton_method(:schedule_query) { |_| Thread.new { session.finalize }.join }
+
+    future = @connection.select_all("SELECT 1 AS design_5", async: true)
+
+    assert_instance_of ActiveRecord::FutureResult, future
+    assert_predicate future, :canceled?
+    assert_raises(ActiveRecord::FutureResult::Canceled) { future.result }
+    assert_empty sent
+  ensure
+    pool.singleton_class.send(:remove_method, :schedule_query)
+  end
+
+  test "design 5: a session that ends between canceled? and pending? gives the reader Canceled" do
+    sent = record_queries("design_5")
+    future, intent = schedule_held_back("SELECT 2 AS design_5")
+    session = intent.session
+    ended = false
+    # the pending? of execute_or_wait, which runs with the mutex
+    intent.define_singleton_method(:pending?) do
+      if !ended && caller_locations(1, 1).first.label.include?("execute_or_wait")
+        ended = true
+        Thread.new { session.finalize }.join
+      end
+      super()
+    end
+
+    assert_raises(ActiveRecord::FutureResult::Canceled) { future.result }
+
+    assert ended
+    assert_nil intent.adapter, "nobody ran the query"
+    assert_empty sent
+    assert_raises(ActiveRecord::FutureResult::Canceled) { future.result }
+  end
+
+  # A control, which passes without the design too: a query the executor ran is
+  # read after its session ended only by a reader that was already past
+  # canceled?, and that reader gets the rows.
+  test "design 5: a session that ends after the executor ran the query leaves the reader its rows" do
+    future, intent = schedule_held_back("SELECT 3 AS design_5")
+    # The reader missed the fast path. The executor wins the mutex, runs
+    # the query, and the session ends before the reader acquires it.
+    intent.instance_variable_get(:@mutex).define_singleton_method(:synchronize) do |&block|
+      Thread.new { intent.execute_or_skip; intent.session.finalize }.value
+      super(&block)
+    end
+
+    assert_equal [[3]], future.result.rows
+    assert_predicate future, :canceled?
+  end
 end
 
 class LoadAsyncPinnedDesignTest < ActiveRecord::TestCase
@@ -175,7 +192,7 @@ class LoadAsyncPinnedDesignTest < ActiveRecord::TestCase
     wrap(:start_intent_log) do |original, intent|
       if Thread.current != main && intent.processed_sql.include?("design_3")
         at_query.set
-        in_transaction.wait(1) # on fee38901ff7 the executor holds the mutex here
+        in_transaction.wait(1) # on fa97e1c4ddc the executor holds the mutex here
       end
       original.call(intent)
     end
@@ -192,7 +209,7 @@ class LoadAsyncPinnedDesignTest < ActiveRecord::TestCase
     assert_equal [[1]], rows
   end
 
-  # A control, which passes on fee38901ff7 too: the new order of the locks
+  # A control, which passes on fa97e1c4ddc too: the new order of the locks
   # leaves a checkout and a query of another thread of the test as they were.
   test "design 3: another thread of the test checks the connection out and queries while the executor runs" do
     main = @main
