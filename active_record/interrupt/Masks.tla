@@ -1,9 +1,9 @@
 ------------------------------- MODULE Masks --------------------------------
 (* The interrupt model at the granularity of Thread.handle_interrupt, rails/rails
-   7e7389cdaaad. Refine the calls of Interrupt.tla without crossing every step
-   of the server with every instruction of synchronize. Start with a live
-   socket. A block may fail synchronously. Each thread can receive
-   one Thread#raise; the sender and the delivery are separate steps. *)
+   ca1c06298ac. Replay #60644, #60654 and #60674, refining the calls of
+   Interrupt.tla without crossing the server with every lock and mask step.
+   Start with a live socket. A block may fail synchronously. Each thread
+   can receive one Thread#raise; the sender and delivery are separate steps. *)
 EXTENDS Naturals, Sequences
 CONSTANTS Paths, Locks, Fix60644, Fix60654, FixKeep, FixWith
 VARIABLES path, lock, th, inside, mutex, owner, count, removed, connected

@@ -17,8 +17,9 @@
    had at 6ad658931228 and left out. README.md maps actions to methods.
    Masks.tla checks the assumption of Interrupt and Deferred below: a
    synchronize inside throw_away! respects the enclosing :never. It replays
-   #60644 and #60654 and checks the owner marker and the monitor separately
-   from the server. No lock steps or application masks in this graph.
+   #60644, #60654 and #60674 separately from the server. This graph keeps
+   the reconnect cleanup before #60674; it has no lock steps or application
+   masks.
 
    Pool.tla has no adapter and Adapter.tla has one thread and no server, so
    neither can say "the server still runs it". This module has a little of

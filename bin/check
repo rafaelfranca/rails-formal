@@ -180,7 +180,7 @@ check active_record/adapter Adapter deadlock_60608_restores         violation No
 check active_record/adapter Adapter deadlock_60608_restores_aborted violation AbortedIsRolledBack
 
 # checked once for their size, not here (see active_record/interrupt/README.md): main_four_interrupts, pool_main, pool_stalled_fixed, stalled_main, main_three_interrupts, main_four_interrupts_clean
-# rails/rails 7e7389cdaaad: the masks around a connection's lock and the work inside it
+# rails/rails ca1c06298ac: the masks around a connection's lock and the work inside it
 check active_record/interrupt Masks masks                                       pass
 check active_record/interrupt Masks monitor_wait                                pass
 # replays: before rails/rails#60644 on the owner's check, and #60654 on ThreadMonitor
@@ -189,18 +189,16 @@ check active_record/interrupt Masks before_60644_leak                           
 check active_record/interrupt Masks before_60654                                violation MaskNotWeakened
 check active_record/interrupt Masks before_60654_leak                           violation NoLeakedSocket
 check active_record/interrupt Masks before_60654_wait                           pass
+# replays: before rails/rails#60674, reconnect! and the cache pool override the caller's mask
+check active_record/interrupt Masks before_60674_reconnect                      violation MaskNotWeakened
+check active_record/interrupt Masks before_60674_cache                          violation MaskNotWeakened
 # no fallback in the ensure; a gap after entering; an interruptible wait
 check active_record/interrupt Masks owner_bare                                  violation InsideCleared
 check active_record/interrupt Masks monitor_bare                                violation MonitorExited
 check active_record/interrupt Masks monitor_late                                violation MonitorExited
 check active_record/interrupt Masks monitor_interruptible                       pass
 check active_record/interrupt Masks monitor_blocking                            violation MaskNotWeakened
-# open: an application's own :never around reconnect! or the cache's pool
-check active_record/interrupt Masks guarded_reconnect                           violation MaskNotWeakened
-check active_record/interrupt Masks guarded_cache                               violation MaskNotWeakened
-# inherit the caller's mask; omit the fallback, move a flag, or mask the whole block
-check active_record/interrupt Masks inherit_reconnect                           pass
-check active_record/interrupt Masks inherit_cache                               pass
+# omit the fallback, move a flag, or mask the whole block
 check active_record/interrupt Masks reconnect_bare                              violation TransactionsRestored
 check active_record/interrupt Masks reconnect_slow                              violation Prompt
 check active_record/interrupt Masks cache_bare                                  violation CacheReturned

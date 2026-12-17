@@ -2,8 +2,9 @@
 
 # Copy with postgresql_helper.rb into activerecord/test/cases/, then:
 #   PGDATABASE=activerecord_unittest bin/test test/cases/interrupt_mask_test.rb
-# The first two assert #60644 and #60654 respectively. The two outer-mask
-# tests fail on 7e7389cdaaad; their unmasked counterparts must keep passing.
+# The throw-away tests replay #60644 and #60654. The outer-mask tests replay
+# #60674: they pass on ca1c06298ac and fail on 3b1392186d0; the unmasked tests
+# pass on both.
 require_relative "postgresql_helper"
 require "active_support/connection_pool"
 
