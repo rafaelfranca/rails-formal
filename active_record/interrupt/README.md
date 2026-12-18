@@ -29,6 +29,9 @@ The models follow the Rails main branch, not release branches. Rails 8.1 has the
 | A checkout waits behind a `preconnect` that the server does not answer, and raises ([#58990](https://github.com/rails/rails/issues/58990)) | `before_59172`, `before_59172_raises` | fixed: the wait stays, bounded, and no longer raises (`stalled_main`, `stalled_main_waits`) | [#59172](https://github.com/rails/rails/pull/59172) | `stalled_server_test.rb` |
 | A lock overrides the mask of `throw_away!` and the removed connection stays open | `before_60644`, `before_60654` and their `_leak` variants | fixed | #60644 (owner check), #60654 (thread monitor) | `interrupt_mask_test.rb` |
 | A reconnect or the cache pool overrides an application's `:never` | `before_60674_reconnect`, `before_60674_cache` | fixed | #60674 | `interrupt_mask_test.rb` |
+| An interrupt once `disconnect!` in `abandon_connection` replaced the transactions: the next write autocommits past the outer `ActiveRecord::Rollback` | `abandon_head`, `abandon_head_write` | on #59822's head, `218cc3ff974`; fixed by `211bd692f8` (`abandon_ensure`) | byroot/rails#4 | `abandon_connection_test.rb` |
+| The same, with the interrupt at the `ensure`'s assignment, which Ruby 3.4 delivers only to a line hook | `abandon_gap`, `abandon_gap_write` | with `211bd692f8` | none without `handle_interrupt` | `abandon_connection_test.rb` |
+| An interrupt after `abandon!` and before the close: the outer rollback sends no `ROLLBACK`, and the transaction stays open on the connection | `abandon_live` | on the head and with `211bd692f8` | `abandon!` after the close (`abandon_late`), a design | `abandon_connection_test.rb` |
 
 ## The model
 
@@ -163,6 +166,23 @@ The socket is live until `close`. `NoLeakedSocket` checks that once `throw_away!
 
 `TransactionsRestored` requires the original manager when the call is over, and `@needs_reconnect` too if the yield failed. `CacheReturned` checks that the count stays between zero and two and is zero on leaving the outer call. `Prompt` checks that delivery is enabled **inside** the block for an unmasked caller. A pending interrupt takes the next step there, not after the call returns. This is not a bound in milliseconds, nor does it ask for interruptible checkout.
 
+### `abandon_connection` (`Abandon.tla`)
+
+[rails/rails#59822](https://github.com/rails/rails/pull/59822), Executor Deadlines, adds `AbstractAdapter#abandon_connection`, which a statement past its deadline calls from `check_deadline!`, the retry backoff, `downgrade_connection_after_error`, Trilogy's `active?` and the `rescue DeadlineExceededError` of `rollback_transaction`. Inside the adapter lock it invalidates the outermost transaction (`abandon!`), keeps `@transaction_manager`, calls `disconnect!`, which installs an empty `TransactionManager` before the concrete adapter closes the connection, and writes the kept manager back. On the head, `218cc3ff974`, that write is the next statement; with byroot/rails#4's `211bd692f8` it is the `ensure` of a `begin` around `disconnect!`.
+
+`Abandon.tla` extends `Masks.tla`: its stack, its delivery of one `Thread#raise` and both adapter locks, whose cleanup runs as there. The thread is inside `within_new_transaction`, which holds the lock, with a materialized transaction. An optional caller's `Object => :never` encloses the statement only, so the application rescues the interrupt inside the transaction, writes, and raises `ActiveRecord::Rollback`. The steps are those of Ruby: the three of `abandon!`, the read of `@transaction_manager`, each assignment of `AbstractAdapter#disconnect!` (the new manager is one), the close and `@raw_connection = nil`, and the write back. SQLite's `disconnect!` takes the lock only in `super`; the PostgreSQL and MySQL ones reenter it around `super` and the close.
+
+What the write after the rescue does is decided by what is left. An invalidated manager raises `DeadlineExceededError`. Any original manager on a closed connection refuses to reconnect: the abandoned statement dirtied the transaction (`perform_sync_attempt`'s `rescue Exception`), so `restorable?` is false. An open connection runs the write inside the old `BEGIN`. Only the empty manager on a closed connection reconnects and autocommits.
+
+| Property | Says |
+|---|---|
+| `ManagerRestored` | once `abandon_connection` is off the stack, however it left, `@transaction_manager` is the one it read |
+| `NoWriteEscapesRollback` | the write after the rescue raises or is inside the transaction; it never autocommits |
+| `RollbackEndsTransaction` | once the block has rolled back, the connection has no transaction open |
+| `MaskNotWeakened`, `Delivered`, `InsideCleared`, `MonitorExited` | as in `Masks.tla` |
+
+`Restores` is the shape: `head`, `ensure` (`211bd692f8`), `fallback` (that, with a `rescue Exception` that writes again and re-raises, as #60674's) and `late` (`211bd692f8` with `abandon!` after the `ensure`, a design). `Paths` is where it is called from: a statement on SQLite or on an adapter whose `disconnect!` takes the lock, the rescue of `rollback_transaction` (whose interrupt leaves no block to write and goes to #60594's `throw_away!`), and a savepoint's rollback. `TraceLine` allows delivery at the write back. On Ruby 3.4.13 the `ensure` is `getlocal`, `setinstancevariable`, neither of which checks for interrupts; a `TracePoint(:line)` at that line does, and so does a debugger. `abandon_connection_test.rb` uses one.
+
 ### Switches
 
 | Switch | Ruby |
@@ -248,6 +268,22 @@ One `Thread#raise` at most per thread. The waits have two threads, the rest one 
 | `reconnect_bare`, `cache_bare` | no fallback on an interrupt as cleanup starts: `TransactionsRestored` and `CacheReturned` violated in 12 and 10 states |
 | `cache_late`, `cache_double` | drop the checkout mask before setting the flag, or leave the flag set through checkin: `CacheReturned` violated in 6 and 17 states |
 | `reconnect_slow`, `cache_slow` | leave the whole block masked: `Prompt` violated in 9 and 6 states |
+
+### `abandon_connection` (`Abandon.tla`)
+
+Every path and both locks, one interrupt. Checked with TLC and manyan, with the same results.
+
+| Configuration | Result |
+|---|---|
+| `abandon_head`, `abandon_head_write` | `218cc3ff974`, no caller's mask: `ManagerRestored` violated in 26 states, `NoWriteEscapesRollback` in 41 |
+| `abandon_masked` | the head and `211bd692f8` inside the caller's `:never`, with a line hook: every property holds, 1,948 states |
+| `abandon_ensure` | `211bd692f8`, with and without the caller's mask, no line hook: `ManagerRestored`, `NoWriteEscapesRollback` and the lock properties hold, 2,843 states |
+| `abandon_gap`, `abandon_gap_write` | `211bd692f8` with a line hook at the write back: `ManagerRestored` violated in 40 states, `NoWriteEscapesRollback` in 43 |
+| `abandon_fallback` | the `rescue Exception` fallback with a line hook, and both masks: those properties hold, 2,899 states. One interrupt only: a second in the rescue has the same gap |
+| `abandon_live` | `211bd692f8`: `RollbackEndsTransaction` violated in 17 states |
+| `abandon_late` | `abandon!` after the `ensure`, both masks, no line hook: every property, `RollbackEndsTransaction` included, holds, 2,843 states |
+
+A mutation of `abandon_ensure` that writes the empty manager back violates `ManagerRestored`.
 
 ### Server checks (`7e7389cdaaad`)
 
@@ -1367,6 +1403,75 @@ sequenceDiagram
 
 ## Open findings
 
+### #59822: an interrupt in `abandon_connection`
+
+[#59822](https://github.com/rails/rails/pull/59822) is open; its head is `218cc3ff974`. byroot/rails#4, stacked on it, has `211bd692f8`, which moves the write back of the transactions into an `ensure`.
+
+**On the head** (`abandon_head`, `abandon_head_write`), an interrupt from another thread once `disconnect!` installed its empty `TransactionManager` skips the write back. A block that rescues it inside `transaction do` sees `open_transactions == 0`, and its next write reconnects and commits on its own. The outer `ActiveRecord::Rollback` rolls back nothing. Inside a caller's `Object => :never` it does not happen (`abandon_masked`): the interrupt waits until the block has rolled back.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant S as another thread
+  participant T as application thread<br/>transaction do
+  participant A as SQLite3Adapter<br/>abandon_connection
+  participant DB as SQLite database
+  Note over T,A: holds @lock. A materialized transaction, a statement past its deadline
+  T->>A: check_deadline!: abandon_connection(error)
+  A->>A: transaction_manager.abandon!(error)
+  A->>A: transactions = @transaction_manager
+  A->>A: disconnect!: reset_transaction,<br/>@transaction_manager = TransactionManager.new
+  A->>DB: @raw_connection.close: SQLite rolls back
+  S->>T: Thread#raise
+  alt before 211bd692f8
+    rect rgb(255, 225, 225)
+      A--xA: @transaction_manager = transactions never runs
+      T->>T: rescue the interrupt: open_transactions is 0
+      T->>DB: INSERT: verify! reconnects, autocommits
+      Note over T,DB: ✗ ManagerRestored, ✗ NoWriteEscapesRollback
+    end
+    T->>T: raise ActiveRecord::Rollback: nothing to roll back
+  else since 211bd692f8
+    A->>A: ensure: @transaction_manager = transactions
+    T->>T: rescue the interrupt: open_transactions is 1
+    T->>A: INSERT: raise_if_aborted raises DeadlineExceededError
+    T->>T: raise ActiveRecord::Rollback
+  end
+```
+
+**The `ensure`'s own window** (`abandon_gap`, `abandon_gap_write`). On Ruby 3.4.13 the `ensure` compiles to `getlocal` and `setinstancevariable`, and neither checks for pending interrupts, so ordinary MRI delivers nothing between the start of the `ensure` and the write. A `TracePoint(:line)` at that line does deliver there, as `abandon_connection_test.rb` shows, and so would a debugger or any VM that checks at line boundaries. Then the head's failure is back. A `rescue Exception` that writes again and re-raises, as in #60674, closes that for one interrupt (`abandon_fallback`). A second interrupt in the rescue has the same gap: only `handle_interrupt` closes it. #60674's `ensure` was different: it called methods, which do check.
+
+**Before the close** (`abandon_live`), on the head and with `211bd692f8`. `abandon!` invalidates the transaction before `disconnect!`. An interrupt between the two, once `abandon!` has returned, keeps the original manager and the open connection. The next write raises, as it should. But `RealTransaction#rollback` sends no `ROLLBACK` for an invalidated transaction, so after `ActiveRecord::Rollback` the connection still has its transaction open, with the first write in it, and `open_transactions` is 0: the next `transaction do` on that connection runs inside it. No write escapes; the transaction is left open until something closes or verifies the connection.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant S as another thread
+  participant T as application thread<br/>transaction do
+  participant A as SQLite3Adapter<br/>abandon_connection
+  participant DB as SQLite database
+  Note over T,A: holds @lock. BEGIN and a first INSERT sent
+  T->>A: check_deadline!: abandon_connection(error)
+  alt 211bd692f8
+    A->>A: transaction_manager.abandon!(error): invalidated
+    S->>T: Thread#raise, before disconnect!
+    T->>T: rescue the interrupt. INSERT raises DeadlineExceededError
+    T->>T: raise ActiveRecord::Rollback: invalidated, no ROLLBACK sent
+    rect rgb(255, 225, 225)
+      Note over T,DB: ✗ RollbackEndsTransaction: the transaction stays open,<br/>open_transactions is 0
+    end
+  else abandon! after the ensure (abandon_late)
+    A->>A: transactions = @transaction_manager
+    S->>T: Thread#raise, before disconnect!
+    T->>T: rescue the interrupt. INSERT runs in the transaction
+    T->>DB: raise ActiveRecord::Rollback: ROLLBACK
+  end
+```
+
+Moving `abandon!` after the `ensure` (`abandon_late`) holds every property with both masks. When the interrupt arrives after the close the transactions are not invalidated: the next write raises `ConnectionNotEstablished`, since the dirty transaction cannot be restored, rather than `DeadlineExceededError`. Applied to `211bd692f8` in a clone, the test of the window before the close passes; the replay of the head then errors with that `ConnectionNotEstablished`, which it does not rescue.
+
+**`verify!` (`b1dd83a924`)** raises `raise_if_aborted` before `reconnect!` when the connection is closed, so an abandoned connection raises `DeadlineExceededError` rather than the `ConnectionFailed` of `reconnect!`'s `restorable?` check. That check is the same as before, and runs only for an aborted transaction, which it refuses anyway. The `return if @needs_reconnect` of #60673 and the raises of #60658 after verification are where they were. Read, not modelled: neither model has deadlines. The PostgreSQL trigger commit, `db5b9b21a8`, has no interleaving and is out of scope.
+
 ### Each reconnect leaves the abandoned statement running
 
 `main_backends`, `main_orphan_lock`: `reconnect` is `PG::Connection#reset`, which closes the socket and leaves the statement running. That is one orphaned backend for each timeout, whose lock the next statement waits for, and whose write lands after a later one.
@@ -1517,11 +1622,13 @@ Rails' own tests were run on PostgreSQL, with Rails' own test helper and the gem
 
 With the two changes that became #60594 and #60598 on `d02ce181e085`, Rails' own tests were run once more, the same way: the files above, with `transaction_instrumentation_test.rb`, `query_cache_test.rb` and `fixtures_test.rb`. They pass. They were not run again on the merges.
 
+`abandon_connection_test.rb` runs on SQLite, with the stand-in for `cases/helper`. Its first two tests replay the head: the unmasked one fails three times out of three on `218cc3ff974`, with the row written, and passes three times on `211bd692f8`; the masked one passes on both. Its last two are open, and fail on both: an interrupt from another thread at the line of the write back, and one as `abandon!` returns, which leaves SQLite's `transaction_active?` true after the rollback. On `211bd692f8`, `interrupt_mask_test.rb`, `interrupted_transaction_test.rb` and Rails' own `adapter_test.rb` on SQLite pass (117 runs, 1,821 assertions, 19 skips).
+
 `ractor_connection_handling_test.rb` runs nothing on Ruby 3.4, so the proxy adapter of the Ractor handler was not run. #60564 does not cover it: its `throw_away!` marks the proxy and not the connection behind it.
 
 ## Not modelled
 
-`Masks.tla` checks one `Thread#raise` per thread, not a second inside the fallback rescue, a kill (`Exception` does not mask it), or a synchronous failure of cleanup. It takes delivery at the first permitted model step, not at a particular VM instruction. No handoff between testing and clearing `@inside`, no non-owner, pin changes, actual wait queue, adapter work during the wait, or timing guarantee. The reconnect check follows one restore subscriber through lock reentry and return or failure, not the SQL, callbacks of its own, transaction outcome or retries (see the [adapter model](../adapter/README.md)). The cache check follows a lease count through two nested calls, not pool contention, factory or shutdown callbacks, a fork, or a client that changes its own interrupt mask. Like #60654 it assumes the fallback can install its mask first. The two waiting threads use the monitor, not the owner check. The bulk path is a replacement checkin without errors, not a model of `ActiveSupport.error_reporter`. `Interrupt.tla` checks multiple interrupts and kills but treats the merged locks as transparent and has no application masks. Its reconnect cleanup is still #60562's `rescue`, not #60674's `ensure`, which also runs on a kill. Neither graph checks the new reconnect cleanup with a kill or a second interrupt. The following limits are of the server model:
+`Abandon.tla` has one transaction level that the deadline abandons, the outer one, one interrupt and one write after it; not the retry and backoff paths before the call, Trilogy's `active?`, the async executor, a kill, or `verify!`. `Masks.tla` checks one `Thread#raise` per thread, not a second inside the fallback rescue, a kill (`Exception` does not mask it), or a synchronous failure of cleanup. It takes delivery at the first permitted model step, not at a particular VM instruction. No handoff between testing and clearing `@inside`, no non-owner, pin changes, actual wait queue, adapter work during the wait, or timing guarantee. The reconnect check follows one restore subscriber through lock reentry and return or failure, not the SQL, callbacks of its own, transaction outcome or retries (see the [adapter model](../adapter/README.md)). The cache check follows a lease count through two nested calls, not pool contention, factory or shutdown callbacks, a fork, or a client that changes its own interrupt mask. Like #60654 it assumes the fallback can install its mask first. The two waiting threads use the monitor, not the owner check. The bulk path is a replacement checkin without errors, not a model of `ActiveSupport.error_reporter`. `Interrupt.tla` checks multiple interrupts and kills but treats the merged locks as transparent and has no application masks. Its reconnect cleanup is still #60562's `rescue`, not #60674's `ensure`, which also runs on a kill. Neither graph checks the new reconnect cleanup with a kill or a second interrupt. The following limits are of the server model:
 
 - how long a cancel with a deadline waits: it gives up or it does not;
 - a cancel that arrives once the statement has ended;

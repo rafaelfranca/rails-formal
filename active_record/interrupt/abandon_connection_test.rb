@@ -2,7 +2,11 @@
 
 # Copy into activerecord/test/cases/ and run:
 #   bin/test -a sqlite3 test/cases/abandon_connection_test.rb
-# The unmasked test fails on 218cc3ff974 and passes on 211bd692f8.
+# The first two replay the interrupt once disconnect! returned: the unmasked
+# one fails on 218cc3ff974 and passes on 211bd692f8. The last two are open:
+# they assert what should hold and fail on both. One has an interrupt from
+# another thread at the ensure's assignment, the other as abandon! returns,
+# before disconnect! closes the connection.
 require "cases/helper"
 require "active_record/connection_adapters/sqlite3_adapter"
 require "tmpdir"
@@ -20,7 +24,69 @@ class AbandonConnectionTest < ActiveRecord::TestCase
     assert_abandoned_transaction(masked: true)
   end
 
+  def test_an_interrupt_at_the_ensure_assignment_keeps_the_abandoned_transactions
+    with_connection do |connection, database|
+      target = Thread.current
+      trace = TracePoint.new(:line) do |tp|
+        next unless tp.method_id == :abandon_connection &&
+          File.readlines(tp.path)[tp.lineno - 1].include?("@transaction_manager = transactions")
+        trace.disable
+        Thread.new { target.raise(Interrupted) }.join
+      end
+      rescued_then_rollback(connection) { trace.enable(target_thread: target) { execute_past_deadline(connection, hook: false) } }
+
+      assert_equal 0, count(database), "the write after the rescue escaped the transaction's rollback"
+    end
+  end
+
+  def test_an_interrupt_before_the_close_leaves_no_transaction_open
+    with_connection do |connection, database|
+      target = Thread.current
+      manager = connection.transaction_manager
+      manager.define_singleton_method(:abandon!) do |error|
+        super(error)
+        singleton_class.remove_method(:abandon!)
+        Thread.new { target.raise(Interrupted) }.join
+      end
+      rescued_then_rollback(connection) { execute_past_deadline(connection, hook: false) }
+
+      assert_equal 0, connection.open_transactions
+      assert_not connection.raw_connection.transaction_active?,
+        "the outer rollback left the server's transaction open"
+    end
+  end
+
   private
+    def with_connection
+      Dir.mktmpdir do |directory|
+        database = File.join(directory, "abandon.sqlite3")
+        connection = ActiveRecord::ConnectionAdapters::SQLite3Adapter.new(database: database)
+        connection.execute("CREATE TABLE writes (id INTEGER NOT NULL)")
+        yield connection, database
+      ensure
+        connection&.disconnect!
+      end
+    end
+
+    def rescued_then_rollback(connection)
+      connection.transaction do
+        connection.execute("INSERT INTO writes VALUES (1)")
+        begin
+          yield
+        rescue Interrupted, ActiveRecord::DeadlineExceededError
+        end
+        begin
+          connection.execute("INSERT INTO writes VALUES (2)")
+        rescue ActiveRecord::DeadlineExceededError
+        end
+        raise ActiveRecord::Rollback
+      end
+    end
+
+    def count(database)
+      SQLite3::Database.new(database, readonly: true) { |reader| reader.get_first_value("SELECT COUNT(*) FROM writes") }
+    end
+
     def assert_abandoned_transaction(masked:)
       Dir.mktmpdir do |directory|
         # Reconnecting must see the same table, not a fresh in-memory database.
@@ -83,12 +149,12 @@ class AbandonConnectionTest < ActiveRecord::TestCase
       end
     end
 
-    def execute_past_deadline(connection)
+    def execute_past_deadline(connection, hook: true)
       deadline = ActiveSupport::Deadline.new(60)
       target = Thread.current
       ActiveSupport.with_deadline(deadline) do
         deadline.close
-        connection.define_singleton_method(:disconnect!) do
+        hook && connection.define_singleton_method(:disconnect!) do
           super()
           # The raw connection is now closed and the manager has been replaced.
           singleton_class.remove_method(:disconnect!)
