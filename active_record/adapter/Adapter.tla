@@ -1,7 +1,7 @@
 ------------------------------ MODULE Adapter ------------------------------
 (* Queries, verify! and reconnect! of
    ActiveRecord::ConnectionAdapters::AbstractAdapter with its
-   TransactionManager, as of rails/rails 0f7a4a12049b. One thread, so there
+   TransactionManager, as of rails/rails e677d4263aa. One thread, so there
    are no interleavings: what is explored is which round trip to the server
    fails. One step of the model is one round trip (a query, a ping, a
    connect) with the Ruby around it. README.md maps actions to methods.
@@ -578,10 +578,12 @@ Materialized(m, o, ev, next) ==
     ELSE /\ tms' = [tms EXCEPT ![m].txs[o].mat = TRUE, ![m].txs[o].pending = FALSE]
          /\ Notify(ev, next) /\ UNCHANGED exc
 
-MDone ==
+MDoneFor(event) ==
   /\ At("mat", "done")
-  /\ Materialized(Top.tm, Owner(Top.tm, Top.i), "start", [Top EXCEPT !.pc = "loop", !.i = @ + 1])
+  /\ Materialized(Top.tm, Owner(Top.tm, Top.i), event, [Top EXCEPT !.pc = "loop", !.i = @ + 1])
   /\ UNCHANGED <<result, ad, cur, srv, app, env, history>>
+
+MDone == MDoneFor("start")
 
 MRescue ==
   /\ Raised({"mat"})
@@ -719,11 +721,13 @@ RLoop ==
              /\ UNCHANGED exc
   /\ UNCHANGED <<result, ad, cur, srv, app, env, history>>
 
-RDone ==
+RDoneFor(event) ==
   /\ At("reconnect", "rdone")
-  /\ Materialized(Top.old, Top.i, "restore", IF ResendsAfter(Top.old, Top.i) THEN [Top EXCEPT !.pc = "rsp"]
+  /\ Materialized(Top.old, Top.i, event, IF ResendsAfter(Top.old, Top.i) THEN [Top EXCEPT !.pc = "rsp"]
                                   ELSE [Top EXCEPT !.pc = "rloop", !.i = @ + 1])
   /\ UNCHANGED <<result, ad, cur, srv, app, env, history>>
+
+RDone == RDoneFor("restore")
 
 \* a design: restore! sends the SAVEPOINT of the application again, and
 \* nothing else, so it neither materializes nor dirties

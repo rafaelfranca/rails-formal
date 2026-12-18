@@ -19,9 +19,9 @@ Each of those READMEs has diagrams of the Ruby the model stands for: the threads
 |---|---|---|
 | [`active_record/pinned_lease`](active_record/pinned_lease/README.md) | the lease and pin protocol of `ConnectionPool`, as transactional system tests use it | `442cd549ef8`, where its Ruby test was run |
 | [`active_record/pool`](active_record/pool/README.md) | checkout, checkin, the reaper and the group operations of `ConnectionPool` | `0d690b5060c6` |
-| [`active_record/adapter`](active_record/adapter/README.md) | queries, `verify!` and `reconnect!` of `AbstractAdapter`, with the `TransactionManager` | `d3b65de9600` |
+| [`active_record/adapter`](active_record/adapter/README.md) | queries, `verify!` and `reconnect!` of `AbstractAdapter`, with the `TransactionManager` | `e677d4263aa` |
 | [`active_record/interrupt`](active_record/interrupt/README.md) | abandoned queries, the server's backends and interrupt masks in the adapter, its locks and the cache pool | `7e7389cdaaad` (server), `ca1c06298ac` (masks) |
-| [`active_record/load_async`](active_record/load_async/README.md) | a query scheduled with `load_async`: `QueryIntent`, the executor thread and the reader | `3b1392186d0` |
+| [`active_record/load_async`](active_record/load_async/README.md) | a query scheduled with `load_async`: `QueryIntent`, the executor thread and the reader | `e677d4263aa` |
 | [`active_support/parallelization`](active_support/parallelization/README.md) | the shutdown of the process executor of parallel tests | `e98e4d81f5f6` |
 | [`action_cable/pubsub`](action_cable/pubsub/README.md) | the Redis, PostgreSQL and async subscription adapters, and the confirmation of a stream | `6b44454ea38` |
 | [`action_cable/client`](action_cable/client/README.md) | the subscriptions of the JavaScript client, and the commands of one connection on the server | `bf2834b342d` |
@@ -95,6 +95,8 @@ The Ruby tests next to each model run against the real Rails code, at the commit
 - The test of a **fixed** finding asserts the fixed behaviour: it fails on the parent commit of the fix, and passes on the commit the model is pinned to.
 - The test of an **open** finding says in its header what it asserts. Those of the pool, of `load_async` (`reader_touches_test.rb`) and of parallel tests assert the hazard, so they pass while it exists. Those of `active_record/interrupt` assert what should hold, so they fail while it exists.
 
+The adapter also has two [PostgreSQL sequences](active_record/adapter/README.md#two-postgresql-sequences-not-interleaving-findings) checked for #60684. They assert the intended behaviour, not the hazard.
+
 ### In a rails/rails checkout
 
 Each test's header says how: copy it into the framework's test directory and use `bin/test`, with Rails' bundle.
@@ -132,7 +134,7 @@ Some tests need a server or an application:
 | Tests | Need |
 |---|---|
 | those that read `REDIS_URL`, such as `listener_redis_test.rb` | a Redis server that nothing else uses, for example `REDIS_URL=redis://127.0.0.1:6379/1` |
-| those that read `PGDATABASE`: `postgresql_shutdown_test.rb` and the tests of `active_record/interrupt` | a PostgreSQL server, the `pg` gem and `-I ../activerecord/lib`. They connect with libpq's environment (`PGHOST`, `PGUSER`), for example `PGDATABASE=activerecord_unittest` |
+| those that read `PGDATABASE`: `postgresql_shutdown_test.rb`, `timezone_reconnect_test.rb`, `configure_subscriber_test.rb` and the tests of `active_record/interrupt` | a PostgreSQL server, the `pg` gem and `-I ../activerecord/lib`. They connect with libpq's environment (`PGHOST`, `PGUSER`), for example `PGDATABASE=activerecord_unittest` |
 | `live_system_test.rb` and `streaming_across_teardown_test.rb` of `active_record/pinned_lease` | a Rails application, Capybara, a browser and Rails' test models: run them as their headers say |
 
 ## Reading a model's README

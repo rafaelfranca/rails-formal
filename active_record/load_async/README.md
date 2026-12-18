@@ -1,6 +1,6 @@
 # `active_record/load_async`
 
-A query scheduled with `load_async`: `ActiveRecord::ConnectionAdapters::QueryIntent` as of rails/rails `3b1392186d0`, with the parts of `AbstractAdapter`, `ConnectionPool`, `AsynchronousQueriesTracker::Session` and `FutureResult` it calls. One thread schedules the query and reads it, a thread of the pool's executor runs it on a connection of its own, and a third thread may check that connection out once the executor is done with it. In a transactional test the third thread is another thread of the test, which checks the pinned connection out and sends a query on it.
+A query scheduled with `load_async`: `ActiveRecord::ConnectionAdapters::QueryIntent` as of rails/rails `e677d4263aa`, with the parts of `AbstractAdapter`, `ConnectionPool`, `AsynchronousQueriesTracker::Session` and `FutureResult` it calls. One thread schedules the query and reads it, a thread of the pool's executor runs it on a connection of its own, and a third thread may check that connection out once the executor is done with it. In a transactional test the third thread is another thread of the test, which checks the pinned connection out and sends a query on it.
 
 The checkout queue and the reaper are in [`active_record/pool`](../pool/README.md), and what a query does to a transaction and to its retries in [`active_record/adapter`](../adapter/README.md).
 
@@ -24,7 +24,7 @@ Two more were bugs that need no interleaving. The model has a configuration for 
 | The executor's connection was not ready: the reader sent the query itself and got `FinalizedError`, not the connection's error | none: `before_60652_reader_fails_first` is the same state, reached from the reader's side | fixed by [#60652](https://github.com/rails/rails/pull/60652) | `failed_before_send_test.rb` |
 | `FutureResult#cancel` cancelled nothing: the executor still sent the query, and the reader got its rows | `before_60648` | fixed by [#60648](https://github.com/rails/rails/pull/60648), formerly design 2 | `cancel_test.rb` |
 
-Every fix the model checked as a design has merged as it was checked, line for line. Nothing of this model is a design any more.
+The fixes above merged as checked. The separate `lazy_fixture` configuration checks an open pull request.
 
 ## The model
 
@@ -89,6 +89,32 @@ sequenceDiagram
 ```
 
 A failed query differs in one place: `deliver_failure` does not finish the log, so the executor finishes it after `cast_before_release`, with the mutex (#60652). The reader's `ensure_result` calls `finish_log` too, and finds it finished.
+
+**The first query of a transactional test,** with [#60684](https://github.com/rails/rails/pull/60684) (`22a2a9ebee9`). `TestFixtures` begins a non-joinable transaction without sending its `BEGIN`. The reader has the lease. After posting it sends a query of its own, not the scheduled one. Either query may run first.
+
+```mermaid
+sequenceDiagram
+  participant R as reader
+  participant E as executor thread
+  participant C as pinned connection
+  participant S as server
+  R->>E: schedule_query
+  R->>C: materialize_transactions reads the lazy flag
+  E->>C: checkout under connection lock, then pool monitor
+  E->>C: execute_or_skip takes connection lock, then try_lock
+  Note over E: holds session read lock, connection lock and intent mutex
+  E->>C: materialize_transactions reenters lock
+  C->>S: BEGIN without notifications
+  C->>C: mark materialized, clear lazy flag
+  E->>C: start_intent_log, reenter lock, materialize again
+  E->>S: scheduled SELECT
+  E->>C: release mutex and connection lock
+  R->>C: take connection lock, see materialized, skip BEGIN
+  R->>C: start_intent_log, take lock, materialize again
+  R->>S: foreground query
+```
+
+`LazySpec` turns on this path (`InitWith(TRUE)`). `Materialize` reads `@has_unmaterialized_transactions`, takes the monitor and checks `@materializing_transactions` and then `materialized?` there. `RqMaterialize` repeats the check in `ensure_connection_ready`. `RForeground` shares those steps but not the scheduled intent's mutex or result. The fixture moves from lazy through silenced `BEGIN` to materialized, as in the [adapter model](../adapter/README.md). This check needs neither reconnect nor an exception in `BEGIN`. The adapter check has both.
 
 **The intent,** which is what most properties talk about. `pending?` is `!@raw_result_available && @session.active?`.
 
@@ -186,11 +212,11 @@ On a pinned connection every thread borrows the connection of the test's thread,
 
 ## Configurations
 
-Every configuration has the reader, the executor, the third thread and two connections, or one when it is pinned. "Holds, 1,340 states" is the number of distinct states TLC visits, and "violated in 39 states" the length of the trace it reports.
+Except for `lazy_fixture`, every configuration has the reader, the executor, the third thread and two connections, or one when it is pinned. "Holds, 1,340 states" is the number of distinct states TLC visits, and "violated in 39 states" the length of the trace it reports.
 
 ### Current main
 
-Each checks every property but `TouchedByOwner`, with both liveness properties, unless the table says otherwise: `UsedByOwner`, `SettledByOwner`, `RetriedByOwner`, `NoFinalizedError`, `DeliveredOnce`, `AdapterNotNil`, `RetriesSpent`, `OneEvent`, `EventReachesSubscribers`, `CanceledNeverSent`, `NoLockCycle`, `NotInTransaction`, `NothingLeased`, `SessionQuiet`, `ReaderReturns` and `AllReturn`. They are the 21 shapes in which the fixes were checked as designs, and six more in which another thread may end the session at any point.
+Each checks every main property but `TouchedByOwner`, with both liveness properties, unless the table says otherwise: `UsedByOwner`, `SettledByOwner`, `RetriedByOwner`, `NoFinalizedError`, `DeliveredOnce`, `AdapterNotNil`, `RetriesSpent`, `OneEvent`, `EventReachesSubscribers`, `CanceledNeverSent`, `NoLockCycle`, `NotInTransaction`, `NothingLeased`, `SessionQuiet`, `ReaderReturns` and `AllReturn`. They are the 21 shapes in which the fixes were checked as designs, and six more in which another thread may end the session at any point.
 
 | Configuration | What it allows | Result |
 |---|---|---|
@@ -223,6 +249,14 @@ Each checks every property but `TouchedByOwner`, with both liveness properties, 
 | `session_ends_raises_early` | the same, a first attempt that raises early, a retry | holds, 6,980 states |
 | `retry_raises_early` | the what-if below on the executor, a session that may end, a budget of two; without `RetriesSpent` | holds, 9,780 states |
 | `retry_raises_early_reader` | the what-if on either thread, no lease, a budget of two; without `RetriesSpent` | holds, 19,697 states |
+
+### Design: #60684
+
+| Configuration | What it allows | Result |
+|---|---|---|
+| `lazy_fixture` | the two threads of `pinned_in_transaction`, without a third; the reader sends an independent foreground query before it may read the future | holds, 4,263 states |
+
+The same properties, and `TestBeginOnce`: at most one `BEGIN`, exactly one before either query and at completion. Removing the `materialized?` check inside the lock violates it: the reader saw the lazy flag before the executor began the transaction.
 
 ### Open at the pin, and what #60652 leaves
 
@@ -277,7 +311,7 @@ sequenceDiagram
   end
 ```
 
-`handle_warnings` reads `ActiveRecord.db_warnings_action` and calls it for each warning; it sends nothing itself. What the property is for is the owner check of [#60621](https://github.com/rails/rails/pull/60621) (`0d690b5060c6`), which the pin has and the model does not. As merged, the check is the lock of a connection that is not pinned, `ConcurrentUseCheck#synchronize` (`abstract_adapter.rb` 324): it sees a use that takes the connection's `@lock`, and raises when the owner is inside that lock. Of the kinds below, `query` and `dirty` take the lock, and so does a `cast` that sends a query. `log`, `warnings`, `retry` and `config` do not, so the check does not see the reader's calls of those four: `reader_touches_test.rb` passes on the pin as it did before the check. The model marks each use of a connection with its kind, so that the check can be added as a switch over the same steps. With the fixes of #60652 and #60672, `warnings` is the one kind a thread that does not own the connection still does, in every configuration of main but one:
+`handle_warnings` reads `ActiveRecord.db_warnings_action` and calls it for each warning; it sends nothing itself. What the property is for is the owner check of [#60621](https://github.com/rails/rails/pull/60621) (`0d690b5060c6`), which the pin has and the model does not. As merged, the check is the lock of a connection that is not pinned, `ConcurrentUseCheck#synchronize` (`abstract_adapter.rb` 324): it sees a use that takes the connection's `@lock`, and raises when the owner is inside that lock. Of the kinds below, `query` and `dirty` take the lock, and so does a `cast` that sends a query. `log`, `warnings`, `retry` and `config` do not, so the check does not see the reader's calls of those four: `reader_touches_test.rb` passed on `3b1392186d0` as it did before the check. The model marks each use of a connection with its kind, so that the check can be added as a switch over the same steps. With the fixes of #60652 and #60672, `warnings` is the one kind a thread that does not own the connection still does, in every configuration of main but one:
 
 | Kind | Ruby | By a thread that does not own the connection |
 |---|---|---|
@@ -901,6 +935,8 @@ Between the pin before, `fa97e1c4ddc`, and `3b1392186d0`, `query_intent.rb` chan
 - `ConcurrentUseCheck#synchronize` (`abstract_adapter.rb` 324) masks interrupts only around its own `ensure` since [#60644](https://github.com/rails/rails/pull/60644) (`05c91b1d7f8`). The model has no interrupts and no check;
 - [#60658](https://github.com/rails/rails/pull/60658) (`0f7a4a12049`) adds `transaction_manager.raise_if_aborted` after `ensure_connection_ready` in `execute_intent` (`database_statements.rb` 762) and in `with_raw_connection`, and keeps the transactions of a reconnect whose restore a subscriber wrote in. Inside the connection's lock and before the query, it is one more way for an attempt to raise there, which the model has as `NotReadyOn`, and the rest is the adapter model's.
 
+From `3b1392186d0` to the pin, the intent, tracker, future and `execute_intent` are unchanged. The pool adds annotations, and the changes to restoration, transaction notifications and interrupt masks are outside these steps. #60684 changes fixture setup, transaction materialization, adapter silencing, the isolation hint, `execute_intent` and the Ractor proxy, not `QueryIntent` or checkout.
+
 ## The Ruby tests
 
 They run on SQLite with the stand-in for `cases/helper` and `load_async_helper.rb`, which wraps a method of the adapter for the length of a test and holds a query back from the executor. Each was run three times on each commit.
@@ -915,7 +951,7 @@ They run on SQLite with the stand-in for `cases/helper` and `load_async_helper.r
 | `session_ends_test.rb` | the fix of #60672: `Canceled`, and a control | `7e7389cdaaa`, two of three | `3b1392186d0` |
 | `reader_touches_test.rb` | the hazard: `handle_warnings` on a connection another thread holds | | passes on `3b1392186d0` while it exists |
 
-Each test fails on the first parent of its merge and passes on the merge: `fa4220e52bb9` for #60600, `fa97e1c4ddc` for #60648, `2aec7ea9288` for #60652, `5f68f62bd6e` for #60650 and `3b1392186d0` for #60672, and every test passes on the pin. `failed_before_send_test.rb` and `failed_query_event_test.rb` are both #60652's: the first is its design 1, the second its design 4.
+Each test fails on the first parent of its merge and passes on the merge: `fa4220e52bb9` for #60600, `fa97e1c4ddc` for #60648, `2aec7ea9288` for #60652, `5f68f62bd6e` for #60650 and `3b1392186d0` for #60672, and every test passed on `3b1392186d0`. `failed_before_send_test.rb` and `failed_query_event_test.rb` are both #60652's: the first is its design 1, the second its design 4.
 
 ## Not modelled
 
@@ -923,13 +959,14 @@ Each test fails on the first parent of its merge and passes on the merge: `fa422
 - more than one scheduled query, and so the order of the executor's queue, its threads, and two intents in one connection's `@unfinalized_intents`;
 - more than one reader of the same `FutureResult`, and a `Promise` on it;
 - a session that ends before `async_schedule!` has stored it: `current_session` raises without a session, and one that ended in between is the same to the intent as one that ends right after;
-- what a query does to a transaction (`mark_transaction_dirty`, `materialize_transactions`, `invalidate_transaction`) beyond who calls it, and the retry budget's deadline and reconnect, which are in [`Adapter.tla`](../adapter/README.md);
+- except for the first fixture `BEGIN` in `lazy_fixture`, what a query does to a transaction (`mark_transaction_dirty`, `materialize_transactions`, `invalidate_transaction`) beyond who calls it, and the retry budget's deadline and reconnect, which are in [`Adapter.tla`](../adapter/README.md);
 - `RangeError` in `run_query!`, and an error of `cast_before_release`, which is kept in `@cast_error`;
 - an error of `handle_warnings`, and warnings as more than a call on the connection;
 - an error of `finish_log` or `finish_intent_log` themselves;
 - the checkout as more than taking a connection nobody owns: the queue, the timeout, the reaper and `verify` on checkout are in [`Pool.tla`](../pool/README.md). The executor's checkout always finds a connection here;
-- the pinned connection as more than its lock and the pool's monitor around its checkout: `unpin_connection!`, a pin without `lock_thread`, `verify` on checkout, and a server thread of a system test as the reader;
+- beyond the first fixture `BEGIN`, the pinned connection as more than its lock and the pool's monitor around its checkout: `unpin_connection!`, a pin without `lock_thread`, `verify` on checkout, and a server thread of a system test as the reader;
 - the owner check of #60621, which the pin has: the uses of a connection are marked for it, and it is not a switch yet. A connection that is not pinned has `NullLock` in the model. What this page says of the check is from reading the pin and from the Ruby runs on it;
 - the session's read-write lock as more than readers and one writer that waits for them: `Concurrent::ReadWriteLock` lets a writer in before readers that arrive later;
+- a failing `BEGIN`, the isolation hint, nested transaction SQL, and subscriber calls in `lazy_fixture`;
 - fibers as the isolation level, and the proxy pool of the Ractor handler, which has its own executor;
 - `Relation#load_async` above `select_all(async: true)`: `Relation#reset`, `exec_queries` and the query cache.

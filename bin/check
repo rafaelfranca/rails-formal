@@ -114,6 +114,12 @@ check active_record/pool Pool before_60612_disconnect   violation PinnedDisconne
 check active_record/pool Pool before_60621              violation CheckNeverRaises
 check active_record/pool Pool before_60621_disconnect   violation CheckNeverRaises
 
+# rails/rails#60684: the pinned fixture and a waiter; a separate configuration SQL subscriber
+check active_record/adapter Fixture fixture_restore             pass
+check active_record/adapter Fixture fixture_nested              pass
+check active_record/adapter Fixture fixture_teardown            pass
+check active_record/adapter Fixture fixture_configure           violation RollbackErasesWrite
+
 # the code as it is
 check active_record/adapter Adapter main                        pass
 check active_record/adapter Adapter returns                     pass
@@ -306,6 +312,7 @@ check active_record/load_async LoadAsync main_cancel                         pas
 check active_record/load_async LoadAsync main_session_waits                  pass
 check active_record/load_async LoadAsync main_in_transaction                 pass
 check active_record/load_async LoadAsync pinned                              pass
+check active_record/load_async LoadAsync lazy_fixture                        pass
 check active_record/load_async LoadAsync pinned_in_transaction               pass
 check active_record/load_async LoadAsync pinned_caller_runs                  pass
 check active_record/load_async LoadAsync pinned_cancel                       pass
