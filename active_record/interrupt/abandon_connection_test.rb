@@ -69,12 +69,15 @@ class AbandonConnectionTest < ActiveRecord::TestCase
     end
 
     def rescued_then_rollback(connection)
+      interrupted = false
       connection.transaction do
         connection.execute("INSERT INTO writes VALUES (1)")
         begin
           yield
-        rescue Interrupted, ActiveRecord::DeadlineExceededError
+        rescue Interrupted
+          interrupted = true
         end
+        assert interrupted, "the interrupt did not arrive"
         begin
           connection.execute("INSERT INTO writes VALUES (2)")
         rescue ActiveRecord::DeadlineExceededError

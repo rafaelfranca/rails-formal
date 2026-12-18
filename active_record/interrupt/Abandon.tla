@@ -73,8 +73,8 @@ Caller ==
 \* manager of disconnect! lets a closed connection reconnect and autocommit:
 \* the original one, valid, raises when dirty (#60658) or restores its
 \* BEGIN when clean. A still-live socket executes inside the old BEGIN.
-\* The rollback sends nothing for an invalidated transaction, or with the
-\* empty manager, which has no transaction to roll back.
+\* within_new_transaction rolls back the stack of the manager it began on,
+\* whatever @transaction_manager is; it sends nothing when invalidated.
 Rescue(f) ==
   /\ IF f.pc = "body"
        THEN /\ write' = CASE path = "rollback" -> "noBlock"
@@ -83,7 +83,7 @@ Rescue(f) ==
                           [] th[1].original -> "refused"
                           [] OTHER -> "autocommit"
             /\ Stack(1, Go(1, "rollback")) /\ UNCHANGED live
-       ELSE /\ live' = (live /\ (invalid \/ ~th[1].original)) /\ Stack(1, Pop(1)) /\ UNCHANGED write
+       ELSE /\ live' = (live /\ invalid) /\ Stack(1, Pop(1)) /\ UNCHANGED write
   /\ UNCHANGED <<locks, db, saved, invalid>>
 
 Run(f) ==
