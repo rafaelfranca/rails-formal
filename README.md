@@ -99,6 +99,8 @@ The Ruby tests next to each model run against the real Rails code, at the commit
 
 The adapter also has a [Ruby-only PostgreSQL replay of #60689](active_record/adapter/README.md#a-timezone-change-before-fixture-teardown-60689). It fails with the decoder fix reverted on lazy fixtures (#60684), not on the eager first parent of #60689. A separate [configuration subscriber test](active_record/adapter/README.md#boundary-a-write-from-a-subscriber-of-configuration-sql) documents a boundary and still fails.
 
+The interrupt model checks PostgreSQL's [`reset!` after `abandon_connection`](active_record/interrupt/README.md#a-postgresql-sequence-reset-after-abandon_connection). That test asserts the intended behaviour and passes on Rails' unmerged `a817af08297`.
+
 ### In a rails/rails checkout
 
 Each test's header says how: copy it into the framework's test directory and use `bin/test`, with Rails' bundle.
@@ -136,7 +138,7 @@ Some tests need a server or an application:
 | Tests | Need |
 |---|---|
 | those that read `REDIS_URL`, such as `listener_redis_test.rb` | a Redis server that nothing else uses, for example `REDIS_URL=redis://127.0.0.1:6379/1` |
-| those that read `PGDATABASE`: `postgresql_shutdown_test.rb`, `timezone_reconnect_test.rb`, `configure_subscriber_test.rb` and the tests of `active_record/interrupt` | a PostgreSQL server, the `pg` gem and `-I ../activerecord/lib`. They connect with libpq's environment (`PGHOST`, `PGUSER`), for example `PGDATABASE=activerecord_unittest` |
+| those that read `PGDATABASE`: `postgresql_shutdown_test.rb`, `timezone_reconnect_test.rb`, `configure_subscriber_test.rb` and the tests of `active_record/interrupt` (`reset_after_deadline_test.rb` also runs on SQLite without it) | a PostgreSQL server, the `pg` gem and `-I ../activerecord/lib`. They connect with libpq's environment (`PGHOST`, `PGUSER`), for example `PGDATABASE=activerecord_unittest` |
 | `live_system_test.rb` and `streaming_across_teardown_test.rb` of `active_record/pinned_lease` | a Rails application, Capybara, a browser and Rails' test models: run them as their headers say |
 
 ## Reading a model's README
