@@ -2,7 +2,7 @@
 
 A query abandoned by an exception that is not a `StandardError`: `Timeout.timeout`, `Thread#raise`, a fiber scheduler's cancel, `Thread#kill`. `Interrupt.tla` covers `AbstractAdapter`, `PostgreSQLAdapter` and `ConnectionPool` as of rails/rails `7e7389cdaaad`, together with the server's side of each connection. `Masks.tla` checks the adapter, its locks and the Active Support cache pool's interrupt masks as of `ca1c06298ac`, and `Abandon.tla`, which extends it, checks `AbstractAdapter#abandon_connection` as of `ab05a255bf9`.
 
-[rails/rails#60066](https://github.com/rails/rails/issues/60066) is the bug. [#60105](https://github.com/rails/rails/pull/60105) fixes it, and merged as `bd1d29a32690` with three changes this model was used to design (A, B and D below). [#60545](https://github.com/rails/rails/pull/60545) is the fourth, C, and merged as `599c887858bc`. Five more findings of the model are fixed: [#60561](https://github.com/rails/rails/pull/60561) keeps a `COMMIT` from reconnecting while a query is in flight, which widens B, and merged as `2a215b2ee499`; [#60562](https://github.com/rails/rails/pull/60562) keeps a transaction block in its transaction when a reconnect fails, E below, and merged as `96a9114192cb`; [#60564](https://github.com/rails/rails/pull/60564) keeps a connection that a transaction block threw away from being connected again, F below, and merged as `d02ce181e085`; [#60594](https://github.com/rails/rails/pull/60594) defers interrupts for all of the `ensure` that throws a connection away, G below, and merged as `c1c937c7c141`; and [#60598](https://github.com/rails/rails/pull/60598) takes a transaction that an interrupt left on the stack off it there, and merged as `8b2071180a6a`. [#60597](https://github.com/rails/rails/pull/60597), a finding of the adapter model, reconnects before `commit_transaction` pops its transaction, and merged as `a42d5fc731f7`; here it closes one of the traces of three interrupts before a `COMMIT`. [#59172](https://github.com/rails/rails/pull/59172), for a checkout behind maintenance that stalls, merged as `bf7957a6acc4` and is replayed here too. [#59822](https://github.com/rails/rails/pull/59822), Executor Deadlines, merged as `9fd9f601e0e` with the `ensure` this model checked, and [#60738](https://github.com/rails/rails/pull/60738) moves its invalidation after the close, as checked, and merged as `ab05a255bf9`.
+[rails/rails#60066](https://github.com/rails/rails/issues/60066) is the bug. [#60105](https://github.com/rails/rails/pull/60105) fixes it, and merged as `bd1d29a32690` with three changes this model was used to design (A, B and D below). [#60545](https://github.com/rails/rails/pull/60545) is the fourth, C, and merged as `599c887858bc`. Five more findings of the model are fixed: [#60561](https://github.com/rails/rails/pull/60561) keeps a `COMMIT` from reconnecting while a query is in flight, which widens B, and merged as `2a215b2ee499`; [#60562](https://github.com/rails/rails/pull/60562) keeps a transaction block in its transaction when a reconnect fails, E below, and merged as `96a9114192cb`; [#60564](https://github.com/rails/rails/pull/60564) keeps a connection that a transaction block threw away from being connected again, F below, and merged as `d02ce181e085`; [#60594](https://github.com/rails/rails/pull/60594) defers interrupts for all of the `ensure` that throws a connection away, G below, and merged as `c1c937c7c141`; and [#60598](https://github.com/rails/rails/pull/60598) takes a transaction that an interrupt left on the stack off it there, and merged as `8b2071180a6a`. [#60597](https://github.com/rails/rails/pull/60597), a finding of the adapter model, reconnects before `commit_transaction` pops its transaction, and merged as `a42d5fc731f7`; here it closes one of the traces of three interrupts before a `COMMIT`. [#59172](https://github.com/rails/rails/pull/59172), for a checkout behind maintenance that stalls, merged as `bf7957a6acc4` and is replayed here too. [#59822](https://github.com/rails/rails/pull/59822), Executor Deadlines, merged as `9fd9f601e0e` with the `ensure` this model checked, and [#60738](https://github.com/rails/rails/pull/60738) moves its invalidation after the close, as checked, and merged as `ab05a255bf9`. [#60742](https://github.com/rails/rails/pull/60742), a PostgreSQL `reset!` after `abandon_connection` that kept the abandoned transactions, needs one thread only, merged as `b0e3b735073`, and is replayed in Ruby.
 
 Since `cdd145228daa`, [#60658](https://github.com/rails/rails/pull/60658) guards a reconnect retry after a subscriber wrote, refuses a missing raw connection inside a transaction it cannot restore, and checks for an aborted transaction after verification or reconnect. [#60650](https://github.com/rails/rails/pull/60650) takes the adapter lock before the intent mutex in the async executor, and [#60672](https://github.com/rails/rails/pull/60672) reports cancellation when the async session ends before execution. [#60662](https://github.com/rails/rails/pull/60662) changes callback compilation, which neither graph models. Neither adapter lock, the PostgreSQL adapter nor the Active Record pool changed. [#60674](https://github.com/rails/rails/pull/60674) changes the masks in `keep_transactions_on_failure` and `ActiveSupport::ConnectionPool#with`; the server graph still models the earlier `keep_transactions_on_failure` and has neither subscribers nor an async executor.
 
@@ -31,6 +31,7 @@ The models follow the Rails main branch, not release branches. Rails 8.1 has the
 | A reconnect or the cache pool overrides an application's `:never` | `before_60674_reconnect`, `before_60674_cache` | fixed | #60674 | `interrupt_mask_test.rb` |
 | An interrupt once `disconnect!` in `abandon_connection` replaced the transactions: the next write autocommits past the outer `ActiveRecord::Rollback` | `before_59822`, `before_59822_write` | fixed before it merged: on #59822's head, `218cc3ff974` | the `ensure` in #59822 | `abandon_connection_test.rb` |
 | An interrupt after `abandon!` and before the close: the outer rollback sends no `ROLLBACK`, the connection is checked in inside the transaction, and on PostgreSQL the next request commits the rolled-back row | `before_60738` | fixed; it came with #59822 | #60738 | `abandon_connection_test.rb`, `abandon_rollback_test.rb` |
+| A transactional test whose first query runs past its deadline: PostgreSQL's `reset!` in teardown raises and checks the connection in with its abandoned transactions, so the next test fails in setup (one thread, not a finding of the model) | none: Ruby only | fixed | [#60742](https://github.com/rails/rails/pull/60742) | `reset_after_deadline_test.rb` |
 | An interrupt at the `ensure`'s write back, which Ruby 3.4 delivers only to a line hook: the next write autocommits | `abandon_gap`, `abandon_gap_write` | main | none without `handle_interrupt` | `abandon_connection_test.rb` |
 
 ## The model
@@ -1464,6 +1465,71 @@ sequenceDiagram
 
 When the deadline is found before the statement is sent the transaction may be clean, and a clean one is restored on a new connection by the next write, which then goes into it, inside the transaction; the model counts that as refused, which changes no result.
 
+### #60742: PostgreSQL's `reset!` after `abandon_connection` kept the abandoned transactions
+
+This needs no second thread, so it is not a finding of the model, and its replay is in Ruby only. [#60742](https://github.com/rails/rails/pull/60742) fixes it and merged as `b0e3b735073`, on `d0ff10196b6`, with the commit checked here before it opened, `a817af08297`: its diff against the first parent is that commit's, in `postgresql_adapter.rb` and its test in `adapter_test.rb`. Deadlines are not released, so there is no backport.
+
+On `ab05a255bf9`, a transactional test's fixture transaction is materialized at setup (`begin_transaction(joinable: false, _lazy: false)`). The test's first query runs past its deadline. `abandon_connection` closes the raw connection and keeps the transactions, invalidated, so the next statement raises rather than autocommits: what #59822 and #60738 rely on. `teardown_transactional_fixtures` asks the adapter for `transaction_open?`, which is false, and calls `reset!`. `PostgreSQLAdapter#reset!` has no raw connection, so it returns `connect!` and never reaches the abstract `reset!`, where `reset_transaction` is. `verify!` raises first, in the `raise_if_aborted` before `reconnect!` that #59822 added (`95262089b63`). The `ensure` unpins and checks in the same connection. The next test fails in its **setup**: `begin_transaction` materializes and raises `DeadlineExceededError`, "The database already rolled back this transaction", as does every later query on that connection. SQLite, Mysql2 and Trilogy alias `reset!` to `reconnect!`, which resets the transactions first, and recover.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant T as test thread
+  participant P as ConnectionPool
+  participant A as PostgreSQLAdapter
+  Note over T,A: pinned, a materialized fixture transaction
+  T->>A: first query, past its deadline
+  A->>A: abandon_connection: close, keep the transactions, abandon!
+  T->>A: teardown: transaction_open? is false
+  T->>A: reset!, holds @lock
+  A->>A: no @raw_connection: connect!, verify!
+  rect rgb(255, 225, 225)
+    A--xT: raise_if_aborted: DeadlineExceededError
+    T->>P: ensure: unpin_connection!, checkin
+    Note over P,A: ✗ the pool keeps the invalidated transactions
+  end
+  T->>P: next test's setup: the same connection
+  T->>A: begin_transaction: DeadlineExceededError again
+```
+
+**#60742.** In the branch without a raw connection, `reset!` calls `reset_transaction` before `connect!`, as the abstract `reset!` does and as the other adapters' `reconnect!` does:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant T as test thread
+  participant P as ConnectionPool
+  participant A as PostgreSQLAdapter
+  Note over T,A: after abandon_connection, invalidated transactions
+  T->>A: teardown: transaction_open? is false
+  T->>A: reset!, holds @lock
+  A->>A: no @raw_connection: reset_transaction
+  A->>A: connect!, verify!: nothing aborted, reconnect!
+  T->>P: ensure: unpin_connection!, checkin
+  T->>P: next test's setup: the same connection
+  T->>A: begin_transaction, SELECT 3: 3
+```
+
+It keeps what the merged fixes rely on. Outside `reset!`, a query, a `begin_transaction` or a `verify!` on the abandoned connection still raises: #59822's write back and `raise_if_aborted`, #60738's order and #60658's checks after a reconnect are untouched. `verify!`'s `return if @needs_reconnect` (#60673) is still reached after `reconnect!`. It is false there, since `reconnect!` clears the flag and the new manager has nothing to restore. The `@unconfigured_connection` path of `verify!` is kept.
+
+The design was compared with three others on `ab05a255bf9`:
+
+| Candidate | Change | `reset_after_deadline_test.rb` on PostgreSQL |
+|---|---|---|
+| (a), what #60742 does | `reset_transaction` before `connect!` | passes 3 of 3; fails 3 of 3 without it |
+| (b) | `verify!(reset: true)` skips `raise_if_aborted` | fails: `reconnect!(restore_transactions: true)` raises `ConnectionFailed`, the aborted manager is not restorable |
+| (c) | `abandon_connection` resets the transactions of a pinned connection | fails: `open_transactions` is 0 after the deadline, so the next statement autocommits outside the fixture, which #59822 rules out |
+| (d) | `return reconnect!` instead of `return connect!` | passes, run once. It also resets the transactions, but it skips `verify!`'s `@unconfigured_connection` path |
+
+`reset_after_deadline_test.rb` replays it. With `.ultimate/ruby/run` on PostgreSQL it passes on `b0e3b735073` and fails on `d0ff10196b6` three times out of three, with `DeadlineExceededError` from `raise_if_aborted` in teardown's `reset!`. Before the merge, through Rails' test helper and `bin/test`, it failed on `e01e9598f0b` on PostgreSQL three times out of three and passed on SQLite, Mysql2 and Trilogy, and on `a817af08297` it passed on all four, three times each. The commit's own test and the rest of the abandon, deadline and reset tests of Rails' `adapter_test.rb` pass on all four adapters (18 to 20 runs each). With (a) on `ab05a255bf9`, Rails' `adapter_test.rb`, `transactions_test.rb`, `connection_pool_test.rb`, `test_fixtures_test.rb` and the PostgreSQL adapter's `connection_test.rb` and `postgresql_adapter_test.rb` pass on PostgreSQL (624 runs). So do this directory's `abandon_rollback_test.rb`, `interrupted_transaction_test.rb` and `abandon_connection_test.rb` (apart from the line-hook test, which fails on every sha), and the adapter model's `subscriber_restore_test.rb`, `subscriber_release_test.rb` and `dirty_verify_test.rb`.
+
+**Open boundaries.** The fix leaves two paths as they were, by design, and neither is a finding.
+
+- **Nested fixtures.** `reset_transaction` drops the whole stack, not only the inner fixture's transaction. With an outer fixture pinned around an inner one, as setup does twice, an abandoned inner query, then the inner teardown's `reset!`, leave the outer test without its transaction. `unpin_connection!` keeps the outer pin, and the outer test's next `INSERT` autocommits and outlives the outer rollback. This is not new to #60742. SQLite does it on `e01e9598f0b` as well, and so do the other aliased adapters, since `reconnect!` drops the stack too. Before #60742 PostgreSQL raised at the inner `reset!` instead. One-off probe on SQLite and PostgreSQL: `a817af08297` gives one escaped row on both, and `e01e9598f0b` gives one row on SQLite and `DeadlineExceededError` on PostgreSQL. The same holds for any explicit `reset!` inside a transaction block. `reset!`'s contract is to clear the transactions.
+- **A transaction begun by hand and left on the stack.** It never reaches `reset!`. `checkin`, `clear_active_connections!` and the Executor's completion keep the manager. When `abandon_connection` invalidated it, the next borrower's first statement raises, and `preconnect` calls `verify!` and swallows that error. A transaction that was not abandoned goes on to the next borrower valid, as any leaked transaction does. One-off probes of these paths on `ab05a255bf9` give the same results with and without (a). A fix there would belong in `checkin`.
+
+`reap`, `reset!`'s other caller, does not reset this connection: it skips a pinned connection, and removes an unpinned stale one whose `active?` is false, as here, without resetting it.
+
 ## Open findings
 
 ### The `ensure`'s write back in `abandon_connection`
@@ -1582,70 +1648,6 @@ sequenceDiagram
 ```
 
 With change B the block then commits what it wrote, the abandoned statement included, if that statement succeeds. If it fails, PostgreSQL has aborted the transaction and answers the `COMMIT` with a rollback: the block returns and nothing is committed, as after any `StandardError` rescued inside a block. `CommitMeansCommitted` does not cover that: in the model an abandoned write fails only in a transaction that was aborted already.
-
-## A PostgreSQL sequence: `reset!` after `abandon_connection`
-
-This needs no second thread, so it is not a finding of the model. Rails fixed it in `a817af08297` (on `e01e9598f0b`, not yet a pull request). This section checks that commit.
-
-On `ab05a255bf9`, a transactional test's fixture transaction is materialized at setup (`begin_transaction(joinable: false, _lazy: false)`). The test's first query runs past its deadline. `abandon_connection` closes the raw connection and keeps the transactions, invalidated, so the next statement raises rather than autocommits: what #59822 and #60738 rely on. `teardown_transactional_fixtures` asks the adapter for `transaction_open?`, which is false, and calls `reset!`. `PostgreSQLAdapter#reset!` has no raw connection, so it returns `connect!` and never reaches the abstract `reset!`, where `reset_transaction` is. `verify!` raises first, in the `raise_if_aborted` before `reconnect!` that #59822 added (`95262089b63`). The `ensure` unpins and checks in the same connection. The next test fails in its **setup**: `begin_transaction` materializes and raises `DeadlineExceededError`, "The database already rolled back this transaction", as does every later query on that connection. SQLite, Mysql2 and Trilogy alias `reset!` to `reconnect!`, which resets the transactions first, and recover.
-
-```mermaid
-sequenceDiagram
-  autonumber
-  participant T as test thread
-  participant P as ConnectionPool
-  participant A as PostgreSQLAdapter
-  Note over T,A: pinned, a materialized fixture transaction
-  T->>A: first query, past its deadline
-  A->>A: abandon_connection: close, keep the transactions, abandon!
-  T->>A: teardown: transaction_open? is false
-  T->>A: reset!, holds @lock
-  A->>A: no @raw_connection: connect!, verify!
-  rect rgb(255, 225, 225)
-    A--xT: raise_if_aborted: DeadlineExceededError
-    T->>P: ensure: unpin_connection!, checkin
-    Note over P,A: ✗ the pool keeps the invalidated transactions
-  end
-  T->>P: next test's setup: the same connection
-  T->>A: begin_transaction: DeadlineExceededError again
-```
-
-**`a817af08297`.** In the branch without a raw connection, `reset!` calls `reset_transaction` before `connect!`, as the abstract `reset!` does and as the other adapters' `reconnect!` does:
-
-```mermaid
-sequenceDiagram
-  autonumber
-  participant T as test thread
-  participant P as ConnectionPool
-  participant A as PostgreSQLAdapter
-  Note over T,A: after abandon_connection, invalidated transactions
-  T->>A: teardown: transaction_open? is false
-  T->>A: reset!, holds @lock
-  A->>A: no @raw_connection: reset_transaction
-  A->>A: connect!, verify!: nothing aborted, reconnect!
-  T->>P: ensure: unpin_connection!, checkin
-  T->>P: next test's setup: the same connection
-  T->>A: begin_transaction, SELECT 3: 3
-```
-
-It keeps what the merged fixes rely on. Outside `reset!`, a query, a `begin_transaction` or a `verify!` on the abandoned connection still raises: #59822's write back and `raise_if_aborted`, #60738's order and #60658's checks after a reconnect are untouched. `verify!`'s `return if @needs_reconnect` (#60673) is still reached after `reconnect!`. It is false there, since `reconnect!` clears the flag and the new manager has nothing to restore. The `@unconfigured_connection` path of `verify!` is kept.
-
-The design was compared with three others on `ab05a255bf9`:
-
-| Candidate | Change | `reset_after_deadline_test.rb` on PostgreSQL |
-|---|---|---|
-| (a), what `a817af08297` does | `reset_transaction` before `connect!` | passes 3 of 3; fails 3 of 3 without it |
-| (b) | `verify!(reset: true)` skips `raise_if_aborted` | fails: `reconnect!(restore_transactions: true)` raises `ConnectionFailed`, the aborted manager is not restorable |
-| (c) | `abandon_connection` resets the transactions of a pinned connection | fails: `open_transactions` is 0 after the deadline, so the next statement autocommits outside the fixture, which #59822 rules out |
-| (d) | `return reconnect!` instead of `return connect!` | passes, run once. It also resets the transactions, but it skips `verify!`'s `@unconfigured_connection` path |
-
-`reset_after_deadline_test.rb` here, through Rails' test helper and `bin/test`, fails on `e01e9598f0b` on PostgreSQL three times out of three and passes on SQLite, Mysql2 and Trilogy. On `a817af08297` it passes on all four, three times each. The commit's own test and the rest of the abandon, deadline and reset tests of Rails' `adapter_test.rb` pass on all four adapters (18 to 20 runs each). With (a) on `ab05a255bf9`, Rails' `adapter_test.rb`, `transactions_test.rb`, `connection_pool_test.rb`, `test_fixtures_test.rb` and the PostgreSQL adapter's `connection_test.rb` and `postgresql_adapter_test.rb` pass on PostgreSQL (624 runs). So do this directory's `abandon_rollback_test.rb`, `interrupted_transaction_test.rb` and `abandon_connection_test.rb` (apart from the line-hook test, which fails on every sha), and the adapter model's `subscriber_restore_test.rb`, `subscriber_release_test.rb` and `dirty_verify_test.rb`.
-
-**What it does not cover.**
-
-- **Nested fixtures.** `reset_transaction` drops the whole stack, not only the inner fixture's transaction. With an outer fixture pinned around an inner one, as setup does twice, an abandoned inner query, then the inner teardown's `reset!`, leave the outer test without its transaction. `unpin_connection!` keeps the outer pin, and the outer test's next `INSERT` autocommits and outlives the outer rollback. This is not new to the commit. SQLite does it on `e01e9598f0b` as well, and so do the other aliased adapters, since `reconnect!` drops the stack too. On `e01e9598f0b` PostgreSQL raised at the inner `reset!` instead. One-off probe on SQLite and PostgreSQL: `a817af08297` gives one escaped row on both, and `e01e9598f0b` gives one row on SQLite and `DeadlineExceededError` on PostgreSQL. The same holds for any explicit `reset!` inside a transaction block. `reset!`'s contract is to clear the transactions.
-- **A transaction begun by hand and left on the stack.** It never reaches `reset!`. `checkin`, `clear_active_connections!` and the Executor's completion keep the manager. When `abandon_connection` invalidated it, the next borrower's first statement raises, and `preconnect` calls `verify!` and swallows that error. A transaction that was not abandoned goes on to the next borrower valid, as any leaked transaction does. One-off probes of these paths on `ab05a255bf9` give the same results with and without (a). A fix there would belong in `checkin`.
-- **`reap`.** `reset!`'s other caller skips a pinned connection, and removes an unpinned stale one whose `active?` is false, as here, without resetting it.
 
 ## `Mysql2Adapter` and `TrilogyAdapter`
 

@@ -41,7 +41,7 @@ A fixed finding stays in its model as a replay: a `before_*` configuration turns
 | `pubsub` | [#59751](https://github.com/rails/rails/pull/59751), [#59969](https://github.com/rails/rails/pull/59969), [#59023](https://github.com/rails/rails/pull/59023), [#59043](https://github.com/rails/rails/pull/59043), [#60422](https://github.com/rails/rails/pull/60422), [#60441](https://github.com/rails/rails/pull/60441), [#60442](https://github.com/rails/rails/pull/60442), [#60450](https://github.com/rails/rails/pull/60450), [#60472](https://github.com/rails/rails/pull/60472), [#60480](https://github.com/rails/rails/pull/60480) | nothing |
 | `client` | [#58698](https://github.com/rails/rails/pull/58698), [#59371](https://github.com/rails/rails/pull/59371), [#60631](https://github.com/rails/rails/pull/60631), [#60649](https://github.com/rails/rails/pull/60649), [#60633](https://github.com/rails/rails/pull/60633), [#60671](https://github.com/rails/rails/pull/60671), [#60688](https://github.com/rails/rails/pull/60688) | nothing |
 
-[#60689](https://github.com/rails/rails/pull/60689) is fixed and replayed in Ruby only; the PostgreSQL teardown sequence needs no interleaving.
+[#60689](https://github.com/rails/rails/pull/60689) and [#60742](https://github.com/rails/rails/pull/60742) are fixed and replayed in Ruby only; their PostgreSQL teardown sequences need no interleaving.
 
 ## Diagrams
 
@@ -99,7 +99,7 @@ The Ruby tests next to each model run against the real Rails code, at the commit
 
 The adapter also has a [Ruby-only PostgreSQL replay of #60689](active_record/adapter/README.md#a-timezone-change-before-fixture-teardown-60689). It fails with the decoder fix reverted on lazy fixtures (#60684), not on the eager first parent of #60689. A separate [configuration subscriber test](active_record/adapter/README.md#boundary-a-write-from-a-subscriber-of-configuration-sql) documents a boundary and still fails.
 
-The interrupt model checks PostgreSQL's [`reset!` after `abandon_connection`](active_record/interrupt/README.md#a-postgresql-sequence-reset-after-abandon_connection). That test asserts the intended behaviour and passes on Rails' unmerged `a817af08297`.
+The interrupt model has a [Ruby-only PostgreSQL replay of #60742](active_record/interrupt/README.md#60742-postgresqls-reset-after-abandon_connection-kept-the-abandoned-transactions), `reset!` after `abandon_connection`. It fails on the first parent of the merge and passes on the merge.
 
 ### In a rails/rails checkout
 

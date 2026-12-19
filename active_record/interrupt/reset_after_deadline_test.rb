@@ -1,16 +1,16 @@
 # frozen_string_literal: true
 
-# A sequence on one thread, not a finding of the model. Copy into
-# activerecord/test/cases/ and run on each adapter:
+# Replays rails/rails#60742, a sequence on one thread, not a finding of the
+# model. Copy into activerecord/test/cases/ and run on each adapter:
 #   ARCONN=postgresql bin/test test/cases/reset_after_deadline_test.rb
 # or run it in place with PGDATABASE set, as the top-level README says.
 # A transactional test whose first query runs past its deadline: teardown sees
 # no open transaction and calls reset!. PostgreSQLAdapter#reset! has no raw
 # connection, so it calls connect!, whose verify! raises in raise_if_aborted
 # before the transactions are reset, and the pinned connection goes back to
-# the pool with them. Fails on PostgreSQL on e01e9598f0b and passes on
-# a817af08297, which resets the transactions first. SQLite, Mysql2 and
-# Trilogy alias reset! to reconnect! and pass on both.
+# the pool with them. Fails on PostgreSQL on d0ff10196b6 and passes on
+# b0e3b735073, the merge of #60742, which resets the transactions first.
+# SQLite, Mysql2 and Trilogy alias reset! to reconnect! and pass on both.
 require "cases/helper"
 
 class ResetAfterDeadlineTest < ActiveRecord::TestCase
