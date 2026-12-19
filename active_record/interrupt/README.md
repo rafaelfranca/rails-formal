@@ -1583,6 +1583,62 @@ sequenceDiagram
 
 With change B the block then commits what it wrote, the abandoned statement included, if that statement succeeds. If it fails, PostgreSQL has aborted the transaction and answers the `COMMIT` with a rollback: the block returns and nothing is committed, as after any `StandardError` rescued inside a block. `CommitMeansCommitted` does not cover that: in the model an abandoned write fails only in a transaction that was aborted already.
 
+## A PostgreSQL sequence: `reset!` after `abandon_connection`
+
+This needs no second thread, so it is not a finding of the model. On `ab05a255bf9`, the first query of a transactional test (or of any pinned connection) runs past its deadline. `abandon_connection` closes the raw connection and keeps the transactions, invalidated, so the next statement raises rather than autocommits: what #59822 and #60738 rely on. `teardown_transactional_fixtures` sees `transaction_open?` false and calls `reset!`. `PostgreSQLAdapter#reset!` has no raw connection, so it returns `connect!`. Then `verify!` raises in `raise_if_aborted` (#60658) before the abstract `reset!` can reset the transactions. The `ensure` unpins and checks in the same connection, and every later query on it raises `DeadlineExceededError`, "The database already rolled back this transaction". SQLite, Mysql2 and Trilogy alias `reset!` to `reconnect!`, which resets the transactions first, and recover.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant T as test thread
+  participant P as ConnectionPool
+  participant A as PostgreSQLAdapter
+  Note over T,A: pinned fixture connection, a lazy transaction
+  T->>A: first query, past its deadline
+  A->>A: abandon_connection: close, keep the transactions, abandon!
+  T->>P: teardown: transaction_open? is false
+  T->>A: reset!, holds @lock
+  A->>A: no @raw_connection: connect!, verify!
+  rect rgb(255, 225, 225)
+    A--xT: raise_if_aborted: DeadlineExceededError
+    T->>P: ensure: unpin_connection!, checkin
+    Note over P,A: ✗ the pool keeps the invalidated transactions
+  end
+  T->>P: next checkout: the same connection
+  T->>A: SELECT: DeadlineExceededError again
+```
+
+**The fix design.** Reset the transactions in the branch without a raw connection, before `connect!`, as the abstract `reset!` and the other adapters' `reconnect!` do:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant T as test thread
+  participant P as ConnectionPool
+  participant A as PostgreSQLAdapter
+  Note over T,A: after abandon_connection, invalidated transactions
+  T->>P: teardown: transaction_open? is false
+  T->>A: reset!, holds @lock
+  A->>A: no @raw_connection: reset_transaction
+  A->>A: connect!, verify!: nothing aborted, reconnect!
+  T->>P: ensure: unpin_connection!, checkin
+  T->>P: next checkout: the same connection
+  T->>A: SELECT 3: 3
+```
+
+| Candidate | Change | `reset_after_deadline_test.rb` on PostgreSQL |
+|---|---|---|
+| (a) | `reset_transaction` before `connect!` in `PostgreSQLAdapter#reset!` | passes 3 of 3; fails 3 of 3 without it |
+| (b) | `verify!(reset: true)` skips `raise_if_aborted` | fails: `reconnect!(restore_transactions: true)` raises `ConnectionFailed`, the aborted manager is not restorable |
+| (c) | `abandon_connection` resets the transactions of a pinned connection | fails: `open_transactions` is 0 after the deadline, so the next statement autocommits outside the fixture, which #59822 rules out |
+| (d) | `reconnect!` instead of `connect!` | passes, run once |
+
+(a) changes only what `reset!` already promises to do. Outside `reset!`, a query or `verify!` on the abandoned connection still raises, and `verify!`'s `return if @needs_reconnect` (#60673) is untouched code that the new path doesn't reach: the fresh manager isn't aborted. (d) is also one line and gives the alias the other adapters use. But it skips `verify!`'s path for an `@unconfigured_connection` and adds `reconnect!`'s `@thrown_away` check.
+
+On a clone of `ab05a255bf9` with (a), through Rails' own test helper and `bin/test`, `reset_after_deadline_test.rb` passes on SQLite, PostgreSQL, Mysql2 and Trilogy three times each. Without it, it fails on PostgreSQL three times and passes on the other three. Rails' `adapter_test.rb`, `transactions_test.rb`, `connection_pool_test.rb`, `test_fixtures_test.rb` and the PostgreSQL adapter's `connection_test.rb` and `postgresql_adapter_test.rb` pass with (a) on PostgreSQL (624 runs). So do this directory's `abandon_rollback_test.rb`, `interrupted_transaction_test.rb` and `abandon_connection_test.rb`, but for the line hook test, which fails on every sha. The adapter model's `subscriber_restore_test.rb`, `subscriber_release_test.rb` and `dirty_verify_test.rb` pass too.
+
+**What (a) does not cover.** `reset!` has two callers: fixture teardown and `reap`'s stale connections. `reap` takes the `active?` branch, which is false here, so it removes the connection instead. A transaction block pops its transaction in its rollback. A transaction begun by hand with `begin_transaction` and left on the stack is different: `checkin`, `clear_active_connections!` and the Executor's completion hand the invalidated manager to the next borrower, whose first statement raises. `preconnect` calls `verify!` and swallows that error. One-off probes of these paths on `ab05a255bf9` give the same results with and without (a). The only change is the probe of `reset!` itself, which no longer raises. The next statement raises rather than autocommits, as with any transaction leaked across a checkin. A fix there would belong in `checkin`, not `reset!`.
+
 ## `Mysql2Adapter` and `TrilogyAdapter`
 
 `mysql` takes the request's description of the two adapters as given: `active?` is false at once on a connection with a statement in flight, and nothing waits. B, C, D and E are in `TransactionManager`, `RealTransaction`, `AbstractAdapter` and `ConnectionPool`, which every adapter shares, so they are on, with `query_in_progress?` false; A is in the PostgreSQL adapter, and off. What follows from "`active?` is false on a live connection" and is still open carries over: the orphans.

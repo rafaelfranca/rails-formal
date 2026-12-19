@@ -95,7 +95,7 @@ The Ruby tests next to each model run against the real Rails code, at the commit
 - The test of a **fixed** finding asserts the fixed behaviour: it fails on the parent commit of the fix, and passes on the commit the model is pinned to.
 - The test of an **open** finding says in its header what it asserts. Those of the pool, of `load_async` (`reader_touches_test.rb`) and of parallel tests assert the hazard, so they pass while it exists. Those of `active_record/interrupt` assert what should hold, so they fail while it exists.
 
-The adapter also has two [PostgreSQL sequences](active_record/adapter/README.md#two-postgresql-sequences-not-interleaving-findings) checked for #60684. They assert the intended behaviour, not the hazard.
+The adapter also has two [PostgreSQL sequences](active_record/adapter/README.md#two-postgresql-sequences-not-interleaving-findings) checked for #60684, and the interrupt model one for `reset!` after `abandon_connection`, [open with a fix design](active_record/interrupt/README.md#a-postgresql-sequence-reset-after-abandon_connection). They assert the intended behaviour, not the hazard.
 
 ### In a rails/rails checkout
 
@@ -134,7 +134,7 @@ Some tests need a server or an application:
 | Tests | Need |
 |---|---|
 | those that read `REDIS_URL`, such as `listener_redis_test.rb` | a Redis server that nothing else uses, for example `REDIS_URL=redis://127.0.0.1:6379/1` |
-| those that read `PGDATABASE`: `postgresql_shutdown_test.rb`, `timezone_reconnect_test.rb`, `configure_subscriber_test.rb` and the tests of `active_record/interrupt` | a PostgreSQL server, the `pg` gem and `-I ../activerecord/lib`. They connect with libpq's environment (`PGHOST`, `PGUSER`), for example `PGDATABASE=activerecord_unittest` |
+| those that read `PGDATABASE`: `postgresql_shutdown_test.rb`, `timezone_reconnect_test.rb`, `configure_subscriber_test.rb` and the tests of `active_record/interrupt` (`reset_after_deadline_test.rb` also runs on SQLite without it) | a PostgreSQL server, the `pg` gem and `-I ../activerecord/lib`. They connect with libpq's environment (`PGHOST`, `PGUSER`), for example `PGDATABASE=activerecord_unittest` |
 | `live_system_test.rb` and `streaming_across_teardown_test.rb` of `active_record/pinned_lease` | a Rails application, Capybara, a browser and Rails' test models: run them as their headers say |
 
 ## Reading a model's README
