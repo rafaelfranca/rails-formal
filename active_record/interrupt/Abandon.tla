@@ -1,5 +1,5 @@
 ------------------------------ MODULE Abandon -------------------------------
-(* rails/rails#59822, 218cc3ff974; byroot/rails#4, 211bd692f8. One
+(* rails/rails ab05a255bf9: #59822 (9fd9f601e0e) and #60738. One
    materialized outer transaction, one Thread#raise during abandon_connection.
    Reuse the mask stack and both adapter locks, not the server's query graph. *)
 EXTENDS Masks
@@ -33,7 +33,7 @@ Reset == <<"clearCache", "newManager", "resetManager", "rawClean", "since",
            "activity", "unverify", "clearNeeds">>
 Discard == <<"super", "close", "nilRaw">>
 Invoke(op) ==
-  CASE op = "locked" -> Sync(1, "check", IF restore = "late" THEN <<"save", "begin", "manager", "first", "cause", "invalidate">>
+  CASE op = "locked" -> Sync(1, "check", IF restore \in {"late", "fallback"} THEN <<"save", "begin", "manager", "first", "cause", "invalidate">>
                                     ELSE <<"manager", "first", "cause", "invalidate", "save", "begin">>)
     [] op = "disconnect" -> IF path = "sqlite" THEN Frame("sqlite", Discard)
                             ELSE Sync(1, "check", Discard)
@@ -51,9 +51,10 @@ Enter(f) ==
                  ELSE Append(rest, Invoke(op)))
      /\ UNCHANGED <<locks, db, result>>
 
-\* "late" (a design): transaction_manager.abandon!(error) after the
+\* "late" (main, #60738): transactions.abandon!(error) after the
 \* begin/ensure, so an interrupt that keeps disconnect! from closing leaves
 \* the transactions valid, and the outer rollback sends its ROLLBACK.
+\* "ensure" is #59822 as merged, "head" its head 218cc3ff974.
 Restore(f) ==
   LET put == IF f.m = "fallback" THEN th[1].raised ELSE restore # "head" \/ ~th[1].raised
   IN /\ th' = [th EXCEPT ![1].stk = Pop(1), ![1].original = IF put THEN saved ELSE @]
