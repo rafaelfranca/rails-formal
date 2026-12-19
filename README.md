@@ -19,9 +19,9 @@ Each of those READMEs has diagrams of the Ruby the model stands for: the threads
 |---|---|---|
 | [`active_record/pinned_lease`](active_record/pinned_lease/README.md) | the lease and pin protocol of `ConnectionPool`, as transactional system tests use it | `442cd549ef8`, where its Ruby test was run |
 | [`active_record/pool`](active_record/pool/README.md) | checkout, checkin, the reaper and the group operations of `ConnectionPool` | `0d690b5060c6` |
-| [`active_record/adapter`](active_record/adapter/README.md) | queries, `verify!` and `reconnect!` of `AbstractAdapter`, with the `TransactionManager` | `e677d4263aa` |
+| [`active_record/adapter`](active_record/adapter/README.md) | queries, `verify!` and `reconnect!` of `AbstractAdapter`, with the `TransactionManager` and lazy transactional fixtures | `f45ac39814e` |
 | [`active_record/interrupt`](active_record/interrupt/README.md) | abandoned queries, the server's backends and interrupt masks in the adapter, its locks and the cache pool, and `abandon_connection` | `7e7389cdaaad` (server), `ca1c06298ac` (masks), `ab05a255bf9` (`abandon_connection`) |
-| [`active_record/load_async`](active_record/load_async/README.md) | a query scheduled with `load_async`: `QueryIntent`, the executor thread and the reader | `e677d4263aa` |
+| [`active_record/load_async`](active_record/load_async/README.md) | a query scheduled with `load_async`: `QueryIntent`, the executor thread and the reader, including the first fixture `BEGIN` | `f45ac39814e` |
 | [`active_support/parallelization`](active_support/parallelization/README.md) | the shutdown of the process executor of parallel tests | `e98e4d81f5f6` |
 | [`action_cable/pubsub`](action_cable/pubsub/README.md) | the Redis, PostgreSQL and async subscription adapters, and the confirmation of a stream | `6b44454ea38` |
 | [`action_cable/client`](action_cable/client/README.md) | the subscriptions of the JavaScript client, and the commands of one connection on the server | `bf2834b342d` |
@@ -40,6 +40,8 @@ A fixed finding stays in its model as a replay: a `before_*` configuration turns
 | `parallelization` | [#57053](https://github.com/rails/rails/pull/57053), [#59730](https://github.com/rails/rails/pull/59730), [#60320](https://github.com/rails/rails/pull/60320), [#60323](https://github.com/rails/rails/pull/60323), [#60331](https://github.com/rails/rails/pull/60331), [#60363](https://github.com/rails/rails/pull/60363) | with work stealing, a worker whose setup raised may record no result; the tests left in a dead worker's queue get no result |
 | `pubsub` | [#59751](https://github.com/rails/rails/pull/59751), [#59969](https://github.com/rails/rails/pull/59969), [#59023](https://github.com/rails/rails/pull/59023), [#59043](https://github.com/rails/rails/pull/59043), [#60422](https://github.com/rails/rails/pull/60422), [#60441](https://github.com/rails/rails/pull/60441), [#60442](https://github.com/rails/rails/pull/60442), [#60450](https://github.com/rails/rails/pull/60450), [#60472](https://github.com/rails/rails/pull/60472), [#60480](https://github.com/rails/rails/pull/60480) | nothing |
 | `client` | [#58698](https://github.com/rails/rails/pull/58698), [#59371](https://github.com/rails/rails/pull/59371), [#60631](https://github.com/rails/rails/pull/60631), [#60649](https://github.com/rails/rails/pull/60649), [#60633](https://github.com/rails/rails/pull/60633), [#60671](https://github.com/rails/rails/pull/60671), [#60688](https://github.com/rails/rails/pull/60688) | nothing |
+
+[#60689](https://github.com/rails/rails/pull/60689) is fixed and replayed in Ruby only; the PostgreSQL teardown sequence needs no interleaving.
 
 ## Diagrams
 
@@ -95,7 +97,7 @@ The Ruby tests next to each model run against the real Rails code, at the commit
 - The test of a **fixed** finding asserts the fixed behaviour: it fails on the parent commit of the fix, and passes on the commit the model is pinned to.
 - The test of an **open** finding says in its header what it asserts. Those of the pool, of `load_async` (`reader_touches_test.rb`) and of parallel tests assert the hazard, so they pass while it exists. Those of `active_record/interrupt` assert what should hold, so they fail while it exists.
 
-The adapter also has two [PostgreSQL sequences](active_record/adapter/README.md#two-postgresql-sequences-not-interleaving-findings) checked for #60684. They assert the intended behaviour, not the hazard.
+The adapter also has a [Ruby-only PostgreSQL replay of #60689](active_record/adapter/README.md#a-timezone-change-before-fixture-teardown-60689). It fails with the decoder fix reverted on lazy fixtures (#60684), not on the eager first parent of #60689. A separate [configuration subscriber test](active_record/adapter/README.md#boundary-a-write-from-a-subscriber-of-configuration-sql) documents a boundary and still fails.
 
 ### In a rails/rails checkout
 

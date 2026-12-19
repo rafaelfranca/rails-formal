@@ -114,11 +114,14 @@ check active_record/pool Pool before_60612_disconnect   violation PinnedDisconne
 check active_record/pool Pool before_60621              violation CheckNeverRaises
 check active_record/pool Pool before_60621_disconnect   violation CheckNeverRaises
 
-# rails/rails#60684: the pinned fixture and a waiter; a separate configuration SQL subscriber
-check active_record/adapter Fixture fixture_restore             pass
-check active_record/adapter Fixture fixture_nested              pass
-check active_record/adapter Fixture fixture_teardown            pass
-check active_record/adapter Fixture fixture_configure           violation RollbackErasesWrite
+# current main: lazy transactional fixtures (rails/rails#60684)
+check active_record/adapter Fixture fixture_restore                    pass
+check active_record/adapter Fixture fixture_nested                     pass
+check active_record/adapter Fixture fixture_teardown                   pass
+# a same-thread subscriber during configuration, and two mutations of lazy fixtures
+check active_record/adapter Fixture fixture_configure                  violation RollbackErasesWrite
+check active_record/adapter Fixture fixture_without_locked_materialize violation NoWriteOutsideTestTx
+check active_record/adapter Fixture fixture_global_silence             violation SilenceIsThreadLocal
 
 # the code as it is
 check active_record/adapter Adapter main                        pass
@@ -311,7 +314,7 @@ check active_record/interrupt Interrupt mysql_orphan                            
 check active_record/interrupt Interrupt mysql_backends                          violation BackendsBounded
 check active_record/interrupt Interrupt mysql_orphan_lock                       violation OrphanNeverBlocks
 
-# rails/rails 3b1392186d0, a query scheduled with load_async: the code as it is
+# rails/rails f45ac39814e, a query scheduled with load_async: the code as it is
 check active_record/load_async LoadAsync main                                pass
 check active_record/load_async LoadAsync main_fallback                       pass
 check active_record/load_async LoadAsync main_caller_runs                    pass
@@ -342,6 +345,8 @@ check active_record/load_async LoadAsync session_ends_pinned                 pas
 check active_record/load_async LoadAsync session_ends_raises_early           pass
 check active_record/load_async LoadAsync retry_raises_early                  pass
 check active_record/load_async LoadAsync retry_raises_early_reader           pass
+# a mutation of the lazy fixture materialization loop
+check active_record/load_async LoadAsync lazy_fixture_without_recheck       violation TestBeginOnce
 # open at the pin, and what the fixes leave
 check active_record/load_async LoadAsync reader_touches                      violation TouchedByOwner
 check active_record/load_async LoadAsync retry_asked_after_checkin           violation RetriedByOwner

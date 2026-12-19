@@ -1,6 +1,6 @@
 ----------------------------- MODULE LoadAsync -----------------------------
 (* A query scheduled with load_async: ActiveRecord::ConnectionAdapters::QueryIntent
-   at rails/rails e677d4263aa, with what it calls in
+   at rails/rails f45ac39814e, with what it calls in
      AbstractAdapter#execute_intent, #start_intent_log, #finish_intent_log,
        #finalize_remaining_intents                    (database_statements.rb)
      AbstractAdapter#lease, #expire                   (abstract_adapter.rb)
@@ -70,7 +70,7 @@ vars == <<pc, stk, L, I, owner, lease, unfin, K, S, W>>
 Threads == {"r", "e", "o"}
 Home == CHOOSE c \in Conns : TRUE  \* the reader's connection; the pinned one
 
-InitWith(lazy) ==
+InitWith(lazy, recheck) ==
   /\ pc = [t \in Threads |-> IF t = "r" THEN "r_sched" ELSE IF t = "o" /\ ~Third THEN "done" ELSE "idle"]
   /\ stk = [t \in Threads |-> <<>>]
   /\ L = [t \in Threads |-> [hnd |-> "none", exc |-> "none", out |-> "none", own |-> FALSE,
@@ -82,7 +82,7 @@ InitWith(lazy) ==
   /\ unfin = [c \in Conns |-> FALSE]
   /\ K = [h |-> None, d |-> 0, tx |-> FALSE, mon |-> None,
            lazy |-> lazy, unmat |-> lazy, mat |-> FALSE, busy |-> FALSE,
-           begins |-> 0, silence |-> None]
+           recheck |-> recheck, begins |-> 0, silence |-> None]
   /\ S = [active |-> TRUE, rd |-> {}]
   /\ W = [bad |-> {}, sent |-> 0, granted |-> 0, opened |-> 0, buffer |-> 0, published |-> 0,
           finErr |-> FALSE, cancelled |-> FALSE, nil |-> FALSE, txSend |-> FALSE, read |-> FALSE, over |-> FALSE]
@@ -123,7 +123,7 @@ Materialize(t) ==
             /\ Goto(t, IF K.busy THEN "mat_release" ELSE "mat_loop")
             /\ K' = [K EXCEPT !.busy = TRUE]
        [] pc[t] = "mat_loop" ->  \* unless t.materialized?, not the earlier unmat read
-            /\ Goto(t, IF K.mat THEN "mat_done" ELSE "mat_silence")
+            /\ Goto(t, IF K.recheck /\ K.mat THEN "mat_done" ELSE "mat_silence")
             /\ UNCHANGED K
        [] pc[t] = "mat_silence" ->
             /\ K' = [K EXCEPT !.silence = t] /\ Goto(t, "mat_begin")
@@ -703,12 +703,15 @@ AllDone == pc["r"] = "done" /\ pc["e"] = "done" /\ pc["o"] \in {"idle", "done"}
 Terminated == AllDone /\ UNCHANGED vars
 
 Next == Reader \/ Shared("e") \/ Other \/ Terminated
-Init == InitWith(FALSE)
+\* The other pinned configurations start after fixture materialization.
+Init == InitWith(FALSE, TRUE)
 Spec == Init /\ [][Next]_vars
 FairSpec == Spec /\ WF_vars(Reader) /\ WF_vars(Shared("e")) /\ WF_vars(Other)
 
-LazySpec == InitWith(TRUE) /\ [][Next]_vars
+LazySpec == InitWith(TRUE, TRUE) /\ [][Next]_vars
             /\ WF_vars(Reader) /\ WF_vars(Shared("e")) /\ WF_vars(Other)
+\* Removing the re-check mutates #60684; it is not the earlier eager fixture.
+LazyWithoutRecheckSpec == InitWith(TRUE, FALSE) /\ [][Next]_vars
 
 \* --- properties ---
 TestBeginOnce == /\ K.begins <= 1

@@ -1,10 +1,12 @@
 # frozen_string_literal: true
 
-# Ruby sequence, not a TLC finding. Run by itself: it replaces Base's pool.
-# Copy to activerecord/test/cases/ and run with PostgreSQL, for example:
+# Replays #60689 through the lazy fixture teardown of #60684, not a TLC finding.
+# Run by itself on PostgreSQL: it replaces Base's pool. Copy to
+# activerecord/test/cases/ and run:
 #   PGDATABASE=activerecord_unittest bin/test test/cases/timezone_reconnect_test.rb
-# Passes on e677d4263aa. On #60684 (22a2a9ebee9) fixture teardown raises
+# Passes at f45ac39814e; undoing the decoder reset makes teardown raise
 # NoMethodError: undefined method 'add_coder' for PG::TypeMapAllStrings.
+# The eager fixture at #60689's first parent refreshes the decoder before teardown.
 require "cases/helper"
 
 class TimezoneReconnectTest < ActiveRecord::TestCase

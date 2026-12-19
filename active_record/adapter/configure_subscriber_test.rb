@@ -3,8 +3,8 @@
 # A subscriber runs while reconnect! has the transactions set aside.
 # Run by itself on PostgreSQL. Copy to activerecord/test/cases/ and run:
 #   PGDATABASE=activerecord_unittest bin/test test/cases/configure_subscriber_test.rb
-# The last assertion fails on e677d4263aa (eager fixture) as well as
-# 22a2a9ebee9 (lazy fixture). It is not a regression of #60684.
+# The last assertion fails on f45ac39814e (lazy fixture) as well as
+# e677d4263aa (eager fixture). It is not a regression of #60684.
 require "cases/helper"
 
 class ConfigureSubscriberTest < ActiveRecord::TestCase

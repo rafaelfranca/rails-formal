@@ -1,6 +1,6 @@
 # `active_record/adapter`
 
-Queries, `verify!` and `reconnect!` of `ActiveRecord::ConnectionAdapters::AbstractAdapter`, with the `TransactionManager`, as of rails/rails `e677d4263aa`. "Current main" below means that commit.
+Queries, `verify!` and `reconnect!` of `ActiveRecord::ConnectionAdapters::AbstractAdapter`, with the `TransactionManager`, as of rails/rails `f45ac39814e`. "Current main" below means that commit.
 
 In `Adapter.tla` one thread runs one call at a time, and TLC explores which round trip to the server fails. `Fixture.tla` adds a waiter on a pinned connection for #60684. Interrupts and the server's side of a connection are in [`active_record/interrupt`](../interrupt/README.md).
 
@@ -48,6 +48,8 @@ What the tests cover, and how they fail on the parent:
 - `rescued_reconnect_test.rb` and `savepoint_release_test.rb` start from a query with `allow_retry` that loses the connection, with the faults that follow injected into `perform_query`, `begin_db_transaction` and `reconnect`.
 - `rescued_reconnect_test.rb` errors with `StatementInvalid`, "cannot start a transaction within a transaction": SQLite rejects the second `BEGIN`. Before #60562, on `2a215b2ee499`, it fails earlier, with no transaction open after the reconnect.
 - `savepoint_release_test.rb` has a savepoint and a transaction by itself. It fails with `StatementInvalid`, "no such savepoint: active_record_1" and "cannot commit - no transaction is active". It also asserts what is sent on the last connection, a `COMMIT` after a `BEGIN` and a `RELEASE SAVEPOINT` after its `SAVEPOINT`: PostgreSQL and MySQL take a `COMMIT` with no `BEGIN` with a warning, and on PostgreSQL the case of a transaction fails on that alone.
+
+[#60689](https://github.com/rails/rails/pull/60689) has a [Ruby-only replay](#a-timezone-change-before-fixture-teardown-60689): the PostgreSQL decoder failure needs no interleaving.
 
 ## The model
 
@@ -180,7 +182,9 @@ In `unverified`, `verify!` calls `active?`, and `reconnect!(restore_transactions
 
 ### A pinned fixture and a waiter (#60684)
 
-`Fixture.tla` extends this model for [#60684](https://github.com/rails/rails/pull/60684) at `22a2a9ebee9`. The pin is its first parent. Between `d3b65de9600` and the pin the transaction and PostgreSQL methods here changed only in annotations. The pull request changes `test_fixtures.rb`, `abstract/transaction.rb`, `abstract_adapter.rb`, `abstract/database_statements.rb` and the Ractor proxy, not PostgreSQL. It does not change an interrupt mask.
+`Fixture.tla` checks [#60684](https://github.com/rails/rails/pull/60684) as merged. A locked pin on a physical pool begins a non-joinable, uninstrumented transaction lazily. Unlocked pins and pins through a Ractor proxy still begin eagerly. `execute_intent` materializes both before logging and under the connection lock.
+
+Since `e677d4263aa`, [#59822](https://github.com/rails/rails/pull/59822) has added executor deadlines (distinct from `retry_deadline`) and `abandon_connection`; [#60738](https://github.com/rails/rails/pull/60738) moves its invalidation after the close. The [interrupt model](../interrupt/README.md) checks that ordering. #59822 also skips the isolation reset on an invalidated rollback, and moves it after commit and transaction notification on commit. #60684 wraps the SQL at those new positions. The fixture checks do not use isolation overrides or commit the fixture, so the rebase does not change their steps. #60689 changes PostgreSQL decoder setup, covered by the Ruby replay rather than TLA+.
 
 `Setup` starts with a locked pin, a clean non-joinable fixture transaction and optionally a savepoint. Either or both may still be lazy. `phase` says who has the connection monitor. Only its holder runs the call stack of `Adapter.tla`. The other thread can still run `Early`, even while `reset_transaction` has installed an empty manager. The executor and its lock order are checked in [load_async](../load_async/README.md).
 
@@ -203,7 +207,7 @@ flowchart LR
   N -->|reentrant write| L
 ```
 
-`Take` and `Release` are the monitor boundaries. `LockedStep` inserts the second `materialize_transactions` between `QReady` and `QReady2` for materializing intents. Here is why both calls matter. The first ordinarily starts the transaction before logging; the second can see a different manager. The first branch is the mutation `LockedMaterialize = FALSE`, not the eager code on main.
+`Take` and `Release` are the monitor boundaries. `LockedStep` inserts the second `materialize_transactions` between `QReady` and `QReady2` for materializing intents. Here is why both calls matter. The first ordinarily starts the transaction before logging; the second can see a different manager. The first branch is the mutation `LockedMaterialize = FALSE`, not the eager code before #60684.
 
 ```mermaid
 sequenceDiagram
@@ -230,7 +234,7 @@ sequenceDiagram
 
 `MDoneFor` and `RDoneFor` skip the start event for a fixture (`NullTransactionInstrumenter`). An instrumented child has its own `SubStart` and `SubDone`: the subscriber may issue a statement and rescue a deadlock or connection error. The writer and subscriber use the same server and aborted state. A drop can leave `restoring?` true; the next materialization verifies before walking the stack. The fixture ends by rolling back, not committing.
 
-`Enter` saves `@silencing_context` for the statement's call depth. `Leave` is the `ensure`, even when that frame raised. `LocalSilence` compares the context with the calling thread; `FALSE` treats any non-nil context as silencing the caller. Both reads in `silencing_transaction?` can interleave with a restoration. In `fixture_nested` a second pin adds an uninstrumented savepoint over a materialized fixture. Its statement needs verification. A non-materializing read on another thread can select its instrumenter before it waits for the lock.
+`with_sql_notifications` wraps the fixture's SQL. `Enter` saves `@silencing_context` for the statement's call depth; `Leave` is the `ensure`, even when that frame raised. `LocalSilence` compares the context with the calling thread; the `FALSE` mutation treats any non-nil context as silencing the caller. Both reads in `silencing_transaction?` can interleave with a restoration. In `fixture_nested` a second pin adds an uninstrumented savepoint over a materialized fixture. Its statement needs verification. A non-materializing read on another thread can select its instrumenter before it waits for the lock.
 
 ```mermaid
 sequenceDiagram
@@ -242,7 +246,13 @@ sequenceDiagram
   T->>C: savepoint materialize!, save nil, silence T
   C->>C: verify!, reconnect!, restore outer transaction
   C->>C: save T, silence T
-  Q->>C: start_intent_log sees T, not Q, chooses instrumenter
+  alt thread-local silencing
+    Q->>C: start_intent_log sees T, not Q, chooses instrumenter
+  else global silencing mutation
+    rect rgb(255,220,220)
+      Q->>C: start_intent_log sees T, omits event ✗ SilenceIsThreadLocal
+    end
+  end
   C->>S: BEGIN
   C->>C: ensure restores T, also on failure
   opt restore succeeded
@@ -250,7 +260,7 @@ sequenceDiagram
   end
   C->>C: ensure restores nil
   T->>C: release lock
-  Q->>C: take lock with original instrumenter
+  Q->>C: take lock with the instrumenter chosen before waiting
 ```
 
 ### Switches
@@ -328,7 +338,7 @@ Three more constants, and three more values of `UserSavepoint`, are other fixes 
 | `SubStart`, `SubDone` | a subscriber of `start_transaction.active_record` or `transaction.active_record`: nothing, or one statement of the application, and the rescue around it. `Materialized` calls it from `materialize!` and `restore!`, `XRestart` from a restart, and `ENotify` from `begin_transaction(_lazy: false)` before #60655, before the transaction is pushed |
 | `AppBeginAborted` | `within_new_transaction` in a transaction that is aborted: `TransactionAborted` |
 | `AppLeave` | the end of a block whose transaction the adapter does not have any more |
-| `AppBeginEager`, `EStart`, `EPush` | `begin_transaction(_lazy: false)`, as the fixtures call it: `materialize!` at once. Only in the configurations that say so |
+| `AppBeginEager`, `EStart`, `EPush` | `begin_transaction(_lazy: false)`: `materialize!` at once. Only in the configurations that say so |
 | `AppSavepoint`, `UStart`, `UDone` | `create_savepoint("first")` called by the application inside a transaction block, then `rollback_to_savepoint("first")` or `release_savepoint("first")` in that block. Only in the configurations that say so |
 | `RSavepoint` | a variant not in rails/rails: `restore!` sends the application's `SAVEPOINT` again |
 | `AppQuery`, `AppVerify`, `AppBegin`, `AppClose` | what the application calls: a query with or without `allow_retry`, `verify!` (or a checkout of a pinned connection, whose `#verify` calls it unless the transactions are not `restorable?`), `begin_transaction` (a real transaction, one that restarts its parent, or a savepoint), and `commit_transaction` or `rollback_transaction` at the end of a block, of which only the commit dirties the parent, with what the block did or with its `RELEASE SAVEPOINT` |
@@ -417,9 +427,9 @@ With `subscribers_restore` the start event of a restore has a subscriber too, an
 
 The restart checks also check `InstrumenterStarted`, `RestartKeepsWrite`, `RecordOnParent`, `RestartPaired` and `RecordsRolledBack`. They allow nine frames for eager begin and nested notifications. With `RollbackRetries` the two statements of a restart can each reconnect on entry and on retry, with two attempts per reconnect. `AttemptsBounded` holds with eight, not the usual six: the model reaches seven connects with six dropped round trips.
 
-### Design: #60684
+### Lazy transactional fixtures on main
 
-`FixtureSpec`, with the two switches on, one retry and up to two drops per call. `TestBeginOnce` rejects a second `BEGIN` on a live transaction. `NoWriteOutsideTestTx` remembers an autocommit across calls, `SilenceIsThreadLocal` checks both the other thread's choice and the context at each depth. A failed checkout never reaches teardown's `ensure`; `RollbackSendsNothingUnbegun` checks that no transaction SQL is started and that a completed teardown leaves no transaction and a verified connection.
+`FixtureSpec`, with `LockedMaterialize` and `LocalSilence` both on, one retry and up to two drops per call. `TestBeginOnce` rejects a second `BEGIN` on a live transaction. `NoWriteOutsideTestTx` remembers an autocommit across calls, `SilenceIsThreadLocal` checks both the other thread's choice and the context at each depth. A failed checkout never reaches teardown's `ensure`; `RollbackSendsNothingUnbegun` checks that no transaction SQL is started and that a completed teardown leaves no transaction and a verified connection.
 
 | Configuration | Meaning | Result |
 |---|---|---|
@@ -428,7 +438,14 @@ The restart checks also check `InstrumenterStarted`, `RestartKeepsWrite`, `Recor
 | `fixture_teardown` | checkout calls `verify!` with a lazy fixture, then rollback and unpin | holds, 79 states |
 | `fixture_configure` | boundary below: no drops, a subscriber to configuration SQL on the same thread | `RollbackErasesWrite` violated in 32 states |
 
-With `LockedMaterialize` off, `NoWriteOutsideTestTx` fails in 18 states. With `LocalSilence` off, `SilenceIsThreadLocal` fails. So does clearing to nil instead of restoring the previous context, or skipping restoration on an exception.
+The following configurations mutate #60684; neither describes the eager fixture before it.
+
+| Configuration | Mutation | Result |
+|---|---|---|
+| `fixture_without_locked_materialize` | `fixture_restore`, without the second materialization under the lock | `NoWriteOutsideTestTx` violated |
+| `fixture_global_silence` | `fixture_nested`, with silencing shared across threads | `SilenceIsThreadLocal` violated |
+
+`SilenceIsThreadLocal` also failed in one-off checks where the `ensure` cleared the previous context to nil or skipped restoration on an exception.
 
 ### Checked once, not in `bin/check`
 
@@ -438,52 +455,6 @@ With three nested transactions (`MaxTx = 3`, `DepthBound = 7` in each named conf
 |---|---|
 | `retries_two` and `deadline` | hold, 215,222 and 801,693 states |
 | `rescues_retries_two` and `rescues_deadline` | hold, 262,398 and 810,001 states |
-
-### Two PostgreSQL sequences, not interleaving findings
-
-### A timezone change before fixture teardown
-
-`timezone_reconnect_test.rb` reproduces the [CI failure](https://github.com/rails/rails/pull/60684#pullrequestreview-6404964300) without a second thread. The `:local` mapping belongs to the **original** pool. A query before fixture setup leaves it behind, and the global default goes back to `:utc`. An eager `BEGIN` used to refresh the mapping through `type_casted_binds`. A lazy fixture can reach pool replacement without issuing a statement.
-
-Replacing the pool disconnects its pinned adapter and clears its transaction manager. This is **not** `fixture_teardown`, where the manager survives. Here `lease_connection` fails before `transaction_open?` and before the `ensure` that unpins. The `SET` is too early for the resets in `add_pg_decoders`.
-
-```mermaid
-sequenceDiagram
-  participant T as test thread
-  participant P as original pool
-  participant A as PostgreSQLAdapter
-  participant C as new PG connection
-  T->>A: SELECT with default_timezone local
-  T->>T: restore UTC
-  T->>P: pin, begin lazy fixture, no SQL
-  T->>P: establish_connection replaces pool, disconnect!
-  T->>P: teardown lease_connection
-  Note over T: checkout holds connection lock then pool monitor
-  P->>A: verify!, reconnect!, configure_connection
-  A->>A: SET SESSION, type_casted_binds, timezone changed
-  rect rgb(255,220,220)
-    A->>C: old timestamp decoder, add_coder on TypeMapAllStrings ✗ NoMethodError
-  end
-```
-
-**Fix checked.** [#60689](https://github.com/rails/rails/pull/60689) (`d9f17527e18`) clears `@timestamp_decoder` and `@mapped_default_timezone` with the other state of a new connection. Moving the two resets from `add_pg_decoders` to the start of `configure_connection` also worked. Neither requires an eager fixture.
-
-```mermaid
-sequenceDiagram
-  participant T as teardown thread
-  participant A as PostgreSQLAdapter
-  participant C as new PG connection
-  Note over T: holds connection lock and pool monitor
-  T->>A: reconnect!, clear_cache!(new_connection: true)
-  alt #60689
-    A->>A: forget decoder and mapped timezone here
-  else alternative checked
-    A->>A: forget both on entry to configure_connection
-  end
-  A->>C: SET SESSION without updating a stale decoder
-  A->>C: add_pg_decoders installs TypeMapByOid, then add_coder
-  T->>A: no transaction open, reset! and unpin
-```
 
 ### Boundary: a write from a subscriber of configuration SQL
 
@@ -508,9 +479,9 @@ sequenceDiagram
   T->>S: SELECT still finds the row
 ```
 
-Both tests run in their own process with PostgreSQL and the stand-in for `cases/helper`. On `e677d4263aa` the timezone case passes and `configure_subscriber_test.rb` finds one row instead of zero. On `22a2a9ebee9` the first raises `NoMethodError` and the second still finds the row, ten runs each. Applying #60689 to that head or moving the resets as above makes the timezone case pass, ten runs each.
+`configure_subscriber_test.rb` expects no row after teardown. In its own PostgreSQL process it still finds one on `f45ac39814e` (three runs), as it did with eager fixtures on `e677d4263aa`.
 
-## Replays
+### Replay configurations
 
 | Configuration | The code before | Result |
 |---|---|---|
@@ -563,6 +534,48 @@ Both tests run in their own process with PostgreSQL and the stand-in for `cases/
 Two more designs for `before_60349` held and are not kept as configurations, as #60349 is neither: `savepoint_resent_no_restart`, `savepoint_resent` where a transaction with a savepoint is not restarted either, held in 346,968 states, and `savepoint_no_restore`, where such a transaction is neither restored nor restarted and stays clean, in 212,542. Their values of `UserSavepoint` stay in the model.
 
 ## Replays
+
+### A timezone change before fixture teardown (#60689)
+
+`timezone_reconnect_test.rb` reproduces the [CI failure](https://github.com/rails/rails/pull/60684#pullrequestreview-6404964300) without a second thread. The `:local` mapping belongs to the **original** pool. A query before fixture setup leaves it behind, and the global default goes back to `:utc`. An eager `BEGIN` used to refresh the mapping through `type_casted_binds`. A lazy fixture can reach pool replacement without issuing a statement.
+
+Replacing the pool disconnects its pinned adapter and clears its transaction manager. This is **not** `fixture_teardown`, where the manager survives. Here `lease_connection` fails before `transaction_open?` and before the `ensure` that unpins. The `SET` is too early for the resets in `add_pg_decoders`.
+
+```mermaid
+sequenceDiagram
+  participant T as test thread
+  participant P as original pool
+  participant A as PostgreSQLAdapter
+  participant C as new PG connection
+  T->>A: SELECT with default_timezone local
+  T->>T: restore UTC
+  T->>P: pin, begin lazy fixture, no SQL
+  T->>P: establish_connection replaces pool, disconnect!
+  T->>P: teardown lease_connection
+  Note over T: checkout holds connection lock then pool monitor
+  P->>A: verify!, reconnect!, configure_connection
+  A->>A: SET SESSION, type_casted_binds, timezone changed
+  rect rgb(255,220,220)
+    A->>C: old timestamp decoder, add_coder on TypeMapAllStrings ✗ NoMethodError
+  end
+```
+
+**Fix.** [#60689](https://github.com/rails/rails/pull/60689), merged as `fff4b0de74e`, moves the resets of `@timestamp_decoder` and `@mapped_default_timezone` from `add_pg_decoders` to the start of `configure_connection`, before any `SET`. It does not change `clear_cache!` or require an eager fixture.
+
+```mermaid
+sequenceDiagram
+  participant T as teardown thread
+  participant A as PostgreSQLAdapter
+  participant C as new PG connection
+  Note over T: holds connection lock and pool monitor
+  T->>A: reconnect!, configure_connection
+  A->>A: forget decoder and mapped timezone before configuration SQL
+  A->>C: SET SESSION without updating a stale decoder
+  A->>C: add_pg_decoders installs TypeMapByOid, then add_coder
+  T->>A: no transaction open, reset! and unpin
+```
+
+`timezone_reconnect_test.rb` passes on `f45ac39814e` and errors in teardown with `NoMethodError` if just #60689’s PostgreSQL adapter change is reverted, three runs each. It passes on both `fff4b0de74e` and its first parent `f5668579b49`: the eager fixture sends `BEGIN` in setup and refreshes the decoder before teardown on both. Rails’ own #60689 test instead reconnects the adapter directly.
 
 ### A query of `configure_connection` reconnects inside `reconnect!`
 
@@ -1538,7 +1551,7 @@ sequenceDiagram
 
 [#60655](https://github.com/rails/rails/pull/60655), merged as `d3b65de9600`, fixes eager begin and changes the order of restart notifications. Its library diff matches the one the model checked at `c845dd035ab`. The additional change on the PR head skips the SQLite pending-restore test under the Ractor proxy.
 
-**A deadlock rescued in the eager start notification.** `before_60655_eager`, `NoAutocommit`. Before the fix, `begin_transaction` with lazy transactions disabled (after `raw_connection`, or with `_lazy: false` as in the fixtures) sent `BEGIN` before pushing. A start subscriber could rescue a deadlock; `abort!` saw no transaction, and the block's statements were committed by themselves. A nested savepoint already had a parent on the stack that could be invalidated. With the fix the manager materializes parents first, pushes, and materializes under the guard, unless the child already delegates `materialized?` to a materialized parent. Without that second check, an eager child of a lazy restartable parent sends a second `BEGIN` (`eager_double_begin`).
+**A deadlock rescued in the eager start notification.** `before_60655_eager`, `NoAutocommit`. Before the fix, `begin_transaction` with lazy transactions disabled (after `raw_connection`, or with `_lazy: false`) sent `BEGIN` before pushing. A start subscriber could rescue a deadlock; `abort!` saw no transaction, and the block's statements were committed by themselves. A nested savepoint already had a parent on the stack that could be invalidated. With the fix the manager materializes parents first, pushes, and materializes under the guard, unless the child already delegates `materialized?` to a materialized parent. Without that second check, an eager child of a lazy restartable parent sends a second `BEGIN` (`eager_double_begin`).
 
 ```mermaid
 sequenceDiagram
@@ -1707,6 +1720,7 @@ sequenceDiagram
 ## Not modelled
 
 - outside the fixture checks, other threads on the connection's lock and the pool;
+- #59822's executor deadlines on checkout, connect, verification, retry backoff and query; a deadline can discard the connection and invalidate the transaction. The `deadline` configurations check only `retry_deadline`;
 - in the fixture checks, a race before pinning or at unpin, concurrent manual silencing outside the monitor, fibers, `transaction(isolation:)`, eager fixtures without thread locking, Ractor proxy dispatch, explicit fixture commit or restart, and a disconnect that discards the manager. The waiter uses a shared adapter directly. The application savepoint is opened by `begin_transaction`, not a block holding the monitor. Only one subscriber per event can write; except in `fixture_configure`, SQL events have no subscribers;
 - `@unconfigured_connection`;
 - `raw_connection` handed out (`@raw_connection_dirty`);
@@ -1729,4 +1743,4 @@ sequenceDiagram
 - the statement cache;
 - more than one savepoint of the application, or one used from a nested block;
 - an eager transaction that restarts a parent whose restore is pending. The model does include an eager restart of a lazy parent with no restore pending, for both kinds of parent, since #60655;
-- what the concrete adapters do differently: `reconnect` on PostgreSQL resets the connection in place.
+- what the concrete adapters do differently: PostgreSQL can reset a live connection in place. The decoder setup following a reconnect is checked only in Ruby.

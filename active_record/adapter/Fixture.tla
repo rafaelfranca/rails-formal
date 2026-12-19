@@ -1,8 +1,10 @@
 ---------------------------- MODULE Fixture -------------------------------
-(* rails/rails#60684, 22a2a9ebee9 on e677d4263aa. Run Adapter's call stack
-   under the pinned connection's monitor. A second thread can still read the
-   manager, the flags and the instrumenter before it takes that monitor.
-   The first thread already has the monitor when the second arrives. *)
+(* Lazy fixtures, as merged in rails/rails f45ac39814e (#60684). Run Adapter's
+   call stack under the pinned connection's monitor. A second thread can
+   still read the manager, the flags and the instrumenter before taking it.
+   The first thread already has the monitor when the second arrives.
+   LockedMaterialize and LocalSilence are TRUE on main. FALSE mutates the
+   lazy fixture code; before #60684 the fixture began eagerly. *)
 EXTENDS Adapter
 CONSTANTS Scenario, LockedMaterialize, LocalSilence
 VARIABLES phase, reader, manager, context, scopes, escaped
@@ -83,8 +85,9 @@ Release ==
   /\ result' = "none"
   /\ UNCHANGED <<manager, stack, exc, ad, tms, cur, srv, app, env, history>>
 
-\* without_sql_notifications wraps the entire transaction statement, not
-\* just perform_query. A reconnect inside it can itself enter this scope.
+\* with_sql_notifications wraps the entire fixture transaction statement,
+\* not just perform_query. A reconnect inside it can enter this scope again.
+\* Only begin, savepoint and rollback are reached here; a fixture does not commit.
 Depth == Len(stack)
 InScope == scopes # <<>> /\ Head(scopes).depth = Depth
 Leaving == scopes # <<>> /\ Head(scopes).depth > Depth
