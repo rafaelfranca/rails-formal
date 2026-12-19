@@ -95,7 +95,7 @@ The Ruby tests next to each model run against the real Rails code, at the commit
 - The test of a **fixed** finding asserts the fixed behaviour: it fails on the parent commit of the fix, and passes on the commit the model is pinned to.
 - The test of an **open** finding says in its header what it asserts. Those of the pool, of `load_async` (`reader_touches_test.rb`) and of parallel tests assert the hazard, so they pass while it exists. Those of `active_record/interrupt` assert what should hold, so they fail while it exists.
 
-The adapter also has two [PostgreSQL sequences](active_record/adapter/README.md#two-postgresql-sequences-not-interleaving-findings) checked for #60684, and the interrupt model one for `reset!` after `abandon_connection`, [open with a fix design](active_record/interrupt/README.md#a-postgresql-sequence-reset-after-abandon_connection). They assert the intended behaviour, not the hazard.
+The adapter also has two [PostgreSQL sequences](active_record/adapter/README.md#two-postgresql-sequences-not-interleaving-findings) checked for #60684, and the interrupt model one for `reset!` after `abandon_connection`, [fixed in Rails' unmerged `a817af08297`](active_record/interrupt/README.md#a-postgresql-sequence-reset-after-abandon_connection). They assert the intended behaviour, not the hazard.
 
 ### In a rails/rails checkout
 

@@ -1,16 +1,16 @@
 # frozen_string_literal: true
 
-# A sequence on one thread, not a finding of the model. Run by itself:
-#   PGDATABASE=activerecord_unittest .ultimate/ruby/run <sha> <this file>
-# or copy it to activerecord/test/cases/ and run it on each adapter:
+# A sequence on one thread, not a finding of the model. Copy into
+# activerecord/test/cases/ and run on each adapter:
 #   ARCONN=postgresql bin/test test/cases/reset_after_deadline_test.rb
-# The first query of a transactional test runs past its deadline, and
-# abandon_connection keeps the invalidated transactions. Teardown sees no open
-# transaction and calls reset!. PostgreSQLAdapter#reset! has no raw connection,
-# so it calls connect!, whose verify! raises before the transactions are
-# reset: on ab05a255bf9 teardown raises DeadlineExceededError on PostgreSQL,
-# and the connection it checks in raises on every query. SQLite, Mysql2 and
-# Trilogy alias reset! to reconnect! and pass.
+# or run it in place with PGDATABASE set, as the top-level README says.
+# A transactional test whose first query runs past its deadline: teardown sees
+# no open transaction and calls reset!. PostgreSQLAdapter#reset! has no raw
+# connection, so it calls connect!, whose verify! raises in raise_if_aborted
+# before the transactions are reset, and the pinned connection goes back to
+# the pool with them. Fails on PostgreSQL on e01e9598f0b and passes on
+# a817af08297, which resets the transactions first. SQLite, Mysql2 and
+# Trilogy alias reset! to reconnect! and pass on both.
 require "cases/helper"
 
 class ResetAfterDeadlineTest < ActiveRecord::TestCase
