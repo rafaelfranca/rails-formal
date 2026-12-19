@@ -2,13 +2,11 @@
 
 # Copy with postgresql_helper.rb into activerecord/test/cases/, then:
 #   PGDATABASE=activerecord_unittest bin/test test/cases/abandon_rollback_test.rb
-# abandon_live.cfg, RollbackEndsTransaction. rails/rails#59822's
-# abandon_connection invalidates the transaction before disconnect! closes the
-# connection. An interrupt from another thread between the two keeps the
-# connection open; the invalidated transaction then sends no ROLLBACK, the
-# connection is checked in inside it, and the next request's transaction
-# commits the row the application rolled back. Open: fails on 218cc3ff974 and
-# on 211bd692f8.
+# before_60738.cfg, RollbackEndsTransaction. An interrupt from another thread
+# before the close used to leave an invalidated transaction on the open
+# connection. It sent no ROLLBACK and the next request committed its row.
+# #60738 invalidates only after the close; fails on 89f8c447ae4 and passes on
+# ab05a255bf9.
 require_relative "postgresql_helper"
 
 class AbandonRollbackTest < ActiveRecord::TestCase
@@ -19,10 +17,9 @@ class AbandonRollbackTest < ActiveRecord::TestCase
     pool = new_pool(pool: 1)
     connection = pool.checkout
     target = Thread.current
-    connection.transaction_manager.define_singleton_method(:abandon!) do |error|
-      super(error)
-      singleton_class.remove_method(:abandon!)
-      # An interrupt from another thread as abandon! returns, before disconnect!.
+    connection.define_singleton_method(:disconnect!) do
+      singleton_class.remove_method(:disconnect!)
+      # An interrupt from another thread before the close.
       Thread.new { target.raise(Interrupted) }.join
     end
     interrupted = nil

@@ -2,11 +2,12 @@
 
 # Copy into activerecord/test/cases/ and run:
 #   bin/test -a sqlite3 test/cases/abandon_connection_test.rb
-# The first two replay the interrupt once disconnect! returned: the unmasked
-# one fails on 218cc3ff974 and passes on 211bd692f8. The last two are open:
-# they assert what should hold and fail on both. One has an interrupt from
-# another thread at the ensure's assignment, the other as abandon! returns,
-# before disconnect! closes the connection.
+# before_59822, before_59822_write: the unmasked test replays rails/rails#59822's
+# ensure; it fails on its first parent bc248ac993c (no abandon_connection) and
+# on its head 218cc3ff974, and passes on 9fd9f601e0e. before_60738: the tests
+# of an interrupt before and after the close replay #60738; they fail on
+# 89f8c447ae4 and pass on ab05a255bf9. Open (abandon_gap): an interrupt at the
+# ensure's write back, which only a line hook delivers; fails on every sha.
 require "cases/helper"
 require "active_record/connection_adapters/sqlite3_adapter"
 require "tmpdir"
@@ -22,6 +23,10 @@ class AbandonConnectionTest < ActiveRecord::TestCase
 
   def test_abandoning_does_not_override_the_callers_interrupt_mask
     assert_abandoned_transaction(masked: true)
+  end
+
+  def test_a_write_after_an_interrupt_following_the_close_raises_connection_not_established
+    assert_instance_of ActiveRecord::ConnectionNotEstablished, assert_abandoned_transaction(masked: false)
   end
 
   def test_an_interrupt_at_the_ensure_assignment_keeps_the_abandoned_transactions
@@ -40,12 +45,11 @@ class AbandonConnectionTest < ActiveRecord::TestCase
   end
 
   def test_an_interrupt_before_the_close_leaves_no_transaction_open
-    with_connection do |connection, database|
+    with_connection do |connection, _database|
       target = Thread.current
-      manager = connection.transaction_manager
-      manager.define_singleton_method(:abandon!) do |error|
-        super(error)
-        singleton_class.remove_method(:abandon!)
+      connection.define_singleton_method(:disconnect!) do
+        singleton_class.remove_method(:disconnect!)
+        # An interrupt from another thread before the close.
         Thread.new { target.raise(Interrupted) }.join
       end
       rescued_then_rollback(connection) { execute_past_deadline(connection, hook: false) }
@@ -87,7 +91,10 @@ class AbandonConnectionTest < ActiveRecord::TestCase
     end
 
     def count(database)
-      SQLite3::Database.new(database, readonly: true) { |reader| reader.get_first_value("SELECT COUNT(*) FROM writes") }
+      reader = SQLite3::Database.new(database, readonly: true)
+      reader.get_first_value("SELECT COUNT(*) FROM writes")
+    ensure
+      reader&.close
     end
 
     def assert_abandoned_transaction(masked:)
@@ -95,6 +102,7 @@ class AbandonConnectionTest < ActiveRecord::TestCase
         # Reconnecting must see the same table, not a fresh in-memory database.
         database = File.join(directory, "abandon.sqlite3")
         connection = ActiveRecord::ConnectionAdapters::SQLite3Adapter.new(database: database)
+        assert connection.respond_to?(:abandon_connection), "no abandon_connection before rails/rails#59822"
         connection.execute("CREATE TABLE writes (id INTEGER NOT NULL)")
         original_manager = connection.transaction_manager
         query_error = write_error = manager = open_transactions = nil
@@ -113,7 +121,7 @@ class AbandonConnectionTest < ActiveRecord::TestCase
             open_transactions = connection.open_transactions
             begin
               connection.execute("INSERT INTO writes VALUES (1)")
-            rescue ActiveRecord::DeadlineExceededError => error
+            rescue ActiveRecord::DeadlineExceededError, ActiveRecord::ConnectionNotEstablished => error
               write_error = error
             end
             raise ActiveRecord::Rollback
@@ -139,14 +147,15 @@ class AbandonConnectionTest < ActiveRecord::TestCase
         assert_same original_manager, manager
         assert_equal 1, open_transactions
         assert_equal 0, connection.open_transactions
-        assert_instance_of ActiveRecord::DeadlineExceededError, write_error
         if masked
+          assert_instance_of ActiveRecord::DeadlineExceededError, write_error
           assert_instance_of ActiveRecord::DeadlineExceededError, query_error
           assert transaction_returned, "the interrupt arrived before leaving the caller's mask"
           assert_instance_of Interrupted, deferred_interrupt
         else
           assert_instance_of Interrupted, query_error
         end
+        write_error
       ensure
         connection&.disconnect!
       end

@@ -1,8 +1,8 @@
 # `active_record/interrupt`
 
-A query abandoned by an exception that is not a `StandardError`: `Timeout.timeout`, `Thread#raise`, a fiber scheduler's cancel, `Thread#kill`. `Interrupt.tla` covers `AbstractAdapter`, `PostgreSQLAdapter` and `ConnectionPool` as of rails/rails `7e7389cdaaad`, together with the server's side of each connection. `Masks.tla` checks the adapter, its locks and the Active Support cache pool's interrupt masks as of `ca1c06298ac`.
+A query abandoned by an exception that is not a `StandardError`: `Timeout.timeout`, `Thread#raise`, a fiber scheduler's cancel, `Thread#kill`. `Interrupt.tla` covers `AbstractAdapter`, `PostgreSQLAdapter` and `ConnectionPool` as of rails/rails `7e7389cdaaad`, together with the server's side of each connection. `Masks.tla` checks the adapter, its locks and the Active Support cache pool's interrupt masks as of `ca1c06298ac`, and `Abandon.tla`, which extends it, checks `AbstractAdapter#abandon_connection` as of `ab05a255bf9`.
 
-[rails/rails#60066](https://github.com/rails/rails/issues/60066) is the bug. [#60105](https://github.com/rails/rails/pull/60105) fixes it, and merged as `bd1d29a32690` with three changes this model was used to design (A, B and D below). [#60545](https://github.com/rails/rails/pull/60545) is the fourth, C, and merged as `599c887858bc`. Five more findings of the model are fixed: [#60561](https://github.com/rails/rails/pull/60561) keeps a `COMMIT` from reconnecting while a query is in flight, which widens B, and merged as `2a215b2ee499`; [#60562](https://github.com/rails/rails/pull/60562) keeps a transaction block in its transaction when a reconnect fails, E below, and merged as `96a9114192cb`; [#60564](https://github.com/rails/rails/pull/60564) keeps a connection that a transaction block threw away from being connected again, F below, and merged as `d02ce181e085`; [#60594](https://github.com/rails/rails/pull/60594) defers interrupts for all of the `ensure` that throws a connection away, G below, and merged as `c1c937c7c141`; and [#60598](https://github.com/rails/rails/pull/60598) takes a transaction that an interrupt left on the stack off it there, and merged as `8b2071180a6a`. [#60597](https://github.com/rails/rails/pull/60597), a finding of the adapter model, reconnects before `commit_transaction` pops its transaction, and merged as `a42d5fc731f7`; here it closes one of the traces of three interrupts before a `COMMIT`. [#59172](https://github.com/rails/rails/pull/59172), for a checkout behind maintenance that stalls, merged as `bf7957a6acc4` and is replayed here too.
+[rails/rails#60066](https://github.com/rails/rails/issues/60066) is the bug. [#60105](https://github.com/rails/rails/pull/60105) fixes it, and merged as `bd1d29a32690` with three changes this model was used to design (A, B and D below). [#60545](https://github.com/rails/rails/pull/60545) is the fourth, C, and merged as `599c887858bc`. Five more findings of the model are fixed: [#60561](https://github.com/rails/rails/pull/60561) keeps a `COMMIT` from reconnecting while a query is in flight, which widens B, and merged as `2a215b2ee499`; [#60562](https://github.com/rails/rails/pull/60562) keeps a transaction block in its transaction when a reconnect fails, E below, and merged as `96a9114192cb`; [#60564](https://github.com/rails/rails/pull/60564) keeps a connection that a transaction block threw away from being connected again, F below, and merged as `d02ce181e085`; [#60594](https://github.com/rails/rails/pull/60594) defers interrupts for all of the `ensure` that throws a connection away, G below, and merged as `c1c937c7c141`; and [#60598](https://github.com/rails/rails/pull/60598) takes a transaction that an interrupt left on the stack off it there, and merged as `8b2071180a6a`. [#60597](https://github.com/rails/rails/pull/60597), a finding of the adapter model, reconnects before `commit_transaction` pops its transaction, and merged as `a42d5fc731f7`; here it closes one of the traces of three interrupts before a `COMMIT`. [#59172](https://github.com/rails/rails/pull/59172), for a checkout behind maintenance that stalls, merged as `bf7957a6acc4` and is replayed here too. [#59822](https://github.com/rails/rails/pull/59822), Executor Deadlines, merged as `9fd9f601e0e` with the `ensure` this model checked, and [#60738](https://github.com/rails/rails/pull/60738) moves its invalidation after the close, as checked, and merged as `ab05a255bf9`.
 
 Since `cdd145228daa`, [#60658](https://github.com/rails/rails/pull/60658) guards a reconnect retry after a subscriber wrote, refuses a missing raw connection inside a transaction it cannot restore, and checks for an aborted transaction after verification or reconnect. [#60650](https://github.com/rails/rails/pull/60650) takes the adapter lock before the intent mutex in the async executor, and [#60672](https://github.com/rails/rails/pull/60672) reports cancellation when the async session ends before execution. [#60662](https://github.com/rails/rails/pull/60662) changes callback compilation, which neither graph models. Neither adapter lock, the PostgreSQL adapter nor the Active Record pool changed. [#60674](https://github.com/rails/rails/pull/60674) changes the masks in `keep_transactions_on_failure` and `ActiveSupport::ConnectionPool#with`; the server graph still models the earlier `keep_transactions_on_failure` and has neither subscribers nor an async executor.
 
@@ -29,9 +29,9 @@ The models follow the Rails main branch, not release branches. Rails 8.1 has the
 | A checkout waits behind a `preconnect` that the server does not answer, and raises ([#58990](https://github.com/rails/rails/issues/58990)) | `before_59172`, `before_59172_raises` | fixed: the wait stays, bounded, and no longer raises (`stalled_main`, `stalled_main_waits`) | [#59172](https://github.com/rails/rails/pull/59172) | `stalled_server_test.rb` |
 | A lock overrides the mask of `throw_away!` and the removed connection stays open | `before_60644`, `before_60654` and their `_leak` variants | fixed | #60644 (owner check), #60654 (thread monitor) | `interrupt_mask_test.rb` |
 | A reconnect or the cache pool overrides an application's `:never` | `before_60674_reconnect`, `before_60674_cache` | fixed | #60674 | `interrupt_mask_test.rb` |
-| An interrupt once `disconnect!` in `abandon_connection` replaced the transactions: the next write autocommits past the outer `ActiveRecord::Rollback` | `abandon_head`, `abandon_head_write` | on #59822's head, `218cc3ff974`; fixed by `211bd692f8` (`abandon_ensure`) | byroot/rails#4 | `abandon_connection_test.rb` |
-| The same, with the interrupt at the `ensure`'s assignment, which Ruby 3.4 delivers only to a line hook | `abandon_gap`, `abandon_gap_write` | with `211bd692f8` | none without `handle_interrupt` | `abandon_connection_test.rb` |
-| An interrupt after `abandon!` and before the close: the outer rollback sends no `ROLLBACK`, the connection is checked in inside the transaction, and on PostgreSQL the next request commits the rolled-back row | `abandon_live` | on the head and with `211bd692f8` | `abandon!` after the close (`abandon_late`), a design | `abandon_connection_test.rb`, `abandon_rollback_test.rb` |
+| An interrupt once `disconnect!` in `abandon_connection` replaced the transactions: the next write autocommits past the outer `ActiveRecord::Rollback` | `before_59822`, `before_59822_write` | fixed before it merged: on #59822's head, `218cc3ff974` | the `ensure` in #59822 | `abandon_connection_test.rb` |
+| An interrupt after `abandon!` and before the close: the outer rollback sends no `ROLLBACK`, the connection is checked in inside the transaction, and on PostgreSQL the next request commits the rolled-back row | `before_60738` | fixed; it came with #59822 | #60738 | `abandon_connection_test.rb`, `abandon_rollback_test.rb` |
+| An interrupt at the `ensure`'s write back, which Ruby 3.4 delivers only to a line hook: the next write autocommits | `abandon_gap`, `abandon_gap_write` | main | none without `handle_interrupt` | `abandon_connection_test.rb` |
 
 ## The model
 
@@ -168,7 +168,7 @@ The socket is live until `close`. `NoLeakedSocket` checks that once `throw_away!
 
 ### `abandon_connection` (`Abandon.tla`)
 
-[rails/rails#59822](https://github.com/rails/rails/pull/59822), Executor Deadlines, adds `AbstractAdapter#abandon_connection`, which a statement past its deadline calls from `check_deadline!`, the retry backoff, `downgrade_connection_after_error`, Trilogy's `active?` and the `rescue DeadlineExceededError` of `rollback_transaction`. Inside the adapter lock it invalidates the outermost transaction (`abandon!`), keeps `@transaction_manager`, calls `disconnect!`, which installs an empty `TransactionManager` before the concrete adapter closes the connection, and writes the kept manager back. On the head, `218cc3ff974`, that write is the next statement; with byroot/rails#4's `211bd692f8` it is the `ensure` of a `begin` around `disconnect!`.
+[rails/rails#59822](https://github.com/rails/rails/pull/59822), Executor Deadlines, adds `AbstractAdapter#abandon_connection`, which a statement past its deadline calls from `check_deadline!`, the retry backoff, `downgrade_connection_after_error`, Trilogy's `active?` and the `rescue DeadlineExceededError` of `rollback_transaction`. Inside the adapter lock it keeps `@transaction_manager`, calls `disconnect!`, which installs an empty `TransactionManager` before the concrete adapter closes the connection, writes the kept manager back in the `ensure` of a `begin` around `disconnect!`, and only then, since #60738, invalidates the outermost transaction (`transactions.abandon!`). On #59822's head, `218cc3ff974`, `abandon!` came first and the write back was the next statement after `disconnect!`; #59822 merged with the `ensure`, `abandon!` still first.
 
 `Abandon.tla` extends `Masks.tla`: its stack, its delivery of one `Thread#raise` and both adapter locks, whose cleanup runs as there. The thread is inside `within_new_transaction`, which holds the lock, with a materialized transaction. An optional caller's `Object => :never` encloses the statement only, so the application rescues the interrupt inside the transaction, writes, and raises `ActiveRecord::Rollback`. The steps are those of Ruby: the three of `abandon!`, the read of `@transaction_manager`, each assignment of `AbstractAdapter#disconnect!` (the new manager is one), the close and `@raw_connection = nil`, and the write back. SQLite's `disconnect!` takes the lock only in `super`; the PostgreSQL and MySQL ones reenter it around `super` and the close.
 
@@ -181,7 +181,7 @@ What the write after the rescue does is decided by what is left. An invalidated 
 | `RollbackEndsTransaction` | once the block has rolled back, the connection has no transaction open |
 | `MaskNotWeakened`, `Delivered`, `InsideCleared`, `MonitorExited` | as in `Masks.tla` |
 
-`Restores` is the shape: `head`, `ensure` (`211bd692f8`), `fallback` (that, with a `rescue Exception` that writes again and re-raises, as #60674's) and `late` (`211bd692f8` with `abandon!` after the `ensure`, a design). `Paths` is where it is called from: a statement on SQLite or on an adapter whose `disconnect!` takes the lock, the rescue of `rollback_transaction` (whose interrupt leaves no block to write and goes to #60594's `throw_away!`), and a savepoint's rollback. `TraceLine` allows delivery at the write back. On Ruby 3.4.13 the `ensure` is `getlocal`, `setinstancevariable`, neither of which checks for interrupts; a `TracePoint(:line)` at that line does, and so does a debugger. `abandon_connection_test.rb` uses one.
+`Restores` is the shape: `late` is main (#60738: `abandon!` after the `ensure`), `ensure` is #59822 as it merged (`abandon!` first), `head` its head `218cc3ff974`, and `fallback` is main with a `rescue Exception` that writes again and re-raises, as #60674's, a design. `Paths` is where it is called from: a statement on SQLite or on an adapter whose `disconnect!` takes the lock, the rescue of `rollback_transaction` (whose interrupt leaves no block to write and goes to #60594's `throw_away!`), and a savepoint's rollback. `TraceLine` allows delivery at the write back. On Ruby 3.4.13 the `ensure` is `getlocal`, `setinstancevariable`, neither of which checks for interrupts; a `TracePoint(:line)` at that line does, and so does a debugger. `abandon_connection_test.rb` uses one. #60738 says so in a comment there.
 
 ### Switches
 
@@ -271,19 +271,18 @@ One `Thread#raise` at most per thread. The waits have two threads, the rest one 
 
 ### `abandon_connection` (`Abandon.tla`)
 
-Every path and both locks, one interrupt. Checked with TLC and manyan, with the same results.
+Every path and both locks, one interrupt. Checked with TLC and manyan, with the same results, up to `1fa2c6c` of this repository; the replays of #59822 and #60738 rename those configurations and were checked with manyan only. Counts of violations are states in the trace.
 
 | Configuration | Result |
 |---|---|
-| `abandon_head`, `abandon_head_write` | `218cc3ff974`, no caller's mask: `ManagerRestored` violated in 26 states, `NoWriteEscapesRollback` in 41 |
-| `abandon_masked` | the head and `211bd692f8` inside the caller's `:never`, with a line hook: every property holds, 1,948 states |
-| `abandon_ensure` | `211bd692f8`, with and without the caller's mask, no line hook: `ManagerRestored`, `NoWriteEscapesRollback` and the lock properties hold, 2,843 states |
-| `abandon_gap`, `abandon_gap_write` | `211bd692f8` with a line hook at the write back: `ManagerRestored` violated in 40 states, `NoWriteEscapesRollback` in 43 |
-| `abandon_fallback` | the `rescue Exception` fallback with a line hook, and both masks: those properties hold, 2,899 states. One interrupt only: a second in the rescue has the same gap |
-| `abandon_live` | `211bd692f8`: `RollbackEndsTransaction` violated in 17 states |
-| `abandon_late` | `abandon!` after the `ensure`, both masks, no line hook: every property, `RollbackEndsTransaction` included, holds, 2,843 states |
+| `abandon_main` | main, with and without the caller's mask, no line hook: every property, `RollbackEndsTransaction` included, holds, 2,843 states |
+| `abandon_masked` | the head, #59822 and main inside the caller's `:never`, with a line hook: every property holds, 2,922 states |
+| `abandon_gap`, `abandon_gap_write` | main with a line hook at the write back: `ManagerRestored` violated in 32 states, `NoWriteEscapesRollback` in 35 |
+| `abandon_fallback` | main with the `rescue Exception` fallback, a line hook, and both masks: every property holds, 2,899 states. One interrupt only: a second in the rescue has the same gap |
+| `before_59822`, `before_59822_write` | #59822's head, `218cc3ff974`, no caller's mask: `ManagerRestored` violated in 26 states, `NoWriteEscapesRollback` in 41 |
+| `before_60738` | #59822 as merged, `abandon!` before `disconnect!`: `RollbackEndsTransaction` violated in 17 states |
 
-A mutation of `abandon_ensure` that writes the empty manager back violates `ManagerRestored`.
+A mutation of `abandon_main` that writes the empty manager back violates `ManagerRestored`.
 
 ### Server checks (`7e7389cdaaad`)
 
@@ -1401,13 +1400,11 @@ sequenceDiagram
 
 **Upstream.** Rails inlined `connection_pool` at `5a3d762481b9`. The gem in Rails' lockfile, 3.0.2, has the same `:never` and `:immediate` at `lib/connection_pool.rb:64,67`. In 3.0.3 lines 43–44 name them `DEFER_INTERRUPTS` and `IMMEDIATE_INTERRUPTS`; `with` nests them at lines 72 and 75. With both gems the guarded block was interrupted early too, with the one connection idle afterwards. This matters to the current Redis store: Rails' locked redis-client 0.28.0 calls the gem's `pool.with` (`lib/redis_client/pooled.rb:26,83`), so #60674 does not change that path.
 
-## Open findings
+### #59822 and #60738: an interrupt in `abandon_connection`
 
-### #59822: an interrupt in `abandon_connection`
+[#59822](https://github.com/rails/rails/pull/59822) merged as `9fd9f601e0e`. Against its first parent, `bc248ac993c`, it adds `abandon_connection`, with the write back of the transactions in the `ensure` this model checked (`afc7048adfd`), and `verify!` raising `raise_if_aborted` before `reconnect!` on a closed connection (`95262089b63`). The PostgreSQL trigger commit is not in it: `disable_referential_integrity` runs its trigger path under `ActiveSupport.with_deadline(Deadline::Null)` instead (`a1020a2652d`), which has no interleaving. [#60738](https://github.com/rails/rails/pull/60738) merged as `ab05a255bf9`: against its first parent, `89f8c447ae4`, it moves `transactions.abandon!(error)` after the `ensure`, adds a comment that only a line hook can interrupt the write back, and adds a test to Rails' `adapter_test.rb`. Between the old pin, `218cc3ff974`, and `ab05a255bf9`, `abstract_adapter.rb` changed only by those, and the rest of `activerecord/lib/active_record/connection_adapters` only by `referential_integrity.rb` and a type comment in `connection_handler.rb`.
 
-[#59822](https://github.com/rails/rails/pull/59822) is open; its head is `218cc3ff974`. byroot/rails#4, stacked on it, has `211bd692f8`, which moves the write back of the transactions into an `ensure`.
-
-**On the head** (`abandon_head`, `abandon_head_write`), an interrupt from another thread once `disconnect!` installed its empty `TransactionManager` skips the write back. A block that rescues it inside `transaction do` sees `open_transactions == 0`, and its next write reconnects and commits on its own. The outer `ActiveRecord::Rollback` rolls back nothing. Inside a caller's `Object => :never` around the statement it does not happen (`abandon_masked`): the interrupt waits until the statement has raised `DeadlineExceededError`; the Ruby test masks the whole transaction, where it waits until the block has rolled back. The write autocommits only outside the deadline that was exceeded, as with a nested `with_deadline`: under an exceeded executor deadline the reconnect raises in `check_deadline!`.
+**Before #59822 merged** (`before_59822`, `before_59822_write`), on its head `218cc3ff974`, an interrupt from another thread once `disconnect!` installed its empty `TransactionManager` skipped the write back. A block that rescued it inside `transaction do` saw `open_transactions == 0`, and its next write reconnected and committed on its own. The outer `ActiveRecord::Rollback` rolled back nothing. Inside a caller's `Object => :never` around the statement it does not happen (`abandon_masked`). The write autocommits only outside the deadline that was exceeded, as with a nested `with_deadline`: under an exceeded executor deadline the reconnect raises in `check_deadline!`. #59822 merged with the `ensure`. On main the next write raises `ConnectionNotEstablished`: the original manager, not yet invalidated, cannot restore a transaction the abandoned statement dirtied.
 
 ```mermaid
 sequenceDiagram
@@ -1418,12 +1415,11 @@ sequenceDiagram
   participant DB as SQLite database
   Note over T,A: holds @lock. A materialized transaction, a statement past its deadline
   T->>A: check_deadline!: abandon_connection(error)
-  A->>A: transaction_manager.abandon!(error)
   A->>A: transactions = @transaction_manager
   A->>A: disconnect!: reset_transaction,<br/>@transaction_manager = TransactionManager.new
   A->>DB: @raw_connection.close: SQLite rolls back
   S->>T: Thread#raise
-  alt before 211bd692f8
+  alt before #35;59822 merged: 218cc3ff974
     rect rgb(255, 225, 225)
       A--xA: @transaction_manager = transactions never runs
       T->>T: rescue the interrupt: open_transactions is 0
@@ -1431,17 +1427,15 @@ sequenceDiagram
       Note over T,DB: ✗ ManagerRestored, ✗ NoWriteEscapesRollback
     end
     T->>T: raise ActiveRecord::Rollback: nothing to roll back
-  else since 211bd692f8
+  else since #35;59822 merged: the ensure
     A->>A: ensure: @transaction_manager = transactions
     T->>T: rescue the interrupt: open_transactions is 1
-    T->>A: INSERT: raise_if_aborted raises DeadlineExceededError
+    T->>A: INSERT: ConnectionNotEstablished on main,<br/>DeadlineExceededError on 9fd9f601e0e
     T->>T: raise ActiveRecord::Rollback
   end
 ```
 
-**The `ensure`'s own window** (`abandon_gap`, `abandon_gap_write`). On Ruby 3.4.13 the `ensure` compiles to `getlocal` and `setinstancevariable`, and neither checks for pending interrupts, so ordinary MRI delivers nothing between the start of the `ensure` and the write. A `TracePoint(:line)` at that line does deliver there, as `abandon_connection_test.rb` shows, and so would a debugger or any VM that checks at line boundaries. Then the head's failure is back. A `rescue Exception` that writes again and re-raises, as in #60674, closes that for one interrupt (`abandon_fallback`). A second interrupt in the rescue has the same gap: only `handle_interrupt` closes it. #60674's `ensure` was different: it called methods, which do check.
-
-**Before the close** (`abandon_live`), on the head and with `211bd692f8`; the model checks it with `211bd692f8`, which is the head until `disconnect!`. `abandon!` invalidates the transaction before `disconnect!`. An interrupt between the two, once `abandon!` has returned, keeps the original manager and the open connection. The next write raises, as it should. But `RealTransaction#rollback` sends no `ROLLBACK` for an invalidated transaction, and marks it rolled back, so `within_new_transaction`'s `ensure` does not throw the connection away either. The connection goes back to the pool inside its transaction, with the first write in it, and `verify!` does not end it: `active?` is true. What the next request's `transaction do` does with it depends on the server. On PostgreSQL its `BEGIN` only warns, and its `COMMIT` commits the row the application rolled back: `abandon_rollback_test.rb` shows it. On MySQL the `BEGIN` commits it at once. On SQLite the `BEGIN` raises, and the transaction keeps its write lock.
+**Before #60738** (`before_60738`), on `9fd9f601e0e`, `abandon!` invalidated the transaction before `disconnect!`. An interrupt between the two kept the original manager and the open connection. `RealTransaction#rollback` sends no `ROLLBACK` for an invalidated transaction, and marks it rolled back, so `within_new_transaction`'s `ensure` did not throw the connection away either. The connection went back to the pool inside its transaction, with the first write in it, and `verify!` did not end it: `active?` is true. On PostgreSQL the next request's `BEGIN` only warns, and its `COMMIT` committed the row the application rolled back: `abandon_rollback_test.rb` shows it. On MySQL the `BEGIN` commits it at once. On SQLite the `BEGIN` raises, and the transaction keeps its write lock. #60738 invalidates only once the connection is closed: an interrupt before the close leaves the transaction valid and the outer rollback sends its `ROLLBACK` (`abandon_main`).
 
 ```mermaid
 sequenceDiagram
@@ -1452,7 +1446,7 @@ sequenceDiagram
   participant DB as SQLite database
   Note over T,A: holds @lock. BEGIN and a first INSERT sent
   T->>A: check_deadline!: abandon_connection(error)
-  alt 211bd692f8
+  alt before #35;60738: 9fd9f601e0e
     A->>A: transaction_manager.abandon!(error): invalidated
     S->>T: Thread#raise, before disconnect!
     T->>T: rescue the interrupt. INSERT raises DeadlineExceededError
@@ -1460,7 +1454,7 @@ sequenceDiagram
     rect rgb(255, 225, 225)
       Note over T,DB: ✗ RollbackEndsTransaction: the transaction stays open,<br/>open_transactions is 0
     end
-  else abandon! after the ensure (abandon_late)
+  else since #35;60738: abandon! after the ensure
     A->>A: transactions = @transaction_manager
     S->>T: Thread#raise, before disconnect!
     T->>T: rescue the interrupt. INSERT runs in the transaction
@@ -1468,9 +1462,35 @@ sequenceDiagram
   end
 ```
 
-Moving `abandon!` after the `ensure` (`abandon_late`) holds every property with both masks. When the interrupt arrives after the close the transactions are not invalidated: the next write raises `ConnectionNotEstablished`, since a transaction the abandoned statement dirtied cannot be restored, rather than `DeadlineExceededError`. A clean one, where the deadline was found before the statement was sent, is restored on a new connection and the write goes into it, inside the transaction; the model counts that as refused, which changes no result. Applied to `211bd692f8` in a clone, the test of the window before the close passes; the replay of the head then errors with that `ConnectionNotEstablished`, which it does not rescue.
+When the deadline is found before the statement is sent the transaction may be clean, and a clean one is restored on a new connection by the next write, which then goes into it, inside the transaction; the model counts that as refused, which changes no result.
 
-**`verify!` (`b1dd83a924`)** raises `raise_if_aborted` before `reconnect!` when the connection is closed, so an abandoned connection raises `DeadlineExceededError` rather than the `ConnectionFailed` of `reconnect!`'s `restorable?` check. That check is the same as before, and runs only for an aborted transaction, which it refuses anyway. The `return if @needs_reconnect` of #60673 and the raises of #60658 after verification are where they were. Read, not modelled: neither model has deadlines. The PostgreSQL trigger commit, `db5b9b21a8`, has no interleaving and is out of scope.
+## Open findings
+
+### The `ensure`'s write back in `abandon_connection`
+
+`abandon_gap`, `abandon_gap_write`, on main. On Ruby 3.4.13 the `ensure` compiles to `getlocal` and `setinstancevariable`, and neither checks for pending interrupts, so ordinary MRI delivers nothing between the start of the `ensure` and the write. A `TracePoint(:line)` at that line does deliver there, as `abandon_connection_test.rb` shows, and so would a debugger or any VM that checks at line boundaries. Then the failure of #59822's head is back: the next write reconnects and autocommits. #60738 documents it in a comment and leaves it open. A `rescue Exception` that writes again and re-raises, as in #60674, closes that for one interrupt (`abandon_fallback`). A second interrupt in the rescue has the same gap: only `handle_interrupt` closes it. #60674's `ensure` was different: it called methods, which do check.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant S as another thread
+  participant T as application thread<br/>transaction do
+  participant A as SQLite3Adapter<br/>abandon_connection
+  participant DB as SQLite database
+  Note over T,A: holds @lock. A materialized transaction, a statement past its deadline
+  T->>A: check_deadline!: abandon_connection(error)
+  A->>A: transactions = @transaction_manager
+  A->>A: disconnect!: @transaction_manager = TransactionManager.new
+  A->>DB: @raw_connection.close: SQLite rolls back
+  A->>A: ensure: the line event of the write back
+  S->>T: Thread#raise, delivered by a TracePoint(:line)
+  rect rgb(255, 225, 225)
+    A--xA: @transaction_manager = transactions never runs
+    T->>T: rescue the interrupt: open_transactions is 0
+    T->>DB: INSERT: verify! reconnects, autocommits
+    Note over T,DB: ✗ ManagerRestored, ✗ NoWriteEscapesRollback
+  end
+```
 
 ### Each reconnect leaves the abandoned statement running
 
@@ -1622,7 +1642,7 @@ Rails' own tests were run on PostgreSQL, with Rails' own test helper and the gem
 
 With the two changes that became #60594 and #60598 on `d02ce181e085`, Rails' own tests were run once more, the same way: the files above, with `transaction_instrumentation_test.rb`, `query_cache_test.rb` and `fixtures_test.rb`. They pass. They were not run again on the merges.
 
-`abandon_connection_test.rb` runs on SQLite, with the stand-in for `cases/helper`. Its first two tests replay the head: the unmasked one fails three times out of three on `218cc3ff974`, with the row written, and passes three times on `211bd692f8`; the masked one passes on both. Its last two are open, and fail on both, three runs each: an interrupt from another thread at the line of the write back, and one as `abandon!` returns, which leaves SQLite's `transaction_active?` true after the rollback. `abandon_rollback_test.rb` is that second window on PostgreSQL, through the pool: the next request's transaction commits the rolled-back row. It fails three times out of three on `218cc3ff974` and on `211bd692f8`, and passes with `abandon!` after the `ensure`. On `211bd692f8`, `interrupt_mask_test.rb`, `interrupted_transaction_test.rb` and Rails' own `adapter_test.rb` on SQLite pass (117 runs, 1,821 assertions, 19 skips).
+`abandon_connection_test.rb` runs on SQLite, with the stand-in for `cases/helper`. The unmasked replay of #59822 fails three times out of three on its first parent, `bc248ac993c`, which has no `abandon_connection`, and on its head, `218cc3ff974`, with the row written; it passes three times on `9fd9f601e0e` and on `ab05a255bf9`. The masked one passes on every sha that has `abandon_connection`. The replay of #60738 on SQLite, an interrupt before the close, which leaves SQLite's `transaction_active?` true after the rollback, and the interrupt after the close, whose next write raises `ConnectionNotEstablished`, each fail three times out of three on `89f8c447ae4` and pass three times on `ab05a255bf9`. The test of the write back with a line hook is open, and fails on every sha. `abandon_rollback_test.rb` is the window before the close on PostgreSQL, through the pool: on `89f8c447ae4` the next request's transaction commits the rolled-back row, three times out of three, and on `ab05a255bf9` it passes three times.
 
 `ractor_connection_handling_test.rb` runs nothing on Ruby 3.4, so the proxy adapter of the Ractor handler was not run. #60564 does not cover it: its `throw_away!` marks the proxy and not the connection behind it.
 

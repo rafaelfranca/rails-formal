@@ -228,16 +228,16 @@ check active_record/interrupt Masks cache_bare                                  
 check active_record/interrupt Masks cache_late                                  violation CacheReturned
 check active_record/interrupt Masks cache_double                                violation CacheReturned
 check active_record/interrupt Masks cache_slow                                  violation Prompt
-# rails/rails#59822 and byroot/rails#4: disconnect!, the ensure assignment and a missed close
-check active_record/interrupt Abandon abandon_head                             violation ManagerRestored
-check active_record/interrupt Abandon abandon_head_write                       violation NoWriteEscapesRollback
+# rails/rails#59822 and #60738: abandon_connection on main; the ensure's write is open (a line hook only)
+check active_record/interrupt Abandon abandon_main                             pass
 check active_record/interrupt Abandon abandon_masked                           pass
-check active_record/interrupt Abandon abandon_ensure                           pass
 check active_record/interrupt Abandon abandon_gap                              violation ManagerRestored
 check active_record/interrupt Abandon abandon_gap_write                        violation NoWriteEscapesRollback
 check active_record/interrupt Abandon abandon_fallback                         pass
-check active_record/interrupt Abandon abandon_live                             violation RollbackEndsTransaction
-check active_record/interrupt Abandon abandon_late                             pass
+# replays: #59822's head without the ensure, and #59822 before #60738
+check active_record/interrupt Abandon before_59822                             violation ManagerRestored
+check active_record/interrupt Abandon before_59822_write                       violation NoWriteEscapesRollback
+check active_record/interrupt Abandon before_60738                             violation RollbackEndsTransaction
 # where an interrupt can abandon a query: the code as it is
 check active_record/interrupt Interrupt main                                    pass
 check active_record/interrupt Interrupt main_lost_connection                    pass
