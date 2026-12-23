@@ -99,7 +99,7 @@ The model has one step for each of these, and one for each read of `ExecutorHook
 | `Start`; `Complete`, `CmpRead`, `CmpTx`, `CmpPinned`, `CmpOwner`, `CmpRel` | `ConnectionPool::ExecutorHooks.run`; `.complete`: `active_connection?`, the transaction, `borrowed?` (two reads), `release_connection` |
 | `Acquire`, `AcqRead`, `CoRead`, `CoPin`, `CoAcq`, `CoSet` | `#lease_connection` or `#with_connection`, `#checkout` and `checkout_lease` |
 | `LkOwner`, `LkPinned`, `LkClear` | the `connection_lease` of #60924: `connection.owner != context`, `!connection.pinned`, `lease.clear(connection)` |
-| `Query`, `Drop` | a query on the connection the caller has in hand; the caller lets go of it |
+| `Query`, `Drop` | a query on the connection the caller has in hand, which waits for an unpin only until the unpin has replaced the lock of the connection; the caller lets go of it |
 | `Release`, `RelTake`, `CiRead`, `CiExpire` | `#release_connection`, `Lease#release`, `#checkin` and `AbstractAdapter#expire` |
 | `owner`, `flag`, `pinned` | `AbstractAdapter#owner`, `AbstractAdapter#pinned`, `@pinned_connection` |
 | `err` | `Cannot expire connection` |
@@ -120,6 +120,8 @@ The model has one step for each of these, and one for each read of `ExecutorHook
 | `LookupReturnsOwned` | the lease a lookup returns is the thread's own or the pinned connection, at the moment it returns |
 | `NoQueryOnOthers`, `NoQueryOnFree`, `NoQueryInNextPin` | harm to others: no query of a server thread runs on a connection another thread owns, on one in `@available`, or on the connection of a pin made after the one it borrowed from |
 | `NoQueryOnOthersAfterLookup`, `NoQueryInNextPinAfterLookup` | the same, for a connection the thread got from a lookup of its lease rather than from `checkout` |
+| `NoQueryAcrossPins` | a unit of work that borrowed from one pin never queries the connection of a later one, whether it kept a lease or checked out again |
+| `NoCrossingAfterClear` | the same, for a unit of work whose stale lease the lookup of #60924 cleared |
 
 A `checkin` of a connection another thread owns is `NoExpireError`: `expire` raises before it changes anything, so the other thread keeps its connection.
 
@@ -129,23 +131,27 @@ Two server threads, two connections and two pins, unless noted. "Violated in N s
 
 | Configuration | Meaning | Result |
 |---|---|---|
-| `main` | the code as it is, with no unit of work in flight at unpin: `LeaseOwned`, `NoExpireError`, `LookupReturnsOwned` and the three `NoQuery` properties | holds, 141,558 states |
+| `main` | the code as it is, with no unit of work in flight at unpin: `LeaseOwned`, `NoExpireError`, `LookupReturnsOwned`, the three `NoQuery` properties and `NoQueryAcrossPins` | holds, 157,193 states |
 | `unpin_in_flight` | the same with an unpin at any time: `LeaseOwned` | violated in 12 states |
 | `unpin_in_flight_expire` | `NoExpireError` | violated in 18 states |
-| `unpin_in_flight_query` | `NoQueryOnOthers` | violated in 15 states |
+| `unpin_in_flight_query` | `NoQueryOnOthers` | violated in 13 states |
+| `unpin_in_flight_lookup` | `LookupDropsStale`, which only #60924 promises | violated in 14 states |
 | `unpin_in_flight_next_pin` | `NoQueryInNextPin` | violated in 16 states |
-| `lookup_check` | #60924, an unpin at any time, one pin: `LookupDropsStale` | holds, 226,825 states |
-| `lookup_check_quiesced` | #60924 with no unit of work in flight at unpin: every property of `main` and `LookupDropsStale` | holds, 172,954 states |
+| `unpin_in_flight_crossing` | `NoQueryAcrossPins` | violated in 16 states |
+| `lookup_check` | #60924, an unpin at any time, one pin: `LookupDropsStale` | holds, 507,000 states |
+| `lookup_check_quiesced` | #60924 with no unit of work in flight at unpin: every property of `main` and `LookupDropsStale` | holds, 190,605 states |
 | `lookup_check_lease` | #60924: `LeaseOwned` | violated in 12 states |
 | `lookup_check_returns` | #60924: `LookupReturnsOwned` | violated in 16 states |
 | `lookup_check_expire` | #60924: `NoExpireError` | violated in 20 states |
-| `lookup_check_query` | #60924: `NoQueryOnOthersAfterLookup` | violated in 20 states |
+| `lookup_check_query` | #60924: `NoQueryOnOthersAfterLookup` | violated in 18 states |
 | `lookup_check_next_pin` | #60924: `NoQueryInNextPinAfterLookup` | violated in 21 states |
-| `unpin_waits` | the design `UnpinWaits`: every property of `main`, an unpin at any time | holds, 328,360 states |
+| `lookup_check_crossing` | #60924: `NoCrossingAfterClear` | violated in 26 states |
+| `unpin_waits` | the design `UnpinWaits`: every property of `main` but `NoQueryAcrossPins`, an unpin at any time | holds, 767,283 states |
+| `unpin_waits_crossing` | `UnpinWaits`: `NoQueryAcrossPins` | violated in 26 states |
 | `unpin_clears` | the design `UnpinClears`: `NoExpireError` | violated in 18 states |
-| `use_check` | the design `UseCheck`, one pin: `NoExpireError` and the three `NoQuery` properties | holds, 114,123 states |
+| `use_check` | the design `UseCheck`, one pin: `NoExpireError` and the three `NoQuery` properties | holds, 174,787 states |
 | `use_check_next_pin` | `UseCheck` with two pins: `NoQueryInNextPin` | violated in 16 states |
-| `use_check_generation` | `UseCheck` with `PinGeneration`, two pins: `NoExpireError` and the three `NoQuery` properties | holds, 1,102,312 states |
+| `use_check_generation` | `UseCheck` with `PinGeneration`, two pins: `NoExpireError` and the three `NoQuery` properties | holds, 3,223,425 states |
 | `lookup_check_generation` | #60924 with `PinGeneration` and no `UseCheck`: `NoQueryInNextPinAfterLookup` | violated in 21 states |
 | `before_60182` | the code before #60182, with no unit of work in flight at unpin: `LeaseOwned` | violated in 18 states, the scenario that pull request describes |
 
@@ -153,35 +159,7 @@ Two server threads, two connections and two pins, unless noted. "Violated in N s
 
 | Configuration | Meaning | Result |
 |---|---|---|
-| `lookup_check_two_pins` | `lookup_check` with two pins | holds, 4,089,328 states |
-
-## Replay: #60182, a lease kept across the end of a unit of work
-
-`before_60182`. `ExecutorHooks.complete` keeps the connection of a thread whose transaction is open and joinable. On the pinned connection that transaction is the test's, not the server thread's:
-
-```mermaid
-sequenceDiagram
-  autonumber
-  participant T as test thread
-  participant S as server thread<br/>a unit of work
-  participant P as ConnectionPool
-  T->>P: pin_connection!
-  T->>T: begins a joinable transaction
-  S->>P: lease_connection: checkout returns @pinned_connection
-  alt before #35;60182
-    S->>S: ExecutorHooks.complete: the transaction is open<br/>and joinable, so the lease is kept
-    T->>T: the transaction ends
-    T->>P: unpin_connection!: steal!, checkin
-    rect rgb(255, 225, 225)
-      Note over S,P: ✗ LeaseOwned: the server thread still leases<br/>a connection that is back in @available
-    end
-  else since #35;60182
-    S->>P: ExecutorHooks.complete: connection.borrowed?,<br/>so release_connection
-    T->>T: the transaction ends
-    T->>P: unpin_connection!: steal!, checkin
-    Note over S,P: no thread has a lease on it
-  end
-```
+| `lookup_check_two_pins` | `lookup_check` with two pins | holds, 19,403,870 states |
 
 ## Open: a unit of work in flight at unpin
 
@@ -210,14 +188,14 @@ sequenceDiagram
   end
 ```
 
-The four configurations are the four things that follow from the kept lease: `LeaseOwned` itself, a query on a connection another thread has checked out (`unpin_in_flight_query`), a query in the transaction of the next pin when the same connection is pinned again (`unpin_in_flight_next_pin`), and the `checkin` that raises (`unpin_in_flight_expire`).
+The configurations are what follows from the kept lease: `LeaseOwned` itself, a query on a connection another thread has checked out (`unpin_in_flight_query`), a query in the transaction of the next pin when the same connection is pinned again (`unpin_in_flight_next_pin`, and `unpin_in_flight_crossing` for the wider property), and the `checkin` that raises (`unpin_in_flight_expire`). `unpin_in_flight_lookup` is the control for #60924.
 
 The lease does not have to exist at the unpin. `checkout` returns the pinned connection and lets go of its locks, and `checkout_lease` writes `lease.connection` after that, so the shortest trace of `LeaseOwned` (12 states) writes the lease while `unpin_connection!` is running. Nothing that the unpin does to the leases it finds can cover that one.
 
 Four tests show the window, each closer to what an application does. They were run on rails/rails `623fe7692a2`, three runs each.
 
 - **`unpin_in_flight_test.rb`** reproduces it on the real pool. The borrowing thread keeps its lease after the unpin, another thread checks the same connection out, and the unit of work ends with `Cannot expire connection, it is not currently leased`.
-- **`lookup_check_test.rb`**, its third test: the lease kept across an unpin and a new pin of the same connection is in the transaction of the new pin. The first two are for #60924, below.
+- **`lookup_check_test.rb`**, its test of a lease kept across an unpin: after a new pin of the same connection, the query of the borrowing thread begins the transaction of the new pin. The other four are for #60924, below.
 - **`streaming_across_teardown_test.rb`** reaches it through a real request. Capybara counts a request as pending only until the app returns its response, so `Capybara.reset_sessions!` does not wait for a body that is still streaming, while `ActionDispatch::Executor` completes only when the body is closed. A body that touches the database after the test ended then does one of two things:
   - with `BETWEEN=1` it writes on the unpinned connection, which nobody owns, outside any transaction, so the row stays in the database;
   - with `BETWEEN=0` it writes into the next test's transaction.
@@ -233,17 +211,23 @@ if (connection = lease.connection) && connection.owner != context && !connection
 end
 ```
 
-**Verdict: it narrows the finding and does not close it.** A thread that looks its lease up after the unpin has finished, and before a new pin, loses the stale lease and checks out a connection of its own. The check holds no lock, so an unpin can run between the check and what the caller does with the lease, and a new pin of the same connection makes the stale lease pass the check. The finding stays open. The pull request writes only the thread's own `Lease`, so it adds no new way to harm another thread: every violation below is one the base has too.
+**Verdict: it narrows the finding and does not close it, and it changes two behaviours. The model leaves out `permanent_lease?`, `sticky` and the lookup inside `checkin`, all callers of the changed method.** A thread that looks its lease up after the unpin has finished, and before a new pin, loses the stale lease and checks out a connection of its own. The check holds no lock, so an unpin can run between the check and what the caller does with the lease, and a new pin of the same connection makes the stale lease pass the check. The finding stays open.
+
+The two changes: a thread that lost its stale lease checks out again, and when the next test has pinned by then it gets the next test's connection (`lookup_check_crossing`); and `ActiveRecord::Base.connection` can return `nil` (only in Ruby, below).
 
 | Property | Base | #60924 |
 |---|---|---|
 | `LeaseOwned` | violated, 12 states | violated, 12 states (`lookup_check_lease`) |
 | `NoExpireError` | violated, 18 | violated, 20 (`lookup_check_expire`) |
-| `LookupDropsStale` | violated, 14 | **holds** (`lookup_check`, `lookup_check_two_pins`) |
+| `LookupDropsStale` | violated, 14 (`unpin_in_flight_lookup`) | **holds** (`lookup_check`, `lookup_check_two_pins`) |
 | `LookupReturnsOwned` | violated, 14 | violated, 16 (`lookup_check_returns`) |
-| `NoQueryOnOthersAfterLookup` | violated, 18 | violated, 20 (`lookup_check_query`) |
+| `NoQueryOnOthersAfterLookup` | violated, 16 | violated, 18 (`lookup_check_query`) |
 | `NoQueryInNextPinAfterLookup` | violated, 19 | violated, 21 (`lookup_check_next_pin`) |
+| `NoCrossingAfterClear` | holds, there is no clear | violated, 26 (`lookup_check_crossing`) |
+| `NoQueryAcrossPins` | violated, 16 (`unpin_in_flight_crossing`) | violated, 16 |
 | all of them, with no unit of work in flight at unpin | hold (`main`) | hold (`lookup_check_quiesced`) |
+
+The base column is `unpin_in_flight` and its variants where one is named, and one run of the same model with `LookupCheck` off for the rest.
 
 `LookupDropsStale` is the promise that holds: a lookup that began with a lease on a connection that was already unpinned returns no lease, unless a pin was made while it looked.
 
@@ -316,9 +300,60 @@ sequenceDiagram
   end
 ```
 
-With a lock on the pin the query waits for the lock of the new pin, so the two threads do not interleave on the socket: the harm is to the isolation of the tests. The write of the first test's unit of work is seen by the next test and rolled back with it.
+With a lock on the pin the query waits for the lock of the new pin, so the two threads do not interleave on the socket: the harm is to the isolation of the tests. The write of the first test's unit of work is seen by the next test and rolled back with it. In the model's trace the lookup can also pass before the next test has begun its transaction; the diagram is the order `lookup_check_test.rb` forces.
 
-**In Ruby.** `lookup_check_test.rb` has the three traces on the real pool: it stops the borrowing thread right after its read of `pinned` and unpins there. On `bde018ae82b`: 3 runs, 8 assertions, three times. On `623fe7692a2` the first two tests skip, since there is no check to stop after, and the third passes. Of the tests of the finding, on the head of the pull request, three runs each:
+**The stale lease is cleared, and the new checkout is of the next pin** (`lookup_check_crossing`). This one the base does not have in this form:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant T as test thread
+  participant S as server thread<br/>a unit of work of the first test
+  participant O as another thread
+  participant P as ConnectionPool
+  T->>P: pin_connection!, the first test, connection A
+  S->>P: lease_connection: checkout returns A
+  T->>P: unpin_connection!, the first test ends
+  O->>P: checkout: A
+  T->>P: pin_connection!, the next test:<br/>checkout returns connection B
+  T->>T: begins the transaction of the next test
+  S->>P: lease_connection: connection_lease
+  S->>S: owner != context: true, !pinned: true
+  S->>S: lease.clear(A)
+  S->>P: checkout returns @pinned_connection, B
+  rect rgb(255, 225, 225)
+    S->>P: a query, in the transaction of the next test
+    Note over S,T: ✗ NoCrossingAfterClear
+  end
+```
+
+On the base the same thread keeps A: its query runs on the connection of the other thread, outside any transaction, or raises in the check for concurrent use when that thread is inside a query. With the pull request it writes into the next test instead. Which is worse is a judgement: the base's write can be committed where nobody rolls it back, and the pull request's is rolled back with a test that may have seen it. The model's shortest trace pins the same connection again; the diagram is the two-connection order of `lookup_check_test.rb`.
+
+A unit of work that outlives its test and checks out for the first time after the next pin gets the next test's connection on the base too, with no stale lease involved (`unpin_waits_crossing` is that trace). No rule about leases closes that: the unit of work has to end before the next pin, which is what #60250 does for system tests.
+
+**`ActiveRecord::Base.connection` returns `nil`,** not in the model. It looks the lease up twice, `pool.permanent_lease?` and then `pool.active_connection` (`connection_handling.rb:341-358`). With the unpin between the two, the first sees a lease with `sticky` set, and the second clears it and returns `nil`. On the base it returns the connection.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant T as test thread
+  participant S as server thread<br/>a unit of work
+  participant P as ConnectionPool
+  T->>P: pin_connection!
+  S->>P: lease_connection: the lease is sticky
+  S->>P: Base.connection: permanent_lease?
+  S->>S: connection_lease: pinned, so the lease is kept,<br/>and sticky is true: not a permanent lease
+  T->>P: unpin_connection!
+  S->>P: active_connection: connection_lease
+  S->>S: owner != context: true, !pinned: true,<br/>lease.clear
+  rect rgb(255, 225, 225)
+    P-->>S: nil
+  end
+```
+
+`Lease#clear` also sets `sticky` to `nil`, which `permanent_lease?` reads as "no lease yet", and the `ensure` of `with_connection(prevent_permanent_checkout: true)` writes the old `sticky` back onto a lease that was cleared inside the block. Both were only read.
+
+**In Ruby.** `lookup_check_test.rb` has the five traces on the real pool. For the two where the check passes and for `Base.connection`, it stops the borrowing thread right after its read of `pinned` and unpins there. The two about the next pin run a query and assert that it began the next test's transaction. On `bde018ae82b`: 5 runs, 19 assertions, three times. On `623fe7692a2` four tests skip, since there is no check, and the lease kept across an unpin passes. Of the tests of the finding, on the head of the pull request, three runs each:
 
 | Test | `623fe7692a2` | `bde018ae82b` |
 |---|---|---|
@@ -336,11 +371,33 @@ A unit of work that already has the connection object, as inside a `with_connect
 | Design | Result | Cost |
 |---|---|---|
 | `UnpinClears`: `unpin_connection!` clears the leases of the threads that borrow the connection | does not close it: `unpin_clears` violates `NoExpireError` in 18 states. `checkout_lease` writes the lease after the unpin cleared, and a connection in hand has no lease to clear | the pool would have to record its borrowers: `@leases` is a `WeakKeyMap` and cannot be enumerated |
-| `UnpinWaits`: the pool counts the threads that borrow the pinned connection, and `unpin_connection!` waits until there are none | closes it: `unpin_waits` holds every property | teardown waits for every borrower. A thread that called `lease_connection` outside an executor never releases, and a stream that never ends neither, so the wait needs a timeout, and after the timeout the finding is back |
+| `UnpinWaits`: the pool counts the threads that borrow the pinned connection, and `unpin_connection!` waits until there are none | closes it: `unpin_waits` holds every property but `NoQueryAcrossPins`, which no rule about leases holds | teardown waits for every borrower. A thread that called `lease_connection` outside an executor never releases, and a stream that never ends neither, so the wait needs a timeout, and after the timeout the finding is back |
 | `UseCheck`: under the lock of the connection, a query raises and a `checkin` returns unless the connection is the thread's own or pinned | closes the harm to others for one pin (`use_check`). With a second pin of the same connection, `use_check_next_pin` violates `NoQueryInNextPin` in 16 states | one comparison on every query, and the unit of work that outlived its test gets an error |
 | `UseCheck` with `PinGeneration`: `connection.pinned` is the token of its pin, and a borrower remembers the token it borrowed from | closes the harm to others: `use_check_generation` holds `NoExpireError` and the three `NoQuery` properties with two pins. `LeaseOwned` stays violated: the lease is still there, it can no longer be used | the same, and a token in the `Lease` |
 
 `PinGeneration` alone does not make the lookup of #60924 enough: `lookup_check_generation` still violates `NoQueryInNextPinAfterLookup`, because the check still passes before the unpin. The check has to be made where the connection is used, under its lock.
+
+**`UnpinClears`,** and why it is not enough:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant T as test thread
+  participant S as server thread<br/>a unit of work
+  participant P as ConnectionPool
+  T->>P: pin_connection!
+  Note over S: holds the lock of the connection and the monitor
+  S->>P: checkout returns @pinned_connection
+  Note over S: holds no lock
+  Note over T: holds the lock of the connection and the monitor
+  T->>P: unpin_connection! with UnpinClears:<br/>clears the leases on the connection, steal!, checkin
+  Note over T: holds no lock
+  S->>S: checkout_lease: lease.connection = connection
+  S->>P: release_connection: checkin
+  rect rgb(255, 225, 225)
+    P-->>S: ✗ NoExpireError: Cannot expire connection
+  end
+```
 
 **`UnpinWaits`,** before and after:
 
@@ -368,6 +425,32 @@ sequenceDiagram
 
 The count has to change in the same critical section in which `checkout` finds the connection still pinned. A one-off mutation that counts the thread where `checkout_lease` writes the lease, outside it, violates `LeaseOwned` again. The unpin cannot hold the lock of the connection while it waits, since the borrowers need it to finish.
 
+**`UseCheck` alone,** before and after, and the second pin it does not tell apart:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant T as test thread
+  participant S as server thread<br/>a unit of work
+  participant O as another thread
+  participant C as the connection
+  T->>C: pin_connection!
+  S->>C: lease_connection: borrows it
+  T->>C: unpin_connection!
+  alt another thread checks it out
+    O->>C: checkout
+    Note over S: holds the lock of the connection
+    S->>C: a query: as it is, it runs.<br/>With UseCheck the owner is another thread<br/>and nothing is pinned, so it raises
+  else the next test pins it again
+    T->>C: pin_connection!
+    Note over S: holds the lock of the connection
+    rect rgb(255, 225, 225)
+      S->>C: a query: pinned is true again, so UseCheck lets it run
+      Note over S,T: ✗ NoQueryInNextPin
+    end
+  end
+```
+
 **`UseCheck` with `PinGeneration`,** before and after:
 
 ```mermaid
@@ -393,11 +476,41 @@ sequenceDiagram
 
 Three things the model does not settle for it. The pool's own paths use connections they have not checked out, and the check must let them through: #60621 found two such paths raising with a milder check, and `CheckNeverRaises` of [`active_record/pool`](../pool/README.md) was not run against this one. `unpin_connection!` replaces the lock of the connection, so a thread that read the lock before the unpin holds the old one: the check must read `owner` and `pinned` inside the lock, where the old lock still orders it against the unpin that held it. And the model's pin writes the flag and the generation in one step, which is why the token has to be the value of `pinned` itself.
 
+## Replay: #60182, a lease kept across the end of a unit of work
+
+`before_60182`. `ExecutorHooks.complete` keeps the connection of a thread whose transaction is open and joinable. On the pinned connection that transaction is the test's, not the server thread's:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant T as test thread
+  participant S as server thread<br/>a unit of work
+  participant P as ConnectionPool
+  T->>P: pin_connection!
+  T->>T: begins a joinable transaction
+  S->>P: lease_connection: checkout returns @pinned_connection
+  alt before #35;60182
+    S->>S: ExecutorHooks.complete: the transaction is open<br/>and joinable, so the lease is kept
+    T->>T: the transaction ends
+    T->>P: unpin_connection!: steal!, checkin
+    rect rgb(255, 225, 225)
+      Note over S,P: ✗ LeaseOwned: the server thread still leases<br/>a connection that is back in @available
+    end
+  else since #35;60182
+    S->>P: ExecutorHooks.complete: connection.borrowed?,<br/>so release_connection
+    T->>T: the transaction ends
+    T->>P: unpin_connection!: steal!, checkin
+    Note over S,P: no thread has a lease on it
+  end
+```
+
 ## Not modelled
 
 - nested pins, and a pin without a lock (`lock_threads = false`);
 - non-joinable transactions, which is what transactional fixtures open: `ExecutorHooks.complete` releases the lease for those whatever `borrowed?` says;
-- sticky versus non-sticky leases: the end of a `with_connection` block is a `release_connection` at any time;
+- sticky versus non-sticky leases and `permanent_lease?`: the end of a `with_connection` block is a `release_connection` at any time. #60924 changes what `ActiveRecord::Base.connection` returns through them, which only the Ruby test shows;
+- three more callers of `connection_lease`: `checkin`, whose `connection_lease.clear(conn)` under its locks would, with #60924, first clear a stale lease on another connection; `pin_connection!`, where the test thread never has a stale lease; and the second lookup of `checkout_lease` after a `disconnect`;
+- `checkout`'s read of the lock of the connection, its skip of a `ConcurrentUseCheck` and its comparison of the lock, which are one step with its recheck of `@pinned_connection`; and `ConcurrentUseCheck` raising while the owner is inside a query, which would stop some of the queries the model lets run on another thread's connection;
 - the reaper, `steal!` by a group operation and `disconnect`, which are in [`active_record/pool`](../pool/README.md). They clear the lease of the thread that owns the connection (`abstract_adapter.rb:521`), never the lease of a borrower, and to a borrower they are another thread that owns the connection, which the model has;
 - the lock of the connection as an object. A query is one step that waits for an unpin. In Ruby `unpin_connection!` replaces the lock, so a thread that read the lock before the unpin synchronizes on the old one: a design that checks under the lock has to read the lock again, as `checkout` does;
 - a connection kept in hand after its lease was released, and fibers;

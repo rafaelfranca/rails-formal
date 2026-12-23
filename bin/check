@@ -64,6 +64,8 @@ check active_record/pinned_lease PinnedLease unpin_in_flight          violation 
 check active_record/pinned_lease PinnedLease unpin_in_flight_expire   violation NoExpireError
 check active_record/pinned_lease PinnedLease unpin_in_flight_query    violation NoQueryOnOthers
 check active_record/pinned_lease PinnedLease unpin_in_flight_next_pin violation NoQueryInNextPin
+check active_record/pinned_lease PinnedLease unpin_in_flight_crossing violation NoQueryAcrossPins
+check active_record/pinned_lease PinnedLease unpin_in_flight_lookup   violation LookupDropsStale
 # rails/rails#60924, open: the lease is checked when it is looked up
 check active_record/pinned_lease PinnedLease lookup_check             pass
 check active_record/pinned_lease PinnedLease lookup_check_quiesced    pass
@@ -72,8 +74,10 @@ check active_record/pinned_lease PinnedLease lookup_check_returns     violation 
 check active_record/pinned_lease PinnedLease lookup_check_expire      violation NoExpireError
 check active_record/pinned_lease PinnedLease lookup_check_query       violation NoQueryOnOthersAfterLookup
 check active_record/pinned_lease PinnedLease lookup_check_next_pin    violation NoQueryInNextPinAfterLookup
+check active_record/pinned_lease PinnedLease lookup_check_crossing    violation NoCrossingAfterClear
 # designs, not in Rails
 check active_record/pinned_lease PinnedLease unpin_waits              pass
+check active_record/pinned_lease PinnedLease unpin_waits_crossing     violation NoQueryAcrossPins
 check active_record/pinned_lease PinnedLease unpin_clears             violation NoExpireError
 check active_record/pinned_lease PinnedLease use_check                pass
 check active_record/pinned_lease PinnedLease use_check_next_pin       violation NoQueryInNextPin
