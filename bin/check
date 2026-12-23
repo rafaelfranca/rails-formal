@@ -56,9 +56,31 @@ check() { # <dir> <module> <config> <pass|violation> [violated invariant or acti
   fi
 }
 
-check active_record/pinned_lease PinnedLease before_60182    violation
-check active_record/pinned_lease PinnedLease main            pass
-check active_record/pinned_lease PinnedLease unpin_in_flight violation
+# checked once for its size, not here (see active_record/pinned_lease/README.md): lookup_check_two_pins
+# the code as it is
+check active_record/pinned_lease PinnedLease main                     pass
+# open: a unit of work in flight at unpin
+check active_record/pinned_lease PinnedLease unpin_in_flight          violation LeaseOwned
+check active_record/pinned_lease PinnedLease unpin_in_flight_expire   violation NoExpireError
+check active_record/pinned_lease PinnedLease unpin_in_flight_query    violation NoQueryOnOthers
+check active_record/pinned_lease PinnedLease unpin_in_flight_next_pin violation NoQueryInNextPin
+# rails/rails#60924, open: the lease is checked when it is looked up
+check active_record/pinned_lease PinnedLease lookup_check             pass
+check active_record/pinned_lease PinnedLease lookup_check_quiesced    pass
+check active_record/pinned_lease PinnedLease lookup_check_lease       violation LeaseOwned
+check active_record/pinned_lease PinnedLease lookup_check_returns     violation LookupReturnsOwned
+check active_record/pinned_lease PinnedLease lookup_check_expire      violation NoExpireError
+check active_record/pinned_lease PinnedLease lookup_check_query       violation NoQueryOnOthersAfterLookup
+check active_record/pinned_lease PinnedLease lookup_check_next_pin    violation NoQueryInNextPinAfterLookup
+# designs, not in Rails
+check active_record/pinned_lease PinnedLease unpin_waits              pass
+check active_record/pinned_lease PinnedLease unpin_clears             violation NoExpireError
+check active_record/pinned_lease PinnedLease use_check                pass
+check active_record/pinned_lease PinnedLease use_check_next_pin       violation NoQueryInNextPin
+check active_record/pinned_lease PinnedLease use_check_generation    pass
+check active_record/pinned_lease PinnedLease lookup_check_generation violation NoQueryInNextPinAfterLookup
+# replays
+check active_record/pinned_lease PinnedLease before_60182             violation LeaseOwned
 
 # checked once for their size, not here (see active_record/pool/README.md): faults_checkout_ends, wide, flush_zero_checkout_ends, forced_maintenance, unpin_anytime_any, unpin_anytime_tx, unpin_anytime_tx_any, unpin_anytime_any_lockless, stalled, stalled_flush_zero, stalled_faults
 # the code as it is
