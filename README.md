@@ -11,37 +11,20 @@ This is an experiment. A model describes a design, not the Ruby code, so a passi
 
 ## Models
 
-Each model is pinned to a rails/rails commit, and its directory has a README with the action map, the properties, every configuration, the findings and what the model leaves out.
+Each model is pinned to a rails/rails commit. Its README has the pin and the findings, fixed and open, with the action map, the properties, every configuration and what the model leaves out.
 
-Each of those READMEs has diagrams of the Ruby the model stands for: the threads and the locks, the main call flow, the trace of every finding, and the call flow before and after every fix. [Diagrams](#diagrams) says how to read and check them.
-
-| Model | Rails code | Pinned to |
-|---|---|---|
-| [`active_record/pinned_lease`](active_record/pinned_lease/README.md) | the lease and pin protocol of `ConnectionPool`, as transactional system tests use it | `013d2ee8719` |
-| [`active_record/pool`](active_record/pool/README.md) | checkout, checkin, the reaper and the group operations of `ConnectionPool` | `0d690b5060c6` |
-| [`active_record/adapter`](active_record/adapter/README.md) | queries, `verify!` and `reconnect!` of `AbstractAdapter`, with the `TransactionManager` and lazy transactional fixtures | `f45ac39814e` |
-| [`active_record/interrupt`](active_record/interrupt/README.md) | abandoned queries, the server's backends and interrupt masks in the adapter, its locks and the cache pool, and `abandon_connection` | `7e7389cdaaad` (server), `ca1c06298ac` (masks), `ab05a255bf9` (`abandon_connection`) |
-| [`active_record/load_async`](active_record/load_async/README.md) | a query scheduled with `load_async`: `QueryIntent`, the executor thread and the reader, including the first fixture `BEGIN` | `f45ac39814e` |
-| [`active_support/parallelization`](active_support/parallelization/README.md) | the shutdown of the process executor of parallel tests | `e98e4d81f5f6` |
-| [`action_cable/pubsub`](action_cable/pubsub/README.md) | the Redis, PostgreSQL and async subscription adapters, and the confirmation of a stream | `6b44454ea38` |
-| [`action_cable/client`](action_cable/client/README.md) | the subscriptions of the JavaScript client, and the commands of one connection on the server | `bf2834b342d` |
-
-## Findings
+- [`active_record/pool`](active_record/pool/README.md): checkout, checkin, the reaper and the group operations of `ConnectionPool`.
+- [`active_record/adapter`](active_record/adapter/README.md): queries, `verify!` and `reconnect!` of `AbstractAdapter`, with the `TransactionManager` and lazy transactional fixtures.
+- [`active_record/pinned_lease`](active_record/pinned_lease/README.md): the lease and pin protocol of `ConnectionPool`, as transactional system tests use it.
+- [`active_record/load_async`](active_record/load_async/README.md): a query scheduled with `load_async`: `QueryIntent`, the executor thread and the reader, including the first fixture `BEGIN`.
+- [`active_record/interrupt`](active_record/interrupt/README.md): abandoned queries, the server's backends and interrupt masks in the adapter, its locks and the cache pool, and `abandon_connection`.
+- [`active_support/parallelization`](active_support/parallelization/README.md): the shutdown of the process executor of parallel tests.
+- [`action_cable/pubsub`](action_cable/pubsub/README.md): the Redis, PostgreSQL and async subscription adapters, and the confirmation of a stream.
+- [`action_cable/client`](action_cable/client/README.md): the subscriptions of the JavaScript client, and the commands of one connection on the server.
 
 A fixed finding stays in its model as a replay: a `before_*` configuration turns the fix off, and TLC finds the bug again. An open finding has a configuration that is expected to fail.
 
-| Model | Fixed and replayed | Open |
-|---|---|---|
-| `pinned_lease` | [#60182](https://github.com/rails/rails/pull/60182), [#60924](https://github.com/rails/rails/pull/60924) | a unit of work in flight at unpin keeps a connection another thread can check out: #60924 narrows it and does not close it. New with #60924: a borrower whose lease was cleared can check out the next test's pinned connection, and `ActiveRecord::Base.connection` can return `nil` (Ruby only) |
-| `pool` | [#60249](https://github.com/rails/rails/pull/60249), [#60256](https://github.com/rails/rails/pull/60256), [#60257](https://github.com/rails/rails/pull/60257), [#60258](https://github.com/rails/rails/pull/60258), [#60259](https://github.com/rails/rails/pull/60259), [#60262](https://github.com/rails/rails/pull/60262), [#60263](https://github.com/rails/rails/pull/60263), [#60268](https://github.com/rails/rails/pull/60268), [#58490](https://github.com/rails/rails/pull/58490), [#59172](https://github.com/rails/rails/pull/59172), [#60610](https://github.com/rails/rails/pull/60610), [#60612](https://github.com/rails/rails/pull/60612), [#60621](https://github.com/rails/rails/pull/60621), and three earlier commits | the same unpin in flight; an abandoned fiber keeps its connection; a checkout that was connecting when the pool is discarded; a checkout waiting for a connection under maintenance |
-| `adapter` | [#59567](https://github.com/rails/rails/pull/59567), [#60298](https://github.com/rails/rails/pull/60298), [#60301](https://github.com/rails/rails/pull/60301), [#60312](https://github.com/rails/rails/pull/60312), [#60315](https://github.com/rails/rails/pull/60315), [#60319](https://github.com/rails/rails/pull/60319), [#60330](https://github.com/rails/rails/pull/60330), [#60349](https://github.com/rails/rails/pull/60349), [#60351](https://github.com/rails/rails/pull/60351), [#60593](https://github.com/rails/rails/pull/60593), [#60597](https://github.com/rails/rails/pull/60597), and from the interrupt model [#60105](https://github.com/rails/rails/pull/60105), [#60562](https://github.com/rails/rails/pull/60562), [#60564](https://github.com/rails/rails/pull/60564), and [#60608](https://github.com/rails/rails/pull/60608) with [#60625](https://github.com/rails/rails/pull/60625), and [#60658](https://github.com/rails/rails/pull/60658), [#60673](https://github.com/rails/rails/pull/60673) and [#60655](https://github.com/rails/rails/pull/60655) | nothing |
-| `interrupt` | [#60105](https://github.com/rails/rails/pull/60105), with the three changes it merged with, [#60545](https://github.com/rails/rails/pull/60545), [#60561](https://github.com/rails/rails/pull/60561), [#60562](https://github.com/rails/rails/pull/60562), [#60564](https://github.com/rails/rails/pull/60564), [#60594](https://github.com/rails/rails/pull/60594), [#60598](https://github.com/rails/rails/pull/60598), and from the adapter model [#60597](https://github.com/rails/rails/pull/60597), [#59172](https://github.com/rails/rails/pull/59172), [#60644](https://github.com/rails/rails/pull/60644), [#60654](https://github.com/rails/rails/pull/60654), [#60674](https://github.com/rails/rails/pull/60674), [#59822](https://github.com/rails/rails/pull/59822)'s `ensure` and [#60738](https://github.com/rails/rails/pull/60738) | each reconnect leaves the abandoned statement running on the server; the wait inside a transaction; in `abandon_connection`, an interrupt at the `ensure`'s write, which only a line hook delivers |
-| `load_async` | [#60600](https://github.com/rails/rails/pull/60600), [#60648](https://github.com/rails/rails/pull/60648), [#60652](https://github.com/rails/rails/pull/60652), [#60650](https://github.com/rails/rails/pull/60650), [#60672](https://github.com/rails/rails/pull/60672) | the reader still uses the executor's connection for warnings |
-| `parallelization` | [#57053](https://github.com/rails/rails/pull/57053), [#59730](https://github.com/rails/rails/pull/59730), [#60320](https://github.com/rails/rails/pull/60320), [#60323](https://github.com/rails/rails/pull/60323), [#60331](https://github.com/rails/rails/pull/60331), [#60363](https://github.com/rails/rails/pull/60363) | with work stealing, a worker whose setup raised may record no result; the tests left in a dead worker's queue get no result |
-| `pubsub` | [#59751](https://github.com/rails/rails/pull/59751), [#59969](https://github.com/rails/rails/pull/59969), [#59023](https://github.com/rails/rails/pull/59023), [#59043](https://github.com/rails/rails/pull/59043), [#60422](https://github.com/rails/rails/pull/60422), [#60441](https://github.com/rails/rails/pull/60441), [#60442](https://github.com/rails/rails/pull/60442), [#60450](https://github.com/rails/rails/pull/60450), [#60472](https://github.com/rails/rails/pull/60472), [#60480](https://github.com/rails/rails/pull/60480) | nothing |
-| `client` | [#58698](https://github.com/rails/rails/pull/58698), [#59371](https://github.com/rails/rails/pull/59371), [#60631](https://github.com/rails/rails/pull/60631), [#60649](https://github.com/rails/rails/pull/60649), [#60633](https://github.com/rails/rails/pull/60633), [#60671](https://github.com/rails/rails/pull/60671), [#60688](https://github.com/rails/rails/pull/60688) | nothing |
-
-[#60689](https://github.com/rails/rails/pull/60689) and [#60742](https://github.com/rails/rails/pull/60742) are fixed and replayed in Ruby only; their PostgreSQL teardown sequences need no interleaving.
+Each model's README has diagrams of the Ruby the model stands for: the threads and the locks, the main call flow, the trace of every finding, and the call flow before and after every fix. [Diagrams](#diagrams) says how to read and check them.
 
 ## Diagrams
 
