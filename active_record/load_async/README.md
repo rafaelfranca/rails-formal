@@ -15,7 +15,7 @@ The checkout queue and the reaper are in [`active_record/pool`](../pool/README.m
 | The reader's fallback raised before the `begin` of `execute_intent`, the executor ran the intent, and the reader cast the result on the executor's connection | `before_60652_reader_raises_early` | fixed by [#60652](https://github.com/rails/rails/pull/60652), formerly design 1 | `failed_before_send_test.rb` |
 | In a transactional test, a scheduled query read inside a transaction block deadlocked with the executor | `before_60650`, `before_60650_reader_hangs` | fixed by [#60650](https://github.com/rails/rails/pull/60650), formerly design 3 | `pinned_deadlock_test.rb` |
 | A session that another thread ended before anybody ran the query left the reader with an intent that had no adapter: `NoMethodError` | `before_60672` | fixed by [#60672](https://github.com/rails/rails/pull/60672), formerly design 5 | `session_ends_test.rb` |
-| The reader still handles the warnings of a query on the executor's connection, which another thread may hold | `reader_touches` | open, and harmless on the SQLite, MySQL and PostgreSQL adapters: the call reads nothing of the connection. On the proxy adapters of a worker Ractor it would raise, but no warning reaches them today. [What it does](#what-the-call-does-in-ruby) and [a design](#a-design-the-thread-that-ran-the-query-drops-the-ignored-warnings), `WarningsOnIntent`, checked and not sent. The owner check of [#60621](https://github.com/rails/rails/pull/60621) does not see the call: it does not take the connection's lock | `reader_touches_test.rb` |
+| The reader still handles the warnings of a query on the executor's connection, which another thread may hold | `reader_touches` | open, and harmless on the SQLite, MySQL and PostgreSQL adapters: the call reads nothing of the connection. On the proxy adapters of a worker Ractor it would raise, but no warning reaches them today. [What it does](#what-the-call-does-in-ruby) and [a design](#a-design-the-thread-that-ran-the-query-drops-the-ignored-warnings), `WarningsOnIntent`, which is not in Rails. The owner check of [#60621](https://github.com/rails/rails/pull/60621) does not see the call: it does not take the connection's lock | `reader_touches_test.rb` |
 
 Two more were bugs that need no interleaving. The model has a configuration for each, which says what the code did, and they are not counted as its findings:
 
@@ -162,7 +162,6 @@ stateDiagram-v2
 | `SettleEscaped`, `FinishFailedLog` | #60652: both rescues of an attempt make the result available, and the executor finishes the log of a failure before it unlocks the mutex. `FALSE` is the code before it |
 | `LockBeforeMutex` | #60650: `execute_or_skip` takes the connection's lock before the intent's mutex. `FALSE` is the code before it |
 | `EndedCancels` | #60672: a scheduled query always gets a `FutureResult`, and `execute_or_wait` raises `Canceled` for an intent whose session ended before anybody ran it. `FALSE` is the code before it |
-
 | `WarningsOnIntent` | a design for `reader_touches`, not in Rails: `perform_sync_attempt` drops the warnings the connection ignores, on the thread that ran the query, and `ensure_result` runs the action without the adapter. `FALSE` is the code of the pin |
 
 The five fixes are `TRUE` in every configuration of main, and each replay turns its own fix off. `WarningsOnIntent` is `FALSE` everywhere but in the six `warnings_on_intent*` configurations.
@@ -271,6 +270,8 @@ Each checks every main property but `TouchedByOwner`, with both liveness propert
 | `retry_given_up` | the what-if on the executor, a budget of two | `RetriesSpent` violated in 26 states |
 | `retry_raises_early_settled` | the what-if on the executor, with `SettleEscaped` and without `FinishFailedLog`: half of #60652 | `UsedByOwner` violated in 33 states |
 
+`reader_touches` is open. The other three are what #60652 leaves and why it is one change, under [its replay](#replay-60652-a-failed-attempt-is-settled-and-its-log-finished-with-the-mutex).
+
 ### A design for `reader_touches`
 
 `WarningsOnIntent = TRUE`, and `TouchedByOwner` next to every property of the configuration it is made from. [The design](#a-design-the-thread-that-ran-the-query-drops-the-ignored-warnings) says what else was checked once.
@@ -283,8 +284,6 @@ Each checks every main property but `TouchedByOwner`, with both liveness propert
 | `warnings_on_intent_caller_runs` | `main_caller_runs_fallback` | holds, 281 states |
 | `warnings_on_intent_session_ends` | `session_ends_cancel` | holds, 7,499 states |
 | `warnings_on_intent_pinned` | `pinned_in_transaction` | holds, 17,129 states |
-
-`reader_touches` is open. The other three of the table above are what #60652 leaves and why it is one change, under [its replay](#replay-60652-a-failed-attempt-is-settled-and-its-log-finished-with-the-mutex).
 
 ### Replays
 
@@ -345,13 +344,13 @@ The trace TLC reports for `reader_touches`, in 36 states, and `reader_touches_te
 
 `handle_warnings` (`abstract/database_statements.rb` 925) returns when `ActiveRecord.db_warnings_action` is `nil`, which is the default, `:ignore`. Otherwise, for each warning, it calls the adapter's private `warning_ignored?`, sets `warning.sql` and calls the action. `warning_ignored?` is the only thing in it that belongs to the connection.
 
-**SQLite, MySQL and PostgreSQL: no harm.** The three `warning_ignored?` read the warning and `ActiveRecord.db_warnings_ignore`, and nothing of the connection: `abstract_adapter.rb` 1791, `abstract_mysql_adapter.rb` 1034 (`warning.level == "Note" || super`) and `postgresql/database_statements.rb` 273 (the level, or `super`). The action gets the warning alone. A `SQLWarning` has the pool (`errors.rb` 344) and not the connection, so a user's proc cannot see or use the connection the query ran on, unless it checks one out itself. Run on PostgreSQL, three times each on the pin and on `047b63696c6`: the reader calls `warning_ignored?` on a connection whose `@owner` is `nil`, the action runs once on the reader with the SQL of the query, and `:raise` reaches the caller of `result`. The second test of `reader_touches_test.rb` is the same on SQLite with a third thread holding the connection.
+**SQLite, MySQL and PostgreSQL: no harm.** The three `warning_ignored?` read the warning and `ActiveRecord.db_warnings_ignore`, and nothing of the connection: `abstract_adapter.rb` 1791, `abstract_mysql_adapter.rb` 1034 (`warning.level == "Note" || super`) and `postgresql/database_statements.rb` 273 (the level, or `super`). The action gets the warning alone. A `SQLWarning` has the pool (`errors.rb` 344) and nothing that says which connection the query ran on. A user's proc can reach every connection of that pool through `ConnectionPool#connections` (`abstract/connection_pool.rb` 571), owned or not, as any code can; the call of the reader gives it nothing more. Run on PostgreSQL, three times each on the pin and on `047b63696c6`: the reader calls `warning_ignored?` on a connection whose `@owner` is `nil`, the action runs once on the reader with the SQL of the query, and `:raise` reaches the caller of `result`. The second test of `reader_touches_test.rb` is the same on SQLite with a third thread holding the connection.
 
 **The proxy adapters of a worker Ractor: the call would raise, and today it is never made with a warning.** `MysqlProxyAdapter` (376) and `PostgreSQLProxyAdapter` (407) have `warning_ignored?` as `remote_dispatch`, which materializes the transaction and calls the main Ractor with `@connection_token` (`abstract_proxy_adapter.rb` 343), and raises `ConnectionNotEstablished`, "The Ractor-pinned connection has been released", without one (383). `ProxyConnectionPool#checkin` clears the token (`proxy_connection_pool.rb` 135, `abstract_proxy_adapter.rb` 89), and it has its own executor and `schedule_query` (294-322). So the reader of a scheduled query would get that error for a query that succeeded, whenever the executor is done first: no interleaving needed. It does not happen, because two things stop a warning earlier, both without any thread involved and neither a finding of this model:
 
 | On a worker Ractor, Ruby 4.0.10, PostgreSQL, three runs each on `f45ac39814e` and `047b63696c6` | Result |
 |---|---|
-| `db_warnings_action = :log`, `:raise` or `:report`, then `SELECT 1` | `Ractor::IsolationError`, from every query, warning or not: the three lambdas of `active_record.rb` 280-300 are not shareable, and `collect_warnings` and `handle_warnings` read the action |
+| `db_warnings_action = :log`, `:raise` or `:report`, then `SELECT 1` | `Ractor::IsolationError`, from every query that succeeds, warning or not: the three lambdas of `active_record.rb` 280-300 are not shareable, and the worker's `handle_warnings` reads the action (926). A query that fails keeps its own error, since that call is inside a `rescue` |
 | a shareable proc as the action, a query that warns, synchronous or scheduled | the rows, and the action never runs: `QueryResponse` (`query_response.rb` 18-25) rescues the `TypeError` of `Marshal.dump`, since each `SQLWarning` holds the main Ractor's pool, and keeps `nil` |
 | what if the warnings crossed (a `QueryResponse` that drops the pool first), scheduled | `ConnectionNotEstablished: The Ractor-pinned connection has been released`, from `result`. The intent's adapter has no token |
 | the same, synchronous | `FrozenError`: `call_main_connection` makes the arguments shareable, which freezes the warning, and `handle_warnings` then sets `warning.sql` |
@@ -439,20 +438,22 @@ sequenceDiagram
 | handle the warnings entirely before the release, action included | the action would run on the executor's thread: `:raise` has to be carried to the reader as one more stored error, a log or report loses the reader's context, and the warnings of a query nobody reads get an action they do not get today |
 | a `warning_ignored?` of their own for the two proxies, without `remote_dispatch` | it removes the `ConnectionNotEstablished` and nothing else: the reader still calls the executor's connection, `TouchedByOwner` stays violated, and each proxy repeats its adapter's rule |
 
-**What changes for a caller,** run on PostgreSQL without a Ractor, three runs each on the pin and on the design, eleven cases and a twelfth for the event. `warning_ignored?` moves from the reader, on a connection with no owner, to the executor that owns it. Every result, error and call of the action is the same but for the time `db_warnings_ignore` is read:
+**What changes for a caller,** run on PostgreSQL without a Ractor, three runs each: fifteen cases of one script on the pin, on `047b63696c6` and on the design, and a second script for the last three rows on the pin and on the design. The pin and `047b63696c6` print the same. In every scheduled case `warning_ignored?` moves from the reader, on a connection with no owner, to the executor that owns it. The results, errors and calls of the action differ in the four rows marked:
 
 | Case | Pin | Design |
 |---|---|---|
-| a warning ignored when the query ran, not when it is read | the action runs | no action |
-| a warning not ignored when it ran, ignored when it is read | no action | the action runs |
-| the action changed between the two, either way | the action of the read | the same |
-| an action of `:ignore` when it ran | no action: the adapters collect nothing then | the same |
+| **a warning ignored when the query ran, not when it is read** | the action runs | no action |
+| **a warning not ignored when it ran, ignored when it is read** | no action | the action runs |
+| a proc as the action when it ran, another proc or `:raise` when it is read | the action of the read | the same |
+| an action of `:ignore` when it ran, a proc when it is read | no action: the adapter collects nothing then | the same |
 | `:raise`, read once or twice | `SQLWarning` each time | the same |
-| a failed query | its error, and the warnings' action cannot hide it | the same |
-| a synchronous query, in a transaction or not | the action on the caller | the same |
-| a matcher that raises (an `Integer` in `db_warnings_ignore`) | `TypeError` from the read, and the `sql.active_record` event of a query that succeeded | `TypeError` from the read, and the event has it as its exception: it comes out of `perform_sync_attempt`, so the query is delivered as a failure, as an error of `collect_warnings` already is. Inside a transaction, the transaction is dirty and not invalidated on both |
+| a statement that warns and then fails | its error, after the action ran once on the reader; an action that raises does not hide it | the same |
+| a synchronous query, in a transaction or not | the action, on the caller | the same |
+| **two warnings of one statement, and an action that adds their message to `db_warnings_ignore`** | the action runs once: each warning is tested just before its action | the action runs twice: both are tested before either action. Synchronous queries too |
+| **a matcher that raises (an `Integer` in `db_warnings_ignore`)** | `TypeError` from the read. The `sql.active_record` event is that of a query that succeeded, and the connection stays verified | `TypeError` from the read. It comes out of `perform_sync_attempt`, so the query is delivered as a failure, as an error of `collect_warnings` already is: the event has the exception, and `downgrade_connection_after_error` (`abstract_adapter.rb` 1410) clears `@verified` and `@last_activity`, so the next query verifies the connection first. Synchronous queries too |
+| the same inside a transaction | the transaction is dirty and not invalidated | the same |
 
-Every later user of `@warnings`, the state that changes: `deliver_result` and `deliver_failure` store it (run, and `RqSend` in the model); `reset_for_retry` clears it, so the warnings of an attempt that is retried are dropped as today, after one more `warning_ignored?` each (`warnings_on_intent_retries`; no adapter here has both a retry and a warning, so only read); `ensure_result` reads it in both branches (run, and `RWarn`). An intent with no adapter has no warnings, and the `if adapter` of the failure branch is not needed any more (`warnings_on_intent_session_ends`, with `AdapterNotNil`). `processed_sql` is memoized before the query is scheduled (`async_schedule!`), so the reader computes nothing. `execute_raw_intent`, the main side of a proxy query, returns the warnings unfiltered as today, and the worker's own `perform_sync_attempt` filters them while its proxy still has its token: with the what-if above and the design, the scheduled query gets the `FrozenError` of the synchronous one in place of `ConnectionNotEstablished`, in three runs.
+Every later user of `@warnings`, the state that changes: `deliver_result` and `deliver_failure` store it (run, and `RqSend` in the model); `reset_for_retry` clears it, so the warnings of an attempt that is retried are dropped as today, after one more `warning_ignored?` each (`warnings_on_intent_retries`). PostgreSQL can give both, a warning and then a serialization failure that is retried; no run here has it, so that is only read; `ensure_result` reads it in both branches (run, and `RWarn`). An intent with no adapter has no warnings, and the `if adapter` of the failure branch is not needed any more (`warnings_on_intent_session_ends`, with `AdapterNotNil`). `processed_sql` is memoized before the query is scheduled (`async_schedule!`), so the reader computes nothing. `execute_raw_intent`, the main side of a proxy query, returns the warnings unfiltered as today, and the worker's own `perform_sync_attempt` filters them while its proxy still has its token: with the what-if above and the design, the scheduled query gets the `FrozenError` of the synchronous one in place of `ConnectionNotEstablished`, in three runs: the design removes the reader's call there, and the warnings still do not work on a worker.
 
 **In Ruby.** The diff, 32 lines added and 23 removed with its two tests of `query_intent_test.rb`, applies to the pin and to `047b63696c6`. Applied to the pin:
 

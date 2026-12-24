@@ -56,6 +56,8 @@ class ReaderTouchesTest < ActiveRecord::TestCase
   end
 
   test "with a warnings action, the reader asks a connection another thread holds whether to ignore a warning" do
+    action_was = ActiveRecord.db_warnings_action
+    release = Queue.new
     asked = Concurrent::Array.new
     handled = Concurrent::Array.new
     warns = true
@@ -74,7 +76,6 @@ class ReaderTouchesTest < ActiveRecord::TestCase
     executors_connection = future.instance_variable_get(:@intent).adapter
 
     holds = Queue.new
-    release = Queue.new
     other = Thread.new do
       connection = @connection.pool.checkout
       holds << connection
@@ -90,7 +91,7 @@ class ReaderTouchesTest < ActiveRecord::TestCase
     assert_equal [["reader_touches warning", "SELECT 1 AS reader_touches", @main]], handled,
       "the action ran once, on the reader"
   ensure
-    ActiveRecord.db_warnings_action = :ignore
+    ActiveRecord.db_warnings_action = action_was || :ignore
     release << true
     other&.join(5)
   end
