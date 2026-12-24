@@ -33,7 +33,11 @@
    #60650 and EndedCancels #60672, TRUE on main; FALSE is the code before. In a
    transactional test "o" is another thread of the test, which checks the
    pinned connection out (co_ steps: its lock, then the pool's monitor) and
-   sends a query of its own. *)
+   sends a query of its own.
+
+   WarningsOnIntent = TRUE is a design for the open finding, reader_touches:
+   perform_sync_attempt drops the ignored warnings on the thread that holds the
+   connection, and the reader only runs ActiveRecord.db_warnings_action. *)
 EXTENDS Naturals, Sequences, FiniteSets
 CONSTANTS Conns, None,
           Pinned,            \* a transactional test
@@ -56,7 +60,9 @@ CONSTANTS Conns, None,
           SettleEscaped,     \* #60652: an exception out of run_query! makes the result available
           LockBeforeMutex,   \* #60650: execute_or_skip takes the connection's lock before the mutex
           FinishFailedLog,   \* #60652: execute_or_skip finishes the log of a failure before it unlocks
-          EndedCancels       \* #60672: a session that ended before anybody ran the query cancels it
+          EndedCancels,      \* #60672: a session that ended before anybody ran the query cancels it
+          WarningsOnIntent   \* a design, FALSE on main: the thread that ran the query drops the warnings
+                             \* its connection ignores, and ensure_result runs the action without the adapter
 
 VARIABLES pc, stk, L,      \* per thread: label, return labels, locals
           I,               \* the QueryIntent
@@ -190,7 +196,9 @@ RqSend(t) ==  \* perform_query
   /\ \E o \in Outcomes :
        /\ o = "retry" => I.budget > 0
        /\ L' = [L EXCEPT ![t].out = o]
-  /\ W' = [W EXCEPT !.sent = @ + 1, !.bad = Use(t, I.adapter, "query"),
+  \* with the design, warning_ignored? here too: after collect_warnings, in the same lock
+  /\ W' = [W EXCEPT !.sent = @ + 1,
+                    !.bad = Use(t, I.adapter, "query") \cup (IF WarningsOnIntent THEN Use(t, I.adapter, "warnings") ELSE {}),
                     !.txSend = @ \/ (t = "e" /\ K.tx /\ I.adapter = lease["r"])]
   /\ Goto(t, "rq_deliver")
   /\ UNCHANGED <<I, owner, lease, unfin, K, S>>
@@ -622,9 +630,11 @@ RFlush2 ==  \* the second flush
 
 RWarn ==  \* handle_warnings; finish_log(exception: @error) if @error
   /\ pc["r"] = "r_warn"
-  \* a failure has "if adapter" around handle_warnings
-  /\ W' = [W EXCEPT !.bad = Use("r", I.adapter, "warnings"),
-                    !.nil = @ \/ (I.err = "none" /\ I.adapter = None)]
+  \* a failure has "if adapter" around handle_warnings. With the design the
+  \* action runs on @warnings, and nothing here calls the adapter.
+  /\ W' = IF WarningsOnIntent THEN W
+           ELSE [W EXCEPT !.bad = Use("r", I.adapter, "warnings"),
+                          !.nil = @ \/ (I.err = "none" /\ I.adapter = None)]
   /\ IF I.err # "none"
        THEN L' = [L EXCEPT !["r"].xarg = TRUE] /\ Call("r", "fl_check", "r_f3")
        ELSE Goto("r", "r_f3") /\ UNCHANGED L

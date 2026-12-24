@@ -364,6 +364,13 @@ check active_record/load_async LoadAsync session_ends_pinned                 pas
 check active_record/load_async LoadAsync session_ends_raises_early           pass
 check active_record/load_async LoadAsync retry_raises_early                  pass
 check active_record/load_async LoadAsync retry_raises_early_reader           pass
+# a design for reader_touches: the warnings a connection ignores are dropped by the thread that ran the query
+check active_record/load_async LoadAsync warnings_on_intent                  pass
+check active_record/load_async LoadAsync warnings_on_intent_fallback         pass
+check active_record/load_async LoadAsync warnings_on_intent_retries          pass
+check active_record/load_async LoadAsync warnings_on_intent_caller_runs      pass
+check active_record/load_async LoadAsync warnings_on_intent_session_ends     pass
+check active_record/load_async LoadAsync warnings_on_intent_pinned           pass
 # a mutation of the lazy fixture materialization loop
 check active_record/load_async LoadAsync lazy_fixture_without_recheck       violation TestBeginOnce
 # open at the pin, and what the fixes leave
