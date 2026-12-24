@@ -1,14 +1,14 @@
 # frozen_string_literal: true
 
-# The traces TLC finds with the connection_lease of rails/rails#60924 (open),
-# on the real pool: lookup_check_expire.cfg, lookup_check_query.cfg,
-# lookup_check_next_pin.cfg and lookup_check_crossing.cfg, and one the model
-# does not have, ActiveRecord::Base.connection. Copy into activerecord/test/cases/ of a checkout
-# of the pull request and run:
+# The traces TLC finds on main after rails/rails#60924, on the real pool:
+# unpin_in_flight_expire.cfg, unpin_in_flight_query.cfg, unpin_in_flight_next_pin.cfg
+# and unpin_in_flight_crossing.cfg, and one the model does not have,
+# ActiveRecord::Base.connection. Copy into activerecord/test/cases/ of a
+# rails/rails checkout and run:
 #
 #   cd activerecord && bin/test test/cases/lookup_check_test.rb
 #
-# The pull request clears a lease on a connection that is neither the thread's
+# The lookup clears a lease on a connection that is neither the thread's
 # own nor pinned, when the thread looks its lease up. It reads `owner` and
 # `pinned` without a lock, so the tests stop the borrowing thread right after
 # its read of `pinned` and let the test thread unpin there.

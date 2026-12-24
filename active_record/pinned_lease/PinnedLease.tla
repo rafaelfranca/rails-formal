@@ -1,6 +1,6 @@
 ---------------------------- MODULE PinnedLease ----------------------------
 (* The lease and pin protocol of ActiveRecord::ConnectionAdapters::ConnectionPool
-   as transactional system tests use it, at rails/rails 623fe7692a2:
+   as transactional system tests use it, at rails/rails 013d2ee8719:
      pin_connection! / unpin_connection!                  (connection_pool.rb)
      connection_lease, lease_connection, with_connection,
      active_connection?, release_connection, checkin      (connection_pool.rb)
@@ -12,8 +12,8 @@
 
    Fix          FALSE is ExecutorHooks.complete before rails/rails#60182.
    Quiesce      TRUE assumes no unit of work is in flight when the test unpins.
-   LookupCheck  TRUE is the connection_lease of rails/rails#60924 (open): a
-                lease on a connection that is neither the thread's own nor
+   LookupCheck  FALSE is connection_lease before rails/rails#60924. Since it,
+                a lease on a connection that is neither the thread's own nor
                 pinned is cleared when its thread looks it up.
    UnpinWaits   a design, not in Rails: the pool counts the threads that borrow
                 the pinned connection, and unpin_connection! waits for them.

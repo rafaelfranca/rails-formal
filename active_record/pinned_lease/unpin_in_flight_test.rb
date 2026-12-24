@@ -1,17 +1,17 @@
 # frozen_string_literal: true
 
-# Reproduces the trace TLC finds with unpin_in_flight.cfg on the real pool.
+# Replays before_60924.cfg on the real pool: a lookup after unpin must drop the stale lease.
 # Copy into activerecord/test/cases/ of a rails/rails checkout and run:
 #
 #   cd activerecord && bin/test test/cases/unpin_in_flight_test.rb
 #
-# The assertions describe the hazard, so the test passes while it exists.
+# Passes with rails/rails#60924 and fails on the first parent of its merge.
 require "cases/helper"
 
 class UnpinInFlightTest < ActiveRecord::TestCase
   self.use_transactional_tests = false
 
-  test "a unit of work in flight across unpin keeps a lease on a connection it does not own" do
+  test "a unit of work that looks up its lease after unpin drops the borrowed connection" do
     executor = Class.new(ActiveSupport::Executor)
     ActiveRecord::ConnectionAdapters::ConnectionPool.install_executor_hooks(executor)
     pool = ActiveRecord::Base.connection_pool
@@ -22,14 +22,14 @@ class UnpinInFlightTest < ActiveRecord::TestCase
 
     leased = Queue.new
     resume = Queue.new
-    still_leased = other = error = nil
+    active = other = error = nil
 
     server = Thread.new do
       executor.wrap do
         assert_same pinned, ActiveRecord::Base.lease_connection
         leased << true
         resume.pop
-        still_leased = pool.active_connection?
+        active = pool.active_connection?
         other = Thread.new { pool.checkout.tap { |c| pool.checkin(c) } }.value
       end
     rescue ActiveRecord::ActiveRecordError => e
@@ -41,9 +41,9 @@ class UnpinInFlightTest < ActiveRecord::TestCase
     resume << true
     server.join
 
-    assert_same pinned, still_leased, "the borrowing thread still leases the unpinned connection"
-    assert_same pinned, other, "and another thread can check the same connection out"
-    assert_equal "Cannot expire connection, it is not currently leased.", error&.message
+    assert_nil active, "the borrowing thread's lookup drops the unpinned connection"
+    assert_same pinned, other, "another thread can check the unpinned connection out"
+    assert_nil error, "executor completion does not check the unpinned connection back in"
   ensure
     pool&.disconnect!
   end
