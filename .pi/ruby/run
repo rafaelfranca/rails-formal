@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+# .pi/ruby/run <rails sha> <test file>... [minitest options, such as -i /name/ or --seed N]
+#
+# Runs the Ruby tests of this repository against rails/rails at <rails sha>, in
+# place, as README.md describes under "Running the Ruby tests". It needs Linux,
+# git and Nix (with nix-command and flakes), and brings the rest itself: a Rails
+# checkout, Ruby, the gems, Redis and PostgreSQL. For example, with the commit
+# the pool model is pinned to:
+#
+#   .pi/ruby/run 0d690b5060c6 active_record/pool/stranded_waiter_test.rb
+#
+# What it downloads and makes is kept in the cache folder,
+# ${XDG_CACHE_HOME:-~/.cache}/rails-formal, never in the repository.
+#
+# - Rails: a checkout per sha in rails/<sha> of the cache folder (RF_RAILS_CLONES
+#   names another place for them), made as a shared clone of RAILS_SRC, a local
+#   clone of rails/rails that is only read. The checkouts borrow its objects, so
+#   they last as long as it does. Without RAILS_SRC it is rails-src in the cache
+#   folder, cloned from GitHub on first use. A sha it lacks: fetch there.
+#   RAILS_DIR=<checkout> runs against that checkout instead, as for a design
+#   applied to a clone in /tmp; <rails sha> is then only a label.
+# - Load path: the stand-ins for Rails' test helpers of the checkout of this
+#   repository that the test file is in, which may be another worktree. The
+#   Action Cable tests use Rails' own test helper.
+# - Ruby: nixpkgs#ruby, with the gems in gems of the cache folder (RF_GEMS names
+#   another place), installed on first use. When nixpkgs moves to another Ruby
+#   version, delete that folder to install them anew.
+# - Redis: if a test reads REDIS_URL, the run starts a server of its own, on a
+#   free port of 127.0.0.1, and stops it at the end.
+# - PostgreSQL: if a test reads PGDATABASE, the run starts a server of its own in
+#   a temporary directory, on a unix socket there without a TCP port, and removes
+#   it at the end. PGHOST, PGUSER and PGDATABASE are set for the tests.
+# - Each file runs in its own process, from the framework's directory, as
+#   bin/test would; TIMEOUT (seconds, 600 by default) bounds each one.
+#
+# The tests that need a Rails application or a browser don't run here, nor do the
+# .mjs ones: README.md says how to run those.
+# Exit status: that of the last file that failed, or 0.
+set -u
+cache=${XDG_CACHE_HOME:-$HOME/.cache}/rails-formal
+rails_src=${RAILS_SRC:-$cache/rails-src}
+gems=${RF_GEMS:-$cache/gems}
+GEMS=(minitest minitest-mock sqlite3 i18n tzinfo concurrent-ruby connection_pool base64 drb bigdecimal
+  json logger securerandom uri ractor-dispatch timeout nio4r websocket-driver zeitwerk puma rack
+  redis redis-client rake pg) # pg: its platform gem, which brings its own libpq; psych: the one Ruby ships
+
+[ $# -ge 2 ] || { sed -n '2,/^set -u/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 2; }
+sha=$1
+shift
+files=() opts=()
+for a in "$@"; do
+  if [[ $a == *.rb ]]; then files+=("$(realpath -e "$a")") || exit 2; else opts+=("$a"); fi
+done
+[ ${#files[@]} -gt 0 ] || { echo "run: no test file" >&2; exit 2; }
+
+# Clones and gems are made in a temporary directory and renamed when complete, so
+# an interrupted run leaves none half made, and of concurrent runs one wins.
+if [ -n "${RAILS_DIR:-}" ]; then
+  clone=$RAILS_DIR
+else
+  if [ -z "${RAILS_SRC:-}" ] && [ ! -d "$rails_src" ]; then
+    echo "run: cloning rails/rails into $rails_src" >&2
+    mkdir -p "$cache"
+    tmp=$(mktemp -d "$cache/.src-XXXXXX")
+    git clone -q -n https://github.com/rails/rails "$tmp" || { rm -rf "$tmp"; exit 2; }
+    mv -T "$tmp" "$rails_src" 2>/dev/null || rm -rf "$tmp"
+  fi
+  rev=$sha
+  sha=$(git -C "$rails_src" rev-parse --verify -q "$rev^{commit}") ||
+    { echo "run: $rev is not a commit of $rails_src; fetch it there from rails/rails" >&2; exit 2; }
+  clones=${RF_RAILS_CLONES:-$cache/rails}
+  clone=$clones/$sha
+  if [ ! -d "$clone" ]; then
+    mkdir -p "$clones"
+    tmp=$(mktemp -d "$clones/.clone-XXXXXX")
+    git clone -q -s -n "$rails_src" "$tmp" && git -C "$tmp" checkout -q --detach "$sha" || { rm -rf "$tmp"; exit 2; }
+    mv -T "$tmp" "$clone" 2>/dev/null || rm -rf "$tmp"
+  fi
+fi
+clone=$(realpath -e "$clone") || exit 2 # absolute: the tests run from inside it
+
+if [ ! -d "$gems/specifications" ]; then
+  echo "run: installing gems into $gems" >&2
+  mkdir -p "$(dirname "$gems")"
+  tmp=$(mktemp -d "$gems-XXXXXX")
+  nix shell nixpkgs#ruby nixpkgs#gcc nixpkgs#gnumake -c \
+    gem install --no-document --install-dir "$tmp" "${GEMS[@]}" >&2 || { rm -rf "$tmp"; exit 2; }
+  mv -T "$tmp" "$gems" 2>/dev/null || rm -rf "$tmp"
+  [ -d "$gems/specifications" ] || { echo "run: $gems is in the way: not empty, and without gems" >&2; exit 2; }
+fi
+gems=$(realpath -e "$gems") || exit 2
+
+redis_pid= redis_dir=
+pg_dir=
+trap '[ -n "$redis_pid" ] && kill $redis_pid 2>/dev/null; [ -n "$redis_dir" ] && rm -rf "$redis_dir"
+  [ -n "$pg_dir" ] && { nix shell nixpkgs#postgresql -c pg_ctl -D "$pg_dir/data" -m immediate stop >/dev/null 2>&1; rm -rf "$pg_dir"; }' EXIT
+start_postgres() {
+  [ -n "$pg_dir" ] && return
+  pg_dir=$(mktemp -d /tmp/rf-pg-XXXXXX)   # short: a unix socket path is at most 107 bytes
+  nix shell nixpkgs#postgresql -c sh -c "initdb -D '$pg_dir/data' -U rails -A trust >'$pg_dir/log' 2>&1 &&
+    pg_ctl -D '$pg_dir/data' -w -l '$pg_dir/log' -o \"-c listen_addresses='' -c unix_socket_directories='$pg_dir'\" start >>'$pg_dir/log' 2>&1 &&
+    createdb -h '$pg_dir' -U rails activerecord_unittest" ||
+    { echo "run: postgresql did not start" >&2; cat "$pg_dir/log" >&2; exit 2; }
+  export PGHOST=$pg_dir PGUSER=rails PGDATABASE=activerecord_unittest
+}
+start_redis() {
+  [ -n "$redis_pid" ] && return
+  redis_dir=$(mktemp -d)
+  local port
+  port=$(nix shell nixpkgs#ruby -c ruby -rsocket -e 's = TCPServer.new("127.0.0.1", 0); puts s.addr[1]; s.close')
+  nix shell nixpkgs#redis -c redis-server --port "$port" --bind 127.0.0.1 --save "" --appendonly no \
+    --dir "$redis_dir" >"$redis_dir/log" 2>&1 &
+  redis_pid=$!
+  for _ in $(seq 100); do
+    grep -q "Ready to accept connections" "$redis_dir/log" 2>/dev/null && break
+    sleep 0.1
+  done
+  grep -q "Ready to accept connections" "$redis_dir/log" || { echo "run: redis did not start" >&2; cat "$redis_dir/log" >&2; exit 2; }
+  export REDIS_URL=redis://127.0.0.1:$port/1
+}
+
+status=0
+for f in "${files[@]}"; do
+  repo=$(dirname "$f")
+  until [ -x "$repo/bin/check" ] || [ "$repo" = / ]; do repo=$(dirname "$repo"); done
+  [ "$repo" = / ] && { echo "run: $f is not in a rails-formal checkout" >&2; exit 2; }
+  rel=${f#"$repo"/}
+  lib=(-I "$clone/activesupport/lib" -I "$clone/railties/lib")
+  case ${rel%%/*} in
+    active_record) dir=activerecord; inc=(-I "$repo/active_record" -I "$clone/activerecord/lib" -I "$clone/activemodel/lib" "${lib[@]}") ;;
+    active_support) dir=activesupport; inc=("${lib[@]}") ;;
+    action_cable) dir=actioncable
+      inc=(-I "$clone/actioncable/test" -I "$clone/actioncable/lib" -I "$clone/actionpack/lib"
+        -I "$clone/activemodel/lib" -I "$clone/activerecord/lib" "${lib[@]}") ;;
+    *) echo "run: no runner for $rel" >&2; exit 2 ;;
+  esac
+  grep -q REDIS_URL "$f" && start_redis
+  grep -q PGDATABASE "$f" && start_postgres
+  echo "== $rel on ${sha:0:11}" >&2
+  (cd "$clone/$dir" && GEM_PATH=$gems GEM_HOME=$gems timeout "${TIMEOUT:-600}" \
+    nix shell nixpkgs#ruby nixpkgs#postgresql.lib -c ruby "${inc[@]}" "$f" "${opts[@]}") || status=$?
+done
+exit $status
