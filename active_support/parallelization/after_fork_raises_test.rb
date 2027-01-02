@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 # Replays on the real executor the traces TLC finds for DrainEnds in
-# before_60363.cfg and before_60363_stealing.cfg. Copy into
+# before_60363.cfg, and the same with work stealing. Copy into
 # activesupport/test/ of a rails/rails checkout and run:
 #
 #   cd activesupport && bin/test test/after_fork_raises_test.rb
@@ -12,10 +12,10 @@
 # worker ran its ensure, called stop_worker and exited: the server knew of no
 # worker that died, and the first loop of Server#shutdown waited forever for
 # the tests in that worker's queue. With #60363 the worker rescues the
-# exception, reports it and does not call stop_worker, so the server reaps it
-# as a worker that died, and the process ends with a status of zero. The
-# assertions describe that: they pass on e98e4d81f5f6 and fail on
-# a157e4977455, its first parent.
+# exception and reports it, and the process ends with a status of zero. The
+# assertions describe that: they pass on e98e4d81f5f6, its merge, and on
+# 18d78f77bdf5, the merge of #61388, and fail on a157e4977455, the first
+# parent of #60363.
 #
 # The hooks wait until Parallelization#start has returned. A worker that
 # stopped before the parent registered it was registered after its stop, and

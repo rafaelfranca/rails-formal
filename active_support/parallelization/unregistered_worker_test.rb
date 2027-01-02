@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 # Replays on the real executor the traces TLC finds for DrainEnds
-# (before_60331.cfg, before_60331_stealing.cfg) and NoLateResult
+# (before_60331.cfg) and NoLateResult
 # (before_60331_late.cfg). Copy into activesupport/test/ of a rails/rails
 # checkout and run:
 #

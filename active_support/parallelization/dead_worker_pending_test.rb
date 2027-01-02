@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-# Replays rails/rails#60320 (before_60320.cfg and before_60320_stealing.cfg).
+# Replays rails/rails#60320 (before_60320.cfg).
 # Copy into activesupport/test/ of a rails/rails checkout and run:
 #
 #   cd activesupport && bin/test test/dead_worker_pending_test.rb

@@ -1,22 +1,22 @@
 # frozen_string_literal: true
 
-# Checks on the real executor what the blocks_*.cfg configurations say about
-# rails/rails#61388, which waits for the workers in a blocking waitpid and has
-# a worker that stops early report it before its teardown. Copy into
-# activesupport/test/ of a rails/rails checkout and run:
+# Checks on the real executor what the configurations of current main say
+# about the shutdown of rails/rails#61388, which waits for the workers in a
+# blocking waitpid and has a worker that stops early report it before its
+# teardown. Copy into activesupport/test/ of a rails/rails checkout and run:
 #
 #   cd activesupport && bin/test test/blocking_shutdown_test.rb
 #
 # In each test the shutdown ends, and the run fails when a test has no result.
-# They were written against b06c2dc6dc94, the head of #61388, and its base
-# 79aa4f68203b. What they assert holds on both, but for the tests whose name
-# starts with "#61388:", which describe what only the head does.
+# They pass on 18d78f77bdf5, the merge of #61388. On 52d1c6260896, its first
+# parent, all pass but the four whose name starts with "#61388:", which
+# describe what it changed.
 #
-# Three of these assert a hazard of the head, and fail on the base: "a run
-# passes without the tests of a worker after a report that raises and a
-# teardown that calls exit" (blocks_exit_in_teardown.cfg), and two the model
-# leaves out, a teardown that waits for a killed worker to be reaped, and a
-# test that is added while the shutdown waits.
+# Three of those four assert a hazard that the description of #61388 names:
+# "a run passes without the tests of a worker after a report that raises and a
+# teardown that calls exit" (exit_in_teardown.cfg), and two the model leaves
+# out, a teardown that waits for a killed worker to be reaped, and a test that
+# is added while the shutdown waits.
 require_relative "abstract_unit"
 require "drb"
 require "timeout"

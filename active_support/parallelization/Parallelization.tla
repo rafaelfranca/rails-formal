@@ -1,16 +1,27 @@
 --------------------------- MODULE Parallelization ---------------------------
 (* The shutdown of ActiveSupport::Testing::Parallelization, the process
-   executor of parallel tests, as of rails/rails e98e4d81f5f6, with #59730,
-   #60320, #60323, #60331 and #60363. The parent process runs a DRb server, forked
-   workers take tests from it and record results on it, and
+   executor of parallel tests, as of rails/rails 18d78f77bdf5, with #59730,
+   #60320, #60323, #60331, #60363 and #61388. The parent process runs a DRb
+   server, forked workers take tests from it and record results on it, and
    Parallelization#shutdown waits for them. README.md maps actions to methods.
 
    One step of a worker is one DRb call with the Ruby before it; one step of
-   the parent is one pass of a loop of the shutdown, or one write of a
-   registration. A worker process can die between any two of its steps.
+   the parent is one waitpid of the shutdown, before #61388 one pass of a loop
+   of it, or one write to a map of the server. A worker process can die between
+   any two of its steps.
+
+   This one is "blocks" for #61388, and "polls" replays the code before it:
+   Waits            how the parent waits for the workers. "blocks":
+                    Server#shutdown closes the distributor at once, takes the
+                    pids the server has, waits for each in a blocking
+                    waitpid, and then removes them from @worker_pids.
+                    "polls": the sweep of Parallelization#shutdown, the first
+                    loop of Server#shutdown, and wait_for_active_workers,
+                    each with WNOHANG
 
    These are TRUE for the code as it is, and FALSE replays the code before
-   the fix:
+   the fix. Reaps and DrainReaps are about the loops of "polls", and do
+   nothing with "blocks":
    Reaps            #57052: wait_for_active_workers reaps dead workers
    ReportsTeardown  #59730: a worker reports a StandardError of its
                     parallelize_teardown hooks, and always calls stop_worker
@@ -56,13 +67,17 @@
    says that a parallelize_setup hook may raise a StandardError, which the
    worker keeps and adds to every result it records.
 
-   This one is "reports_swallows" for #60363, "no" replays the code before
-   it, and the others are designs it was chosen from:
-   StopEnds         what ends the first loop of Server#shutdown for a worker
-                    that stops early, which before #60363 called stop_worker
-                    and left the loop waiting forever. "no": nothing.
-                    "reports_swallows": such a worker rescues the exception,
-                    reports it with report_worker_error and does not call
+   This one is "reports_first" for #61388, "reports_swallows" for #60363, "no"
+   replays the code before both, and the others are designs #60363 was chosen
+   from:
+   StopEnds         what a worker does that stops early, and what then ends
+                    the first loop of "polls". "reports_first": it rescues
+                    the exception, reports it with report_worker_error before
+                    its teardown, and calls stop_worker like any other;
+                    nothing ends the loop. "no": it calls stop_worker, and
+                    nothing ends the loop.
+                    "reports_swallows": it rescues the exception,
+                    reports it after its teardown, and does not call
                     stop_worker, so that the server finds it as a worker
                     that died; the process ends with a status of zero once
                     the report has returned. "reports_no_stop": the same
@@ -86,19 +101,8 @@
    connection was lost. It is for StopEnds "no" and the two without
    stop_worker, and for "reports_first".
 
-   rails/rails#61388, which is not in rails/rails yet, is these two:
-   Waits            how the parent waits for the workers. "polls": the sweep
-                    of Parallelization#shutdown, the first loop of
-                    Server#shutdown, and wait_for_active_workers, each with
-                    WNOHANG, as the code does. "blocks": Server#shutdown
-                    closes the distributor at once, takes the pids the server
-                    has and waits for each in a blocking waitpid, and then
-                    removes them from @worker_pids
-   StopEnds         "reports_first": a worker that stops early rescues the
-                    exception and reports it before its teardown, and calls
-                    stop_worker like any other
-
-   These two refine the model for it, and are off for the older checks:
+   These two refine the model. They are off where a configuration is about
+   something else, for its size, and in the older replays:
    SplitCalls       Server#pop and Server#record are steps of a thread of the
                     DRb server: pop takes the test from its queue, and then
                     writes @in_flight; record deletes from @in_flight, and
@@ -111,10 +115,9 @@
                     as waitpid has reaped a worker, and before the parent
                     keeps its status
 
-   Two kinds of fault are for it too. Raises may have "exit", a teardown hook
-   that calls exit: a SystemExit replaces the exception that was on its way.
-   CrashAt may have "zero": the process may also die with a status of zero,
-   as with exit!(0). *)
+   Raises may also have "exit", a teardown hook that calls exit: a SystemExit
+   replaces the exception that was on its way. CrashAt may also have "zero":
+   the process may die with a status of zero, as with exit!(0). *)
 EXTENDS Naturals, FiniteSets
 CONSTANTS Stealing, Reaps, ReportsTeardown, DrainReaps, ExitStatus,
           Registers, RecordsAfterJoin, CrashAt, Raises, EarlyStop, SetupStd,
@@ -522,8 +525,8 @@ Remove2(w) ==
   /\ rm' = rm \ {w}
   /\ UNCHANGED <<queue, closed, ws, cur, bad, sx, early, active, call, late, preg, inflight, res, werr, recorded, reaped, seen, died, ps, new>>
 
-\* Parallelization#shutdown: waitpid(pid, WNOHANG) for every worker, with
-\* #60323 through Server#reap_worker, then
+\* Before #61388 Parallelization#shutdown began with waitpid(pid, WNOHANG) for
+\* every worker, with #60323 through Server#reap_worker, then
 \* Server#remove_dead_workers, which with #60320 sets @worker_died for a
 \* worker that has a pid in @worker_pids
 Sweep ==
@@ -538,7 +541,7 @@ Sweep ==
 
 Pending == \E w \in Workers : queue[w] # {}
 
-\* Server#shutdown: `while @distributor.pending? && !@worker_died` ends,
+\* Server#shutdown before #61388: `while @distributor.pending? && !@worker_died` ends,
 \* then @distributor.close. Each condition of the loop only ever changes
 \* towards ending it, so reading them in one step loses nothing.
 Drain ==
@@ -546,7 +549,7 @@ Drain ==
   /\ closed' = TRUE /\ ps' = "wait"
   /\ UNCHANGED <<queue, ws, cur, bad, sx, early, active, pids, call, late, rm, preg, inflight, res, werr, recorded, reaped, seen, died, new>>
 
-\* Server#reap_dead_workers: in wait_for_active_workers, and with #60320
+\* Server#reap_dead_workers, before #61388: in wait_for_active_workers, and with #60320
 \* in the first loop of Server#shutdown too. It looks at the pids in
 \* @worker_pids, so it never finds a worker that is active without one.
 Reap(w) ==
@@ -560,7 +563,7 @@ Reap(w) ==
   /\ died' = (died \/ DrainReaps)
   /\ UNCHANGED <<queue, closed, ws, cur, bad, sx, early, call, late, preg, inflight, res, werr, recorded, ps, new>>
 
-\* With Waits = "blocks", Server#shutdown closes the distributor first
+\* Since #61388 Server#shutdown closes the distributor first
 Close ==
   /\ Blocks /\ ps = "sweep" /\ Started
   /\ closed' = TRUE /\ ps' = "pids"
