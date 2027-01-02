@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 # Replays on the real executor the traces TLC finds for DrainEnds
-# (before_60331.cfg, before_60331_stealing.cfg) and NoLateResult
+# (before_60331.cfg) and NoLateResult
 # (before_60331_late.cfg). Copy into activesupport/test/ of a rails/rails
 # checkout and run:
 #
@@ -18,6 +18,7 @@
 # The hook on Worker#set_process_title stands for what happens before
 # start_worker: a kill or an out-of-memory kill there, or a slow start.
 require_relative "abstract_unit"
+require "drb"
 require "timeout"
 require "tmpdir"
 require "fileutils"

@@ -390,29 +390,43 @@ check active_record/load_async LoadAsync before_60650                        vio
 check active_record/load_async LoadAsync before_60650_reader_hangs           violation temporal
 check active_record/load_async LoadAsync before_60672                        violation AdapterNotNil
 
-# checked once for their size, not here (see active_support/parallelization/README.md): early_stop_stealing
+# checked once for their size, not here (see active_support/parallelization/README.md): early_stop_both_reports_fail, early_stop_both_reports_fail_stealing, early_stop_calls_stealing, early_stop_report_fails_crash
 # the code as it is
 check active_support/parallelization Parallelization main                                 pass
 check active_support/parallelization Parallelization stealing                             pass
-check active_support/parallelization Parallelization teardown_raises                      pass
-check active_support/parallelization Parallelization teardown_raises_stealing             pass
 check active_support/parallelization Parallelization crash                                pass
 check active_support/parallelization Parallelization crash_stealing                       pass
 check active_support/parallelization Parallelization interrupt                            pass
 check active_support/parallelization Parallelization interrupt_stealing                   pass
-check active_support/parallelization Parallelization early_stop_interrupt                 pass
-check active_support/parallelization Parallelization early_stop_interrupt_stealing        pass
-check active_support/parallelization Parallelization early_stop_once                      pass
-check active_support/parallelization Parallelization early_stop_once_stealing             pass
+check active_support/parallelization Parallelization parent_interrupt                     pass
+check active_support/parallelization Parallelization parent_interrupt_stealing            pass
+check active_support/parallelization Parallelization report_fails                         pass
+check active_support/parallelization Parallelization report_fails_stealing                pass
+check active_support/parallelization Parallelization early_stop                           pass
+check active_support/parallelization Parallelization early_stop_stealing                  pass
 check active_support/parallelization Parallelization early_stop_report_fails              pass
 check active_support/parallelization Parallelization early_stop_report_fails_stealing     pass
-check active_support/parallelization Parallelization report_fails_stealing                pass
+check active_support/parallelization Parallelization early_stop_interrupt                 pass
+check active_support/parallelization Parallelization early_stop_interrupt_stealing        pass
+check active_support/parallelization Parallelization early_stop_calls                     pass
+check active_support/parallelization Parallelization early_stop_once                      pass
+check active_support/parallelization Parallelization early_stop_once_stealing             pass
 check active_support/parallelization Parallelization setup_unreported                     pass
-# what is still open in it
+# open on the code as it is
 check active_support/parallelization Parallelization setup_unreported_stealing            violation SetupReported
 check active_support/parallelization Parallelization crash_unreported                     violation AllReported
-# what the code allows by design, and variants of it
+# what the code allows
+check active_support/parallelization Parallelization exit_in_teardown                     violation EarlyFails
+check active_support/parallelization Parallelization killed_in_call                       violation OnlyQueuedUnreported
+check active_support/parallelization Parallelization reported_twice                       violation ResultOnce
+check active_support/parallelization Parallelization status_lost                          violation Accounted
+check active_support/parallelization Parallelization exits_zero                           violation NoSilentSkip
 check active_support/parallelization Parallelization registers_after_stop                 violation NeverActiveAfterStop
+# each half of #61388 without the other, and the shutdown before it
+check active_support/parallelization Parallelization reports_first_polls                  violation temporal
+check active_support/parallelization Parallelization early_stop_no_report                 violation NoSilentSkip
+check active_support/parallelization Parallelization polls                                pass
+# variants of the code before #61388 that do not hold
 check active_support/parallelization Parallelization two_maps                             violation temporal
 check active_support/parallelization Parallelization two_maps_crash                       violation temporal
 check active_support/parallelization Parallelization early_stop_no_exit_status            violation EarlyFails

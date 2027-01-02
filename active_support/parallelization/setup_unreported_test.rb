@@ -9,8 +9,9 @@
 # A StandardError of a parallelize_setup hook is added to the results of that
 # worker, and with work stealing the worker may record none. The hook waits
 # until the other worker has run every test. The assertions describe what
-# happens on e98e4d81f5f6: they pass while the hazard exists.
+# happens on 18d78f77bdf5: they pass while the hazard exists.
 require_relative "abstract_unit"
+require "drb"
 require "timeout"
 require "tmpdir"
 require "fileutils"

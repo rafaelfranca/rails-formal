@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-# Replays rails/rails#60320 (before_60320.cfg and before_60320_stealing.cfg).
+# Replays rails/rails#60320 (before_60320.cfg).
 # Copy into activesupport/test/ of a rails/rails checkout and run:
 #
 #   cd activesupport && bin/test test/dead_worker_pending_test.rb
@@ -13,6 +13,7 @@
 # queue get no result. They pass on da433622f540 and fail on 2a50fce994f9, the
 # parent of the fix.
 require_relative "abstract_unit"
+require "drb"
 require "timeout"
 
 class DeadWorkerPendingTest < ActiveSupport::TestCase

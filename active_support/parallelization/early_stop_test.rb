@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
-# Replays on the real executor the traces TLC finds for DrainEnds in
-# before_60363_early_stop.cfg, and shows what early_stop_report_fails.cfg
+# Replays on the real executor what before_60363.cfg shows for a hook, for the
+# exceptions that leave a test, and shows what early_stop_report_fails.cfg
 # checks. Copy into activesupport/test/ of a rails/rails checkout and run:
 #
 #   cd activesupport && bin/test test/early_stop_test.rb
@@ -15,15 +15,16 @@
 # Server#shutdown waited forever for the tests left in the queue of that
 # worker.
 #
-# With rails/rails#60363 the worker rescues the exception, reports it and
-# does not call stop_worker, so the server reaps it as a worker that died.
+# With rails/rails#60363 the worker rescues the exception and reports it.
 # The process ends with a status of zero, so the report is the only thing
 # that fails the run. When the report raises in the worker, the process ends
 # with a non-zero status, and that fails the run (rails/rails#60323).
 #
-# The assertions describe that: they pass on e98e4d81f5f6 and fail on
-# a157e4977455, its first parent.
+# The assertions describe that: they pass on e98e4d81f5f6, its merge, and on
+# 18d78f77bdf5, the merge of rails/rails#61388, and fail on a157e4977455, the
+# first parent of #60363.
 require_relative "abstract_unit"
+require "drb"
 require "timeout"
 
 class EarlyStopTest < ActiveSupport::TestCase
