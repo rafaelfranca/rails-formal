@@ -390,7 +390,7 @@ check active_record/load_async LoadAsync before_60650                        vio
 check active_record/load_async LoadAsync before_60650_reader_hangs           violation temporal
 check active_record/load_async LoadAsync before_60672                        violation AdapterNotNil
 
-# checked once for their size, not here (see active_support/parallelization/README.md): early_stop_stealing
+# checked once for their size, not here (see active_support/parallelization/README.md): early_stop_stealing, blocks_early_stop_calls_stealing, blocks_early_stop_once_stealing, blocks_early_stop_report_fails_crash
 # the code as it is
 check active_support/parallelization Parallelization main                                 pass
 check active_support/parallelization Parallelization stealing                             pass
@@ -424,6 +424,43 @@ check active_support/parallelization Parallelization rescues_setup_early        
 check active_support/parallelization Parallelization stop_inactive                        violation temporal
 check active_support/parallelization Parallelization stop_any_silent                      violation NoSilentSkip
 check active_support/parallelization Parallelization stop_reports_no_stop_twice           violation ReportedOnce
+# with Server#pop, Server#record and an Interrupt of the parent at their real steps
+check active_support/parallelization Parallelization crash_calls                          pass
+check active_support/parallelization Parallelization crash_calls_stealing                 pass
+check active_support/parallelization Parallelization exit_in_teardown                     pass
+check active_support/parallelization Parallelization killed_in_call                       violation OnlyQueuedUnreported
+check active_support/parallelization Parallelization reported_twice                       violation ResultOnce
+check active_support/parallelization Parallelization status_lost                          violation Accounted
+check active_support/parallelization Parallelization exits_zero                           violation NoSilentSkip
+# rails/rails#61388, which is not in rails/rails yet
+check active_support/parallelization Parallelization blocks_main                          pass
+check active_support/parallelization Parallelization blocks_main_stealing                 pass
+check active_support/parallelization Parallelization blocks_crash                         pass
+check active_support/parallelization Parallelization blocks_crash_stealing                pass
+check active_support/parallelization Parallelization blocks_interrupt                     pass
+check active_support/parallelization Parallelization blocks_interrupt_stealing            pass
+check active_support/parallelization Parallelization blocks_parent_interrupt              pass
+check active_support/parallelization Parallelization blocks_parent_interrupt_stealing     pass
+check active_support/parallelization Parallelization blocks_early_stop                    pass
+check active_support/parallelization Parallelization blocks_early_stop_stealing           pass
+check active_support/parallelization Parallelization blocks_early_stop_report_fails       pass
+check active_support/parallelization Parallelization blocks_early_stop_report_fails_stealing pass
+check active_support/parallelization Parallelization blocks_early_stop_interrupt          pass
+check active_support/parallelization Parallelization blocks_early_stop_interrupt_stealing pass
+check active_support/parallelization Parallelization blocks_early_stop_calls              pass
+check active_support/parallelization Parallelization blocks_early_stop_once               pass
+check active_support/parallelization Parallelization blocks_setup_unreported              pass
+# what it changes for the worse, and what it leaves as it is
+check active_support/parallelization Parallelization blocks_exit_in_teardown              violation EarlyFails
+check active_support/parallelization Parallelization blocks_setup_unreported_stealing     violation SetupReported
+check active_support/parallelization Parallelization blocks_crash_unreported              violation AllReported
+check active_support/parallelization Parallelization blocks_killed_in_call                violation OnlyQueuedUnreported
+check active_support/parallelization Parallelization blocks_reported_twice                violation ResultOnce
+check active_support/parallelization Parallelization blocks_status_lost                   violation Accounted
+check active_support/parallelization Parallelization blocks_exits_zero                    violation NoSilentSkip
+# each half of it without the other
+check active_support/parallelization Parallelization reports_first_polls                  violation temporal
+check active_support/parallelization Parallelization blocks_stop_any_silent               violation NoSilentSkip
 # fixed bugs, replayed
 check active_support/parallelization Parallelization before_57052                         violation temporal
 check active_support/parallelization Parallelization before_59730                         violation Accounted

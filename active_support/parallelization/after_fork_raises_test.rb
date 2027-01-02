@@ -21,6 +21,7 @@
 # stopped before the parent registered it was registered after its stop, and
 # reaped as a dead worker, which ended the loop before #60363 too.
 require_relative "abstract_unit"
+require "drb"
 require "timeout"
 require "tmpdir"
 require "fileutils"

@@ -24,6 +24,7 @@
 # The assertions describe that: they pass on e98e4d81f5f6 and fail on
 # a157e4977455, its first parent.
 require_relative "abstract_unit"
+require "drb"
 require "timeout"
 
 class EarlyStopTest < ActiveSupport::TestCase

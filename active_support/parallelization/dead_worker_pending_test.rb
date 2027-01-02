@@ -13,6 +13,7 @@
 # queue get no result. They pass on da433622f540 and fail on 2a50fce994f9, the
 # parent of the fix.
 require_relative "abstract_unit"
+require "drb"
 require "timeout"
 
 class DeadWorkerPendingTest < ActiveSupport::TestCase

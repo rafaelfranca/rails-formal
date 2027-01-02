@@ -11,6 +11,7 @@
 # until the other worker has run every test. The assertions describe what
 # happens on e98e4d81f5f6: they pass while the hazard exists.
 require_relative "abstract_unit"
+require "drb"
 require "timeout"
 require "tmpdir"
 require "fileutils"

@@ -18,6 +18,7 @@
 # The hook on Worker#set_process_title stands for what happens before
 # start_worker: a kill or an out-of-memory kill there, or a slow start.
 require_relative "abstract_unit"
+require "drb"
 require "timeout"
 require "tmpdir"
 require "fileutils"
